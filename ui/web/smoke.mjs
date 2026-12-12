@@ -1,5 +1,5 @@
 import { chromium, _electron as electron } from "playwright";
-import { preview } from "vite";
+import { createServer, preview } from "vite";
 import { resolve } from "node:path";
 import assert from "node:assert/strict";
 
@@ -48,14 +48,23 @@ if (process.env.ELECTRON_PATH) {
   try { await exercise(await app.firstWindow(), "Electron"); }
   finally { await app.close(); }
 } else {
-  const server = await preview({ preview: { host: "127.0.0.1", port: 0 } });
   const browser = await chromium.launch();
+  const local = { host: "127.0.0.1", port: 0 };
   try {
-    const page = await browser.newPage();
-    await page.goto(server.resolvedUrls.local[0]);
-    await exercise(page, "Chromium");
+    for (const mode of ["development", "preview"]) {
+      const server = mode === "development"
+        ? await (await createServer({ server: local })).listen()
+        : await preview({ preview: local });
+      const page = await browser.newPage();
+      try {
+        await page.goto(server.resolvedUrls.local[0]);
+        await exercise(page, "Chromium " + mode);
+      } finally {
+        await page.close();
+        await server.close();
+      }
+    }
   } finally {
     await browser.close();
-    await server.close();
   }
 }

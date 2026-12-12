@@ -1,4 +1,8 @@
 import { defineConfig } from "vite";
 
-// The generated Wasm loader uses dynamic import for its JS glue.
-export default defineConfig({ worker: { format: "es" } });
+export default defineConfig({
+  // UniFFI's module worker imports its glue dynamically. The .wasm URL is
+  // fetched directly, so Vite also needs access to that generated package.
+  worker: { format: "es" },
+  server: { fs: { allow: [".", "../generated/browser/pkg"] } },
+});

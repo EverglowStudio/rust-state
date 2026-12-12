@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Apple | [SwiftUI](../ui/apple/SearchPanel.swift) 通过 `for try await` 消费 `UniFfiStream<Snapshot>` | macOS [Swift 6 程序](../ui/apple/Smoke.swift)实跑，iOS 模拟器 SDK 类型检查，iOS ARM64 Rust 目标检查 |
 | Android | [Compose](../ui/android/SearchPanel.kt) 在 `LaunchedEffect` 中 `collect` | [Kotlin/JVM + JNA](../ui/android/Smoke.kt) 实跑，Compose 编译，Android ARM64 Rust 目标检查 |
-| Web | [React](../ui/web/src/main.tsx) → [DedicatedWorker](../ui/web/src/worker.ts) → 生成的 Wasm | 严格 TypeScript、Vite 构建、Chromium 页面实跑 |
+| Web | [React](../ui/web/src/main.tsx) → [DedicatedWorker](../ui/web/src/worker.ts) → 生成的 Wasm | 严格 TypeScript、Vite 构建、Chromium 开发服务器与生产预览均实跑 |
 | Electron | [本地窗口](../ui/electron/main.cjs) → 生成的 preload → 原生 N-API | 真实 Electron 页面实跑，验证 preload 已加载 |
 | HarmonyOS | [ArkUI 页面](../ui/harmony/entry/src/main/ets/pages/SearchPanel.ets) → 生成的 ArkTS、OHOS Node-API | DevEco 编译 ARM64 动态库、HAR 和未签名 HAP，包内含原生库和 `ets/modules.abc` |
 
