@@ -1,127 +1,116 @@
-# 一个 Rust 内核如何服务多个 UI
+# 一个 Rust 内核如何服务五端 UI
 
-## 先划分状态所有权
+**会话是所有权边界，`Input` 是唯一的决策入口，`Transition` 是每次处理的完整结果。** 业务状态归 Rust。各端保留键盘焦点、尚未提交的草稿、滚动位置和渲染生命周期。一个账号或页面开多少个会话由产品决定，多个订阅者可共享同一个会话。
 
-这里有两种复用。**同一产品跨端复用业务 Rust 模块，不同产品跨仓复用状态转换和验证机制。** 同一进程内的多个窗口可以订阅同一个会话，不同设备各自运行实例，跨设备一致性仍由产品的同步协议提供。
+## 设计取舍
 
-| 状态 | 唯一写入者 | 典型数据 | 失效或重建方式 |
-| --- | --- | --- | --- |
-| 持久业务数据 | 产品的 Repository / 账号 Actor | 消息、发件箱、同步游标 | SQLite 或 OPFS 事务提交后发布。启动时从持久层读取 |
-| 应用协调状态 | 产品实现的 `Feature::reduce` | 搜索候选、已消费槽位、当前请求、失败状态、已显示结果 | 每个会话一个 `Store`，切账号取消旧任务并重置 |
-| 执行资源 | 产品运行时 | 网络连接、计时器、句柄、正在执行的 Future | 任务取消或关闭时释放，永不进入可回放状态 |
-| 展示投影 | Rust 的 `view` 函数 | 行值、是否加载中、是否可翻页、错误、修订号 | 相同值不推送，慢读者直接读取最新快照 |
-| 短暂交互 | 平台 UI | 尚未提交的输入、焦点、滚动、动画、无障碍与文案 | 页面自行管理，不参与业务决策 |
+| 设计目标 | 本仓实现 | 选择依据 |
+| --- | --- | --- |
+| `Machine`、命令与 `Published<View>` | [Feature 和 Store](../src/lib.rs)、[Engine 和 Published](../runtime/src/lib.rs) | 保留统一的任务登记和回复校验。纯内核与异步运行时分为两个包，测试、回放和指标共用核心类型 |
+| 类 TCA 的 Action | `Input::Send(Intent)` 表示 UI、推送等主动输入，`Input::Receive { id, reply }` 表示执行器结果 | 平台只获得具体的 `Intent`。任务编号由内核分配，平台不能伪造执行结果 |
+| 视图、命令和事实的逐步断言 | `TestStore` 同时断言完整状态、接纳判定、命令顺序、事实、视图和指标 | 丢失候选、错算偏移和重复上报都能定位到出错的那一步 |
+| 录制窗口与检查点 | 容量满时把移出帧的完整步后状态提升为新检查点 | 即使最早保留的输入是回包，也知道此前发出的任务和时间。缺失帧会报错 |
+| 打点与耗时 | 有效请求从意图和 `Run` 识别，结果由 `Fact` 确认。纯映射产出低基数事件 | 重试、加载下一页、获取候选失败和补全失败可以分开统计。仅实时执行器采集 |
+| 薄 UniFFI 门面 | 同一份 `Session` 导出到 Swift、Kotlin、Wasm、Electron N-API、ArkTS | 使用 fork 的 Actor、托管任务、计时器和 Stream 生命周期。各端无需实现第二套搜索协调逻辑 |
 
-`rust-state-core` 只定义机制。`Search` 和 `Draft` 是两个独立产品示例。根库没有全局状态，没有主线程假设，不要求生产状态实现 `Clone` 或序列化。只有录制和穷尽测试需要额外的类型约束。
+## 一步决策经过哪里
 
 ```mermaid
 flowchart LR
-  U[SwiftUI / Compose / React / ArkUI] -->|意图| Q[产品会话的有界队列]
-  Q --> A[单写者]
-  A -->|输入和受控时间| S[Store + Feature]
-  S -->|有序 Run / Cancel| D[Rust 执行器]
-  D -->|任务编号和结果| A
-  S -->|只读状态| V[有版本的值快照]
-  V -->|可合并| U
-  S -->|业务事实| M[白名单指标和有界队列]
-  A -. 合成 QA 显式启用 .-> R[初态、输入和逐步预期]
-  R --> P[离线重算和首处差异]
+    UI[五端 UI] -->|dispatch Intent| A[UniFFI Actor]
+    A -->|Input + time_ms| S[Store]
+    S --> T[Transition]
+    T -->|Run / Cancel| D[托管任务]
+    D -->|Receive id + reply| A
+    T -->|view 变化| W[watch + revision]
+    W -->|BoxStream| UI
+    T -->|白名单 metrics| M[授权的有界队列]
+    T -. QA 选用 .-> R[检查点 + 逐步记录]
+    R -. 仅纯计算 .-> P[离线 Store]
+    X[TestStore + 虚拟时钟] --> S
 ```
 
-## 单次转换的契约
+[`Store::dispatch_at`](../src/lib.rs) 只接收明确输入和逻辑时间。处理顺序如下。
 
-[根库](../src/lib.rs)把每个功能表达成一个普通 Rust 值。`Feature` 的实现类型就是状态。`Input::Send(intent)` 表达用户意图、系统事件或推送，`Input::Receive { id, reply }` 表达一次性任务的回包。只有 Rust 执行器能提交回包，五端绑定不暴露此入口。
+1. 分配 `seq`，检查时间、任务是否发过、是否仍在途、回包是否符合当前阶段。`UnknownTask`、`InvalidReply`、`Stale`、`TimeWentBack` 都保留序号和判定，不调用 reducer，也不产生业务命令、事实或指标。
+2. 合法回包先退休任务，再执行同步的 `reduce(&Input, &mut Context)`。`cx.run(work)` 分配新编号。`cx.cancel(id)` 在通知执行器前先退休旧编号。重置业务状态不会重置编号。
+3. 业务用 `cx.fact(...)` 声明已确认的结果。`Feature::view` 生成步后视图，`Feature::metrics` 读取输入、步后状态和 `Step` 产生指标。`Transition` 持有原输入、`Step { seq, time_ms, admission, effects, facts }`、`view` 和 `metrics`。实时路径不复制整份私有状态。
+4. 实时写入者只收集一次指标。视图发生变化才递增 `revision` 并发布，随后按顺序处理取消和启动。测试和回放都调用同一个 `dispatch_at`，没有执行器或埋点 SDK。
 
-1. 所有输入先进入同一写入者。`Store` 按实际处理顺序发放 `seq`，被拒绝的输入也有序号。`dispatch_at` 可注入相对会话起点的毫秒数。普通 `dispatch` 继承上次被接纳的时间，默认从零开始。
-2. 任务编号从 1 开始，只在当前 Store 内有效。`cx.run(work)` 分配一个从不复用的编号。`cx.cancel(id)` 先注销编号，再输出取消命令。宿主按数组顺序执行，所以取消先于新请求。
-3. 回包先经过下表中的校验。只有有效回包会从活动集合移除，并进入 `reduce`。`Feature::accepts` 是只读的业务协议校验。预期的网络失败是一个合法的 `Reply::Failed`。
-4. `reduce` 同步更新状态。它只能使用输入、当前状态及 `Context`，不能查询系统时钟、调用外部 SDK 或启动任务。该约定依靠代码边界和测试维护，Rust 类型系统不能阻止实现者自行访问全局资源。
-5. 本步输出包含顺序、时间、判定、命令与业务事实。执行器只消费一次。UI 观察者数量不会改变命令或指标的数量。
+`Applied` 表示输入通过通用校验并进入业务规则。加载期间再按一次“加载更多”可以被业务忽略，这一步没有 `Run`，因此不会生成开始事件。获取候选后立即进入补全时，用户看到的 `pending` 仍为真，`seq` 递增，`revision` 不变。订阅可以合并中间帧，统计和录制不能从 UI 的收帧数推断。
 
-| `Admission` | 触发条件 | 任务与业务结果 |
-| --- | --- | --- |
-| `Applied` | 合法意图或合法的在途任务回包 | 运行 reducer。合法意图也可能是幂等空操作 |
-| `Stale` | 已取消或已完成的编号再次返回 | 忽略，零命令、零事实 |
-| `UnknownTask` | 0 或从未发过的编号 | 记录协议错误类别，不改业务状态 |
-| `InvalidReply` | 类型、阶段或页内身份校验失败 | 保留原任务，拒绝错误回包。驱动应随后提交合法失败、正确结果或取消 |
-| `TimeWentBack` | 注入时间小于上次有效时间 | 拒绝整步，保持原时钟和任务 |
+## 搜索实例
 
-不要将 A 会话的回包投给 B 会话。编号可能在另一个实例中重复。生产接线时让回调捕获原会话的发送端与账号代次。若同一 Store 内切账号，广播重置意图并取消各子域的活动编号，编号计数器保留。
+[业务实现](../demo/src/search.rs)以已提交的 `query`、候选、偏移、已显示行、当前阶段、发起时间和失败标记作为完整状态。真实业务可把数据源接到 [driver](../demo/src/catalog.rs)，让工作函数返回一个拥有输入的 Future。以下时间为示意值。
 
-## 搜索从点击到显示
+| seq | 输入 | 命令与状态 | 指标 | revision |
+| --- | --- | --- | --- | --- |
+| 1 | `Start("rust")`，0 ms | `Run(1, Fetch)`，pending | `SearchStarted` | 1 |
+| 2 | `Receive(1, Candidates)`，35 ms | `Run(2, Resolve[1..20])`，pending | 无 | 1 |
+| 3 | `Receive(2, Rows)`，70 ms | 显示 19 行，偏移 20 | `PageNonempty / Under200Ms` | 2 |
+| 4 | `More`，80 ms | `Run(3, Resolve[21..40])` | `MoreStarted` | 3 |
+| 5 | `Receive(3, Failed)`，115 ms | 保留偏移 20，允许重试 | `ResolveFailed / Under50Ms` | 4 |
+| 6 | `Retry`，150 ms | `Run(4, Resolve[21..40])` | `RetryStarted` | 5 |
+| 7 | 任务 3 的重复回包 | `Stale`，保留任务 4 | 无 | 5 |
 
-[搜索状态机](../demo/src/search.rs)依次处理两种任务，先取得有限的候选 ID 快照，再按最多 20 个槽位向权威数据源补齐行值。[合成数据源](../demo/src/catalog.rs)刻意让第 20 条消失，专门验证偏移和显示行数的区别。
+- `Start` 清理旧搜索并取消在途任务。空白查询只清空结果，`Reset` 可用于换账号前清空当前会话。已提交的查询由 Rust 保留。
+- `Fetch` 失败时 `Retry` 使用原查询。补全失败时 `Retry` 使用原候选区间，第一批失败也可重试。`More` 仅处理正常分页。返回行必须是当前候选区间的有序子序列。
+- [19 步宿主对照](../demo/tests/host_trace.rs)保留原始夹具。原宿主的同一个按钮在失败时表示重试，因此测试把这一点击翻译为 `Retry`。第 4、17 步的旧回复被忽略，合计 7 个发起事件、5 个结果事件。
 
-| 输入 | 状态变化 | 命令或事实 |
-| --- | --- | --- |
-| `Start(" rust ")` | 清空上一次查询，进入等待候选阶段 | 若在途先 `Cancel`，然后 `Run(Fetch("rust"))` |
-| 只含空白的查询或 `Reset` | 清空搜索状态 | 取消仍在途的任务，不计无结果 |
-| 45 个候选 | 保存候选，偏移仍为 0 | 补齐第 1 到 20 个候选 |
-| 返回 19 行 | 偏移变成 20，显示 19 行 | `PageApplied { kept: 19 }` |
-| 连按两次加载更多 | 只有第一次创建任务 | 补齐第 21 到 40 个候选 |
-| 当前页失败 | 保留原行和偏移，允许重试 | `ResolveFailed`，重试使用新任务号和原候选区间 |
-| 换账号后旧请求完成 | 无变化 | `Stale`，不计失败，也不计成功 |
+## Actor、取消与关闭
 
-候选 ID 在示例中唯一。补齐结果允许缺行，必须是当前候选切片的有序子序列。真实产品要先解决消息本地 ID 与服务端 ID 的归一化，再按候选顺序映射。任务有效性与数据权限是两道检查，不能用任务号替代账号鉴权。
+[`Engine<S>`](../runtime/src/lib.rs) 在 fork 的当前执行环境里调用 `actor::start`。原生导出的异步构造器进入共享 Tokio 环境，Wasm 使用当前 JS 实例。Rust 直接调用时需在活跃的运行时内启动。每个会话都有一个容量为 32 的邮箱，不创建额外线程池或每会话 runtime。
 
-[会话实现](../demo/src/session.rs)用容量 32 的有界信箱接受意图。入口返回 `true` 表示入队，完整结果随快照发布。超出 256 个 UTF-8 字节、满队列或关闭时返回 `false`。搜索只允许一个任务在途，替换时直接释放演示计时器。真实网络调用要同时取消传输并等待任务结束，不能假设丢弃 Future 一定会停止远端写入。
+- `dispatch` 等待 Actor 确认处理，耗时 I/O 在 `ActorContext::spawn` 中执行。`ManagedContext::send` 把一次性结果重新送回相同的写入者。driver 创建 Future 的过程必须快速，耗时工作放在 Future 中。
+- 单个任务持有 `CancellationToken`。替换查询时丢弃旧 Future，会话关闭同时监听 `managed.cancelled()`。已送入邮箱的迟到结果仍由 `Store` 判断。终态回包违反协议时，运行时让流报错并停止会话，防止永远 pending。预期内的网络或业务失败应返回合法的 `Reply::Failed`。
+- `updates()` 创建独立的 watch 读取位置，第一次拉取给当时的最新值，后续只发变化。`snapshot()` 供一次性读取。视图是值快照，平台无需在“读现值”和“开始订阅”之间处理漏帧。
+- 取消订阅只影响该读者。`shutdown()` 可以重复调用，等待 Actor 与托管任务释放。关闭后 `snapshot()` 为空，流自然结束，写入被拒绝。异常退出通过 `Result` 传递一次错误。最后一个应用句柄释放时也会请求关闭。
 
-每个订阅者持有独立的 `watch` 游标，先注册再读取当前值。首帧可能已包含并发变更，慢读者可以跳过中间帧。只在视图变化时增加 `revision`，它与输入 `seq`、数据库提交游标互相独立。`shutdown()` 可重复调用，优先结束循环，放弃尚未处理的队列，释放工作并发出清空后的终帧。等发送端关闭后返回。一个观察者退出只释放自己的订阅，根所有者才关闭会话。
+## 像 TCA 一样验证
 
-## 像 TCA 一样测试因果关系
-
-`TestStore` 使用真实 reducer。每步先复制上一步验证过的状态，在独立预期上运行测试闭包，再比较整个状态与两组有序输出。遗漏字段、额外命令、额外事实或任务未结束都会使测试失败。下例是可直接放在 `search-demo` 的测试。
+`send` 注入意图，`receive` 明确交付执行器结果，`advance_ms` 只推进测试时钟。测试先在期望状态上执行变化闭包，然后比较真实状态和独立写出的输出。未列出的效果、事实、指标默认必须为空。`late` 和 `reject` 还要求任务集合与视图不变。`finish` 检查在途任务为零，漏掉 `finish` 会导致测试失败。
 
 ```rust
-use rust_state_core::{Effect::Run, TestStore};
-use search_demo::{Fact, Intent, Reply, Search, Stage, Work};
+use rust_state_core::{Effect, Expected, TestStore};
+use search_demo::{Fact, Intent, Latency, Metric, MetricKind, Reply, Search, SearchView, Stage, Work};
 
 let mut t = TestStore::new(Search::default());
-t.send(
-    Intent::Start("rust".into()),
-    |s| s.pending = Some((1, Stage::Fetch)),
-    [Run { id: 1, work: Work::Fetch("rust".into()) }],
-    [],
-);
-t.receive(
-    1, Reply::Candidates(vec![]),
-    |s| s.pending = None,
-    [], [Fact::EmptySearch],
-);
+t.send(Intent::Start { query: "rust".into() }, |s| {
+    s.query = "rust".into();
+    s.pending = Some((1, Stage::Fetch));
+}, Expected {
+    effects: vec![Effect::Run { id: 1, work: Work::Fetch("rust".into()) }],
+    view: SearchView { query: "rust".into(), pending: true, ..Default::default() },
+    metrics: vec![Metric { kind: MetricKind::SearchStarted, latency: None }],
+    ..Default::default()
+});
+t.advance_ms(70);
+t.receive(1, Reply::Candidates(vec![]), |s| s.pending = None, Expected {
+    facts: vec![Fact::EmptySearch],
+    view: SearchView { query: "rust".into(), ..Default::default() },
+    metrics: vec![Metric { kind: MetricKind::NoCandidates, latency: Some(Latency::Under200Ms) }],
+    ..Default::default()
+});
 t.finish();
 ```
 
-- [完整搜索测试](../demo/tests/search.rs)用 `late` 断言旧回复，用 `reject` 断言不合法回包保留任务。`finish` 检查所有 `Run` 都已完成或取消。漏写 `finish` 也会失败。
-- [草稿防抖](../consumers/autosave/src/lib.rs)在第 120 毫秒再次编辑，第 300 毫秒送达已取消的旧计时器，第 420 毫秒送达新计时器。`advance_ms` 只推进逻辑时间，`receive` 显式决定投递顺序，无需 sleep。
-- [异步测试](../demo/tests/session.rs)单独验证慢订阅者、重复关闭、最后一个所有者释放、实际会话录制及指标去重。纯测试无法证明真实网络调度、崩溃恢复或数据库事务正确。
+[完整用例](../demo/tests/search.rs)涵盖取消、重复回包、错误阶段、乱序行、首次获取失败、首批补全失败和负向断言。[运行时测试](../demo/tests/session.rs)另行覆盖真实任务释放、慢读者、末个所有者释放、关闭竞态和异常终止。
 
-## 回放与打点共用决策，各自独立
+## 打点与回放的边界
 
-| 维度 | QA 回放 | 业务打点 |
+| 维度 | 实时指标 | QA 录制 |
 | --- | --- | --- |
-| 开启方式 | Rust 显式调用 `Session::record_for_qa`，UI 无入口 | 用户允许后调用 `enable_metrics(true)` |
-| 输入 | 新会话初态、外部意图、异步结果、逻辑时间 | 每步被确认的 `Fact` |
-| 数据 | 保留每步输入和完整预期，包括状态、命令、事实与判定 | 仅 `Metric` 固定枚举值 |
-| 限制 | 步数上限由调用者提供。超限继续业务，拒绝导出不完整记录 | 示例最多 64 条，满时丢最早条目并累计丢弃数 |
-| 消费者 | 可信本地开发与 CI | 唯一的导出者读取并清空，可对接已有统计 SDK |
+| 入口 | `enable_metrics(true)` 后，唯一采集者读取 `drain_metrics()` | Rust 显式调用 `Engine::record` 或 `Session::record_for_qa` |
+| 数据 | `Metric { kind, latency }`，固定 8 种事件和 5 个可选耗时桶 | 原始输入、逻辑时间、判定、命令、事实、视图、指标、完整私有状态和任务表 |
+| 容量 | 每会话 64 条，满时移除最旧一条，`dropped` 累计丢弃数 | 调用者指定非零帧数。滚动窗口另保留一个完整检查点 |
+| 生命周期 | 默认关闭。撤回授权清空未读队列和丢弃数。读取为破坏性操作 | 随写入者停止交付一次。无 FFI 导出，业务会话默认不录制 |
+| 副作用 | 示例仅提供本地批次，上传与授权由产品负责 | 离线重算只比较，不重新发任务、不采集指标 |
 
-[回放实现](../src/replay.rs)先校验格式、业务 `SCHEMA`、计数，再从初态逐步喂入实际输入。按顺序比较序号、接纳结果、命令、事实与状态，首次差异返回字段类别及步号。例如将第 1 步查询改成另一个词会得到 `Effects(1)`。不会重发真实任务、再次上报或读取系统时间。计时、随机数、存储返回值和推送内容凡是会影响决策，都要明确作为输入记录。
+开始事件要求意图实际发出了工作。结果事件区分无候选、补全后为空、有结果、候选请求失败、补全失败。耗时从本次有效的 `Start`、`More` 或 `Retry` 到结果确认，第一屏包含取候选及补全两段。区间为 `[0,50)`、`[50,200)`、`[200,1000)`、`[1000,5000)`、`[5000,+∞)` 毫秒。端上的实际绘制耗时需在 UI 单独测量。搜索词、标题、ID 和原始错误均不进入示例指标。
 
-这里选择了**完整预期的有界 QA 轨迹**，便于定位第一处差异。快照流可能合并更新，无法替代它。记录从无在途任务的新会话开始，覆盖实际处理过的前缀，截止点可以仍有未完成任务。没有任意帧跳转、存档认证、旧格式迁移或生产脱敏。步数有界不等于字节有界，复杂状态可能很大。命令行 `verify` 另限制 4 MiB，只接受可信输入。禁止直接导出真实聊天状态。若业务需要生产复现，先为该业务定义最小的合成输入投影，验证身份等价关系、排序与分支仍然成立，再独立评估授权、留存与导出。
+[回放格式 v2](../src/replay.rs)的检查点包含状态、序号、上次接纳的时间、已分配的最大任务编号和活动任务集合。`checkpoint_seq()` 标记窗口起点，`steps()` 返回保留帧数。`replay()` 严格检查结尾无未完成任务，`replay_prefix()` 允许复现仍在等待结果的现场。两者都按原时间重算全部保留帧，报告首个分歧的类别和序号。`transitions()` 只读遍历录制结果。时间和输入是测试数据，格式检查不提供防篡改保证。
 
-[指标映射](../demo/src/search.rs)把空候选、空页、非空页、候选请求失败、补齐失败分别投影为 `no_candidates`、`page_empty`、`page_nonempty`、`fetch_failed`、`resolve_failed`。请求编号、查询、消息正文、账号、原始错误和精确行数没有出口。用户撤回授权后清空队列和丢弃计数。通用 `Metrics<M>` 只保证容量和启停，业务必须用受控枚举作为 `M`。应用可按下列方式读取。
-
-```rust
-let session = search_demo::Session::new();
-session.enable_metrics(true);
-// 业务操作完成后，由一个宿主导出者批量拉取
-let report = session.drain_metrics();
-let _events = report.events;
-let _lost = report.dropped;
-session.enable_metrics(false);
-```
-
-读取是破坏性的，示例没有磁盘队列、网络上传、重试或端到端恰好一次保证。真实曝光仍由 UI 结合可见性判定。回放、产品分析、诊断日志和可靠业务回执应使用各自的存储和权限边界。
+录制按帧数限制，单帧大小随业务状态增长。仅在可信合成数据上开启。新的搜索业务规则使用 `demo.search/v2`，不读取旧版轨迹。若产品需要线上诊断，单独定义低基数字段和授权范围，避免上传录制文件。
 
 ## 集成到产品
 

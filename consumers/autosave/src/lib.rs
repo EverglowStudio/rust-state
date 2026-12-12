@@ -22,15 +22,20 @@ impl Feature for Draft {
     type Reply = ();
     type Work = WaitMs;
     type Fact = SaveRequested;
+    type View = u32;
+    type Metric = ();
+    fn view(&self) -> u32 {
+        self.revision
+    }
     const SCHEMA: &'static str = "autosave.debounce/v1";
 
-    fn reduce(&mut self, input: Input<u32, ()>, cx: &mut Context<WaitMs, SaveRequested>) {
+    fn reduce(&mut self, input: &Input<u32, ()>, cx: &mut Context<WaitMs, SaveRequested>) {
         match input {
             Input::Send(revision) => {
                 if let Some(id) = self.pending.take() {
                     cx.cancel(id);
                 }
-                self.revision = revision;
+                self.revision = *revision;
                 self.edited_at_ms = cx.now_ms();
                 self.pending = Some(cx.run(WaitMs(300)));
             }
@@ -50,7 +55,7 @@ mod tests {
     use super::*;
     use rust_state_core::{
         Effect::{Cancel, Run},
-        TestStore,
+        Expected, TestStore,
     };
 
     #[test]
@@ -62,11 +67,14 @@ mod tests {
                 s.revision = 8;
                 s.pending = Some(1);
             },
-            [Run {
-                id: 1,
-                work: WaitMs(300),
-            }],
-            [],
+            Expected {
+                view: 8,
+                effects: vec![Run {
+                    id: 1,
+                    work: WaitMs(300),
+                }],
+                ..Expected::default()
+            },
         );
         s.advance_ms(120);
         s.send(
@@ -76,14 +84,17 @@ mod tests {
                 s.edited_at_ms = 120;
                 s.pending = Some(2);
             },
-            [
-                Cancel { id: 1 },
-                Run {
-                    id: 2,
-                    work: WaitMs(300),
-                },
-            ],
-            [],
+            Expected {
+                view: 9,
+                effects: vec![
+                    Cancel { id: 1 },
+                    Run {
+                        id: 2,
+                        work: WaitMs(300),
+                    },
+                ],
+                ..Expected::default()
+            },
         );
         s.advance_ms(180);
         s.late(1, ());
@@ -92,11 +103,14 @@ mod tests {
             2,
             (),
             |s| s.pending = None,
-            [],
-            [SaveRequested {
-                revision: 9,
-                idle_ms: 300,
-            }],
+            Expected {
+                view: 9,
+                facts: vec![SaveRequested {
+                    revision: 9,
+                    idle_ms: 300,
+                }],
+                ..Expected::default()
+            },
         );
         s.finish();
     }

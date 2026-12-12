@@ -30,9 +30,6 @@ pub fn answer(work: Work) -> Reply {
 
 pub async fn execute(work: Work) -> Reply {
     // Give UI and cancellation a turn. TestStore drives replies without sleeping.
-    #[cfg(not(target_arch = "wasm32"))]
-    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
-    #[cfg(target_arch = "wasm32")]
-    gloo_timers::future::TimeoutFuture::new(35).await;
+    uniffi::async_runtime::sleep(std::time::Duration::from_millis(35)).await;
     answer(work)
 }

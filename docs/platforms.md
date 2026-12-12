@@ -1,92 +1,161 @@
-# 五端 UI 与验证记录
+# 同一份 UniFFI 接口的五端示例
 
-验证日期为 2026-12-12。以下路径以仓库根目录为基准。所有示例共用 [Search](../demo/src/search.rs)、[Session](../demo/src/session.rs) 与 [本地合成目录](../demo/src/catalog.rs)。生成代码、工具下载、编译输出不提交到 Git。
+2026-12-12 在 Apple Silicon macOS 上验证。以下命令以仓库根目录为工作目录。生成代码和二进制位于 `target/`、`ui/generated/` 和各应用的构建目录，Git 保存的是业务源码、生成脚本与测试。
 
-## 同一个会话接口
+| 端 | 绑定与读取方式 | 本次验证 |
+| --- | --- | --- |
+| Apple | [SwiftUI](../ui/apple/SearchPanel.swift) 通过 `for try await` 消费 `UniFfiStream<Snapshot>` | macOS [Swift 6 程序](../ui/apple/Smoke.swift)实跑，iOS 模拟器 SDK 类型检查，iOS ARM64 Rust 目标检查 |
+| Android | [Compose](../ui/android/SearchPanel.kt) 在 `LaunchedEffect` 中 `collect` | [Kotlin/JVM + JNA](../ui/android/Smoke.kt) 实跑，Compose 编译，Android ARM64 Rust 目标检查 |
+| Web | [React](../ui/web/src/main.tsx) → [DedicatedWorker](../ui/web/src/worker.ts) → 生成的 Wasm | 严格 TypeScript、Vite 构建、Chromium 页面实跑 |
+| Electron | [本地窗口](../ui/electron/main.cjs) → 生成的 preload → 原生 N-API | 真实 Electron 页面实跑，验证 preload 已加载 |
+| HarmonyOS | [ArkUI 页面](../ui/harmony/entry/src/main/ets/pages/SearchPanel.ets) → 生成的 ArkTS、OHOS Node-API | DevEco 编译 ARM64 动态库、HAR 和未签名 HAP，包内含原生库和 `ets/modules.abc` |
 
-| UI 调用 | Rust 语义 |
-| --- | --- |
-| `start(query)`、`more()`、`reset()` | 返回是否入队。失败时提示用户，不能自行修改偏移或合成业务成功 |
-| `subscribe()` → `next()` | 首次返回当前快照，之后等待变化。只保留最新值，每个观察者串行读取 |
-| `enable_metrics`、`drain_metrics` | 在有授权的单一导出者中使用。Web 提供本地读取演示。ArkTS 桥用 JSON 返回相同的指标批次 |
-| `shutdown()` | 由根所有者发起，结束任务并关闭流。终帧 `closed=true`，再读返回空值 |
+前四个宿主均显示 **19、39、44** 行，核对三个开始事件和三个结果事件。Web 与 Electron 还覆盖超长关键词、读取清空、重置、单个结果、空白查询和关闭。移动端未进行真机交互、签名或商店发布。
 
-值快照包含 `revision`、`rows[{id,title}]`、`pending`、`more`、`failed`、`closed`。桥接层禁止传入任意回包。按钮可以根据 pending 禁用，但重复加载的最终判断在 Rust。修订号在 Rust 内为 `u64`，当前 JS 示例只展示小范围数字，不以 JS 数字作为生产同步游标。
+## 生成器为什么单独构建
 
-## iOS 和 macOS
+[根清单](../Cargo.toml)固定 `EverglowStudio/uniffi-rs@9339bfdc850109c685f5c5e17119800fa07288fb`，包含独立工作区 `f3522554` 的提交。该版本的 `async_runtime` 与后者相同。生成器的 `cli-ohos` 依赖带有 N-API 组件，和业务动态库在同一次 Cargo feature 合并中构建会引入未解析的 `_napi_*` 符号。
 
-[SwiftUI 组件](../ui/apple/SearchPanel.swift)将页面作为示例会话的所有者。SwiftUI 的 `.task` 读取流，取消处理器调用 `shutdown` 唤醒等待中的 `next`。如果多页面共享账号会话，应把所有者提升到账号作用域。生成的 Swift 文件与组件一起放入同一 target。
+[build-bindgen.sh](../tools/build-bindgen.sh) 从 `cargo metadata --locked` 找出同一提交，使用 `git archive` 在 `target/` 中展开一份构建副本，以 fork 自带的 `Cargo.lock` 和 `cli-ohos` 构建 `uniffi-bindgen`。源码检出、Cargo 缓存和生成后的绑定均保持原样。
 
-```sh
-tools/native.sh
-tools/smoke-native.sh
+[ArkTS 模板补丁](../tools/patches/ark-stream-owner.patch)只作用于该构建副本中的 `uniffi_js_facade/src/ark.rs`。在 DevEco SDK 6.0.2 下，原生成代码触发 `10605087` 与 `10505001`。补丁为捕获异常标明 `Error`，让对象只通过 `closeFromOwner()` 管理子流，保留 `ArkOutputStream<Snapshot>` 的元素类型，消除把具体视图流强转为 `UniFfiStream<ArkValue>` 的错误。升级 fork 时一起复查该补丁，补丁不再适用时构建会失败。HAR 使用本地 `0.1.0` 元数据，打包工具仍对模块版本、源码随包和缺少签名发出警告。当前包用于本地验证。
+
+## Rust 门面
+
+[完整门面](../demo/src/session.rs)只导出 `Session.open()`、`dispatch(intent)`、`snapshot()`、`updates()`、`enable_metrics(enabled)`、`drain_metrics()` 和 `shutdown()`。编译导出 crate 时启用 `macro-scaffolding`、`async-runtime`、`default-async-runtime-tokio`、`wasm-unstable-single-threaded`。生成的宿主按原 Rust 模块路径引用 DTO，因此 [search 和 session 模块](../demo/src/lib.rs)公开可见。`Reply`、`Work`、`TaskId` 及 QA 文件没有导出到 FFI。
+
+```rust
+use futures_util::StreamExt;
+use search_demo::{Intent, Session, SessionError};
+
+async fn first_page() -> Result<(), SessionError> {
+    let session = Session::open().await?;
+    let mut stream = session.updates();
+    session.enable_metrics(true); // 仅演示已取得授权的调用方
+    session.dispatch(Intent::Start { query: "rust".into() }).await?;
+    while let Some(frame) = stream.next().await {
+        let snapshot = frame?;
+        if !snapshot.view.pending {
+            assert_eq!(snapshot.view.rows.len(), 19);
+            break;
+        }
+    }
+    let report = session.drain_metrics();
+    assert_eq!(report.events.len(), 2);
+    session.shutdown().await
+}
 ```
 
-这两个脚本按 macOS 构建。前者从当前 dylib 生成 `target/generated/search_demo.swift`、FFI 头文件、modulemap 和 Kotlin 绑定。后者编译包含 SwiftUI 组件的 macOS 验证程序，实跑 [Swift 消费者](../ui/apple/Smoke.swift)，再用 iPhone Simulator SDK 对组件做类型检查。它还会执行下面的 Kotlin 消费验证。
+每次 `updates()` 都独立订阅。观察变化时直接从流收首帧，`snapshot()` 供一次性读取。UI 提交 `Start { query }`、`More`、`Retry`、`Reset`。`dispatch` 的成功表示本次输入已处理，最终结果看 `snapshot.view`。`Snapshot.revision` 在 JS 和 ArkTS 为 `bigint`。取消某个页面的流只释放它的读者，共享会话由创建它的所有者关闭。
+
+## Apple
+
+```swift
+let session = try await Session.open()
+let updates = session.updates()
+try await session.dispatch(intent: .start(query: "rust"))
+for try await frame in updates {
+    if !frame.view.pending { break }
+}
+try await updates.close()
+try await session.shutdown()
+```
+
+[SwiftUI 组件](../ui/apple/SearchPanel.swift)把会话放在页面 `.task` 生命周期内。切换页面时关闭流与会话，并校验实例身份，防止旧任务更新新页面。生成的 Swift 文件和组件放在同一 target。
 
 ## Android
 
-[Compose 组件](../ui/android/SearchPanel.kt)使用 `LaunchedEffect` 串行读取快照，在 `NonCancellable` 清理区间等待 `shutdown()`，随后关闭订阅和会话的 JVM 句柄。这里的 `close()` 用于释放绑定对象，不能取代异步业务关闭。
+```kotlin
+val session = Session.open()
+try {
+    session.dispatch(Intent.Start("rust"))
+    val page = session.updates().first { !it.view.pending }
+    check(page.view.rows.size == 19)
+} finally {
+    withContext(NonCancellable) {
+        try { session.shutdown() } finally { session.close() }
+    }
+}
+```
+
+`first` 来自 `kotlinx.coroutines.flow`。生成的 `UniFfiStream` 是单次收集的 Flow，收集结束会释放订阅。`shutdown()` 等待业务退出，`close()` 释放 Kotlin 对 Rust 对象的引用。[Compose 页面](../ui/android/SearchPanel.kt)示范长期收集和取消。
+
+两端在 macOS 上使用 Xcode、JDK、Kotlin 和协程库。`smoke-native.sh` 自动生成两份绑定并校验 JNA 下载摘要。`check-compose.sh` 使用已生成的 Kotlin JAR、Compose 编译插件及 AndroidX 依赖。
 
 ```sh
 tools/smoke-native.sh
 tools/check-compose.sh
+# 本机的 iOS 与 Android Rust 目标安装在 1.93.0 工具链
+cargo +1.93.0 check --locked -p search-demo --target aarch64-apple-ios --target aarch64-linux-android
 ```
 
-前者需要 Kotlin CLI、JDK、JNA 5.18.1 与协程库，自动下载并校验 JNA。可用 `COROUTINES_JAR` 指定协程 jar。后者使用 Kotlin 的 Compose 编译插件、AndroidX Compose 1.9.0 和 Material 3 1.3.2 编译实际组件，默认读取 Homebrew 的 Kotlin lib 目录，可用 `KOTLIN_LIB` 指定。它复用前者生成的 Kotlin 绑定。这里没有 Android Gradle 工程或 APK。
+## Web 与 Electron
 
-## Web
+[生成脚本](../tools/javascript.sh)调用 `uniffi-bindgen javascript build --napi-flavor electron`，一次生成 browser、node、electron 三个入口。两端共用[消费代码](../ui/web/src/host.ts)和 React 组件。Web 在独立 Worker 内导入 `browser/platform.js`，Electron 的渲染进程导入 `electron/platform.js`。各端 API 由生成的 TypeScript 声明约束。
 
-[Worker](../ui/web/src/worker.ts)持有 Wasm 句柄并读取单个 Rust 订阅。[客户端](../ui/web/src/client.ts)把最新快照分发给 [React 的 useSyncExternalStore](../ui/web/src/main.tsx)。多个 React 组件可以订阅同一客户端。关闭时等待 Rust 和拉流循环结束，再释放 Wasm 对象和 Worker。浏览器直接销毁页面时无法保证异步清理完成，不能依赖这个时机提交业务数据。
+```ts
+// 位于 ui/web/src/worker.ts 时使用此导入
+import * as platform from "../../generated/browser/platform.js";
 
-需要 Rust 的 `wasm32-unknown-unknown` 目标、与锁文件一致的 `wasm-bindgen-cli 0.2.127`、Bun 和 Node。若 CLI 不在 PATH 中，通过 `WASM_BINDGEN` 指向其可执行文件。
+const owner = await platform.search_demo.Session.open();
+try {
+  await owner.dispatch({ tag: "Start", query: "rust" });
+  for await (const frame of owner.updates()) {
+    if (!frame.view.pending) break;
+  }
+} finally {
+  try { await owner.shutdown(); }
+  finally { platform.releaseReference(owner); await platform.close(); }
+}
+```
+
+`platform.close()` 只在整个 Worker 或渲染上下文退出时调用。Electron 使用生成的 `ui/generated/electron/preload.cjs` 加载 `.node`。为允许该 preload 加载原生模块，示例窗口设置 `sandbox: false`、`contextIsolation: true`、`nodeIntegration: false`。协议处理器只提供打包的本地 HTML、JS 和 CSS，禁止弹窗和页面跳转。不要用这个窗口加载外部页面。
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.127 --locked
-tools/wasm.sh
+tools/javascript.sh
 cd ui/web
-bun install --frozen-lockfile --ignore-scripts
+bun install --frozen-lockfile
 bun run build
+# 首次使用 Playwright 时安装 Chromium
+bunx playwright install chromium
+node smoke.mjs
+ELECTRON_PATH="/path/to/Electron.app/Contents/MacOS/Electron" node smoke.mjs
+# 交互查看浏览器示例
 bun run dev
-```
-
-打开开发服务器输出的本地地址。可先勾选「本地打点」，再搜索 `rust`，加载两次更多，最后点击「读取并清空」。将得到三条 `page_nonempty`。再读一次应没有事件。已安装 Playwright Chromium 时可在 `ui/web` 下执行 `node smoke.mjs`。首次安装浏览器可使用 `bunx playwright install chromium`。
-
-## Electron
-
-[主进程入口](../ui/electron/main.cjs)为本地构建产物注册 `search://local`，只服务允许的资源。启用沙箱与上下文隔离，关闭 Node 集成。桌面示例复用上面的 Wasm Worker 和 React UI，减少两套桥接契约。原生桌面应用可以继续用已有 N-API 宿主，把同一意图和快照接到它的客户端。这里未实现第二份桌面 N-API 包。
-
-用 Electron 44.1.1 可执行文件启动。执行前先完成 Web 构建，并把 `ELECTRON_PATH` 指向本地 Electron 可执行文件。
-
-```sh
-"$ELECTRON_PATH" ui/electron/main.cjs
-(cd ui/web && ELECTRON_PATH="$ELECTRON_PATH" node smoke.mjs)
 ```
 
 ## HarmonyOS
 
-[ArkUI 组件](../ui/harmony/SearchPanel.ets)调用[原生 N-API 类](../ui/harmony/native/src/lib.rs)。每个类实例拥有一个 Rust 会话和一个订阅，`nextJson()` 返回一整帧，页面重建后通过所有者身份阻止旧订阅更新新页面。桥接 crate 单独锁定了指定修订的 ohos-rs，其他平台和根库无需解析此 Git 依赖。
+[构建脚本](../tools/ohos.sh)调用 `javascript build-ohos`，每次在新的临时目录中生成 host 和 HAR，再由本地 OHPM 和 Hvigor 编译[独立的 ArkUI 工程](../ui/harmony/build-profile.json5)。`DEVECO_HOME` 默认指向 `/Applications/DevEco-Studio.app/Contents`，脚本使用其 SDK、JBR、Node、OHPM 与 Hvigor。目标为 HarmonyOS 6.0.0 API 20、ARM64。
+
+```ts
+import { search_demo } from 'search-demo'
+import { releaseReference } from 'search-demo/platform'
+
+const session = await search_demo.Session.open()
+const stream = session.updates()
+try {
+  await session.dispatch(search_demo.Intent.Start({ query: 'rust' }))
+  while (true) {
+    const step = await stream.next()
+    if (step.kind === 'done') break
+    if (step.kind === 'error') throw step.error
+    if (!step.value.view.pending) break
+  }
+} finally {
+  try { await stream.cancel() }
+  finally {
+    try { await session.shutdown() } finally { releaseReference(session) }
+  }
+}
+```
+
+这里的 `next()` 和 `cancel()` 都属于 fork 生成的 `UniFfiStream`。完整页面在生命周期方法中启动异步函数，并处理页面消失早于 `open()` 返回的情况。
 
 ```sh
 rustup target add aarch64-unknown-linux-ohos
 tools/ohos.sh
-node tools/check-arkts.cjs
 ```
 
-可用 `OHOS_NDK_HOME` 指定包含 `native` 和 `ets` 的 OpenHarmony SDK 根目录。把 `target/ohos/aarch64-unknown-linux-ohos/release/libsearch_ohos.so` 放到业务项目的 `entry/libs/arm64-v8a/`，通过 [Index.d.ts](../ui/harmony/Index.d.ts) 声明 `libsearch_ohos.so` 模块，将页面加入宿主页面配置。语法脚本只解析 ArkTS，未运行完整 hvigor 类型检查或 HAP 构建。
-
-## 实测范围
-
-| 对象 | 验证结果 |
-| --- | --- |
-| 通用库与搜索 | 工作区 19 项 Rust 测试通过，另一个 Cargo 工作区 1 项防抖测试通过。`cargo fmt` 与 `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过 |
-| 真实 Rust Actor | CLI 录制 7 步并从文件回放，得到 44 行。19 步 TypeScript 对照逐步匹配，忽略第 4、17 步，产生 5 个可计量结果 |
-| 负对照 | 在隔离副本中分别将翻页改为按显示数推进、取消改为不注销、补齐失败映射到取候选失败、跳过回放事实校验，四项均触发对应断言。限于四个定向修改 |
-| Apple | Swift 6 + macOS dylib 实跑得到 19、39、44。SwiftUI 组件通过 arm64 iOS 17 模拟器目标类型检查 |
-| Android | Kotlin/JVM + JNA 真实调用同一 dylib，得到 19、39、44。Compose 组件通过编译 |
-| 移动目标 | 已安装的 Rust 1.90 工具链对 `search-demo` 运行 `cargo check --lib`，覆盖 `aarch64-apple-ios-sim` 和 `aarch64-linux-android` |
-| Web 与 Electron | Rust 1.98.0 构建 release Wasm，TypeScript 类型检查和 Vite 构建通过。Playwright 在 Chromium 和 Electron 上实跑分页、指标读取及清空、重置、精确匹配及关闭 |
-| HarmonyOS | ARM64 release 动态库构建通过，确认 ELF 架构、N-API 注册符号与动态链接。ArkTS 通过 DevEco SDK 语法解析 |
-
-未实跑 iOS、Android 或 HarmonyOS 设备。未测真实账号、网络、数据库、上报服务、长时间内存行为或产品性能，以上验证不覆盖这些范围。
+本地库为 `ui/harmony/generated/search-demo.har`。应用位于 `ui/harmony/entry/build/default/outputs/default/entry-default-unsigned.hap`。安装到真机还需要产品自己的签名。

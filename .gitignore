@@ -4,3 +4,9 @@
 **/generated/
 .DS_Store
 /mutants.out*/
+/ui/harmony/**/oh_modules/
+/ui/harmony/**/build/
+/ui/harmony/**/oh-package-lock.json5
+/ui/harmony/.hvigor/
+/ui/harmony/.idea/
+/ui/harmony/local.properties

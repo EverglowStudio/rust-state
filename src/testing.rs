@@ -1,8 +1,33 @@
 use super::{Admission, Effect, Feature, Input, Store, TaskId};
 use std::fmt::Debug;
 
-/// Strict test harness. Each call checks the entire state and ordered outputs.
-/// No timer, thread, SDK mock or implicit completion is involved.
+/// Write the expected UI and telemetry independently of the production mapper.
+pub struct Expected<W, F, V, M> {
+    pub effects: Vec<Effect<W>>,
+    pub facts: Vec<F>,
+    pub view: V,
+    pub metrics: Vec<M>,
+}
+
+impl<W, F, V: Default, M> Default for Expected<W, F, V, M> {
+    fn default() -> Self {
+        Self {
+            effects: vec![],
+            facts: vec![],
+            view: V::default(),
+            metrics: vec![],
+        }
+    }
+}
+
+type ExpectedOf<S> = Expected<
+    <S as Feature>::Work,
+    <S as Feature>::Fact,
+    <S as Feature>::View,
+    <S as Feature>::Metric,
+>;
+
+/// Exhaustive deterministic assertions. No task runs until the test supplies a reply.
 #[must_use = "call finish() after asserting all steps"]
 pub struct TestStore<S> {
     store: Store<S>,
@@ -15,6 +40,8 @@ where
     S: Feature + Clone + Debug + PartialEq,
     S::Work: Debug + PartialEq,
     S::Fact: Debug + PartialEq,
+    S::View: Debug + PartialEq,
+    S::Metric: Debug + PartialEq,
 {
     pub fn new(state: S) -> Self {
         Self {
@@ -24,7 +51,6 @@ where
         }
     }
 
-    /// Advance the injected clock. Deliver any due timer explicitly with receive.
     pub fn advance_ms(&mut self, delta: u64) {
         self.now_ms = self.now_ms.checked_add(delta).expect("test clock overflow");
     }
@@ -34,16 +60,9 @@ where
         &mut self,
         intent: S::Intent,
         change: impl FnOnce(&mut S),
-        effects: impl AsRef<[Effect<S::Work>]>,
-        facts: impl AsRef<[S::Fact]>,
+        expected: ExpectedOf<S>,
     ) {
-        self.check(
-            Input::Send(intent),
-            Admission::Applied,
-            change,
-            effects.as_ref(),
-            facts.as_ref(),
-        );
+        self.check(Input::Send(intent), Admission::Applied, change, expected);
     }
 
     #[track_caller]
@@ -52,32 +71,19 @@ where
         id: TaskId,
         reply: S::Reply,
         change: impl FnOnce(&mut S),
-        effects: impl AsRef<[Effect<S::Work>]>,
-        facts: impl AsRef<[S::Fact]>,
+        expected: ExpectedOf<S>,
     ) {
         self.check(
             Input::Receive { id, reply },
             Admission::Applied,
             change,
-            effects.as_ref(),
-            facts.as_ref(),
+            expected,
         );
     }
 
-    /// Explicitly exercise a cancellation race or duplicate delivery.
     #[track_caller]
     pub fn late(&mut self, id: TaskId, reply: S::Reply) {
-        assert!(
-            (1..=self.store.tasks.last).contains(&id),
-            "task was never issued"
-        );
-        self.check(
-            Input::Receive { id, reply },
-            Admission::Stale,
-            |_| {},
-            &[],
-            &[],
-        );
+        self.unchanged(id, reply, Admission::Stale);
     }
 
     #[track_caller]
@@ -86,8 +92,19 @@ where
             reason,
             Admission::UnknownTask | Admission::InvalidReply
         ));
+        self.unchanged(id, reply, reason);
+    }
+
+    #[track_caller]
+    fn unchanged(&mut self, id: TaskId, reply: S::Reply, reason: Admission) {
         let active = self.store.pending().clone();
-        self.check(Input::Receive { id, reply }, reason, |_| {}, &[], &[]);
+        let expected = Expected {
+            effects: vec![],
+            facts: vec![],
+            view: self.store.state().view(),
+            metrics: vec![],
+        };
+        self.check(Input::Receive { id, reply }, reason, |_| {}, expected);
         assert_eq!(self.store.pending(), &active, "rejection consumed a task");
     }
 
@@ -97,17 +114,19 @@ where
         input: Input<S::Intent, S::Reply>,
         admission: Admission,
         change: impl FnOnce(&mut S),
-        effects: &[Effect<S::Work>],
-        facts: &[S::Fact],
+        expected: ExpectedOf<S>,
     ) {
-        let mut expected = self.store.state().clone();
-        change(&mut expected);
-        let step = self.store.dispatch_at(self.now_ms, input);
+        let mut state = self.store.state().clone();
+        change(&mut state);
+        let tx = self.store.dispatch_at(self.now_ms, input);
+        let step = tx.step;
         let seq = step.seq;
         assert_eq!(step.admission, admission, "step {seq} admission");
-        assert_eq!(self.store.state(), &expected, "step {seq} state");
-        assert_eq!(step.effects, effects, "step {seq} effects");
-        assert_eq!(step.facts, facts, "step {seq} facts");
+        assert_eq!(self.store.state(), &state, "step {seq} state");
+        assert_eq!(step.effects, expected.effects, "step {seq} effects");
+        assert_eq!(step.facts, expected.facts, "step {seq} facts");
+        assert_eq!(tx.view, expected.view, "step {seq} view");
+        assert_eq!(tx.metrics, expected.metrics, "step {seq} metrics");
     }
 
     #[track_caller]

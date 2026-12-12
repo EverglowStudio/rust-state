@@ -1,36 +1,58 @@
 #![cfg(not(target_arch = "wasm32"))]
-use search_demo::{Metric, Session};
+use futures_util::StreamExt;
+use search_demo::{Intent, MetricKind::*, Session, SessionError};
+use std::num::NonZeroUsize;
 use tokio::time::{Duration, timeout};
 
+fn start(query: &str) -> Intent {
+    Intent::Start {
+        query: query.into(),
+    }
+}
+
 #[tokio::test]
-async fn slow_observer_gets_the_latest_frame_without_double_counting() {
+async fn slow_observers_do_not_duplicate_metrics_or_lose_latest_state() {
     timeout(Duration::from_secs(3), async {
-        let session = Session::new();
-        let fast = session.subscribe();
-        let slow = session.subscribe();
-        assert_eq!(fast.next().await.unwrap().revision, 0);
-        assert!(!session.start("界".repeat(100)));
+        let session = Session::open().await.unwrap();
+        let mut fast = session.updates();
+        let mut slow = session.updates();
+        assert_eq!(fast.next().await.unwrap().unwrap().revision, 0);
+        assert!(matches!(
+            session.dispatch(start(&"界".repeat(100))).await,
+            Err(SessionError::QueryTooLong)
+        ));
         session.enable_metrics(true);
-        assert!(session.start("rust".into()));
+        session.dispatch(start("rust")).await.unwrap();
         let first = loop {
-            let frame = fast.next().await.unwrap();
-            if !frame.pending {
+            let frame = fast.next().await.unwrap().unwrap();
+            if !frame.view.pending {
                 break frame;
             }
         };
-        assert_eq!(first.rows.len(), 19);
-        assert_eq!(slow.next().await.unwrap(), first);
-        assert_eq!(session.subscribe().next().await.unwrap(), first);
+        assert_eq!(first.view.rows.len(), 19);
+        // Fetch -> resolve involves two jobs but no visible change between them.
+        assert_eq!(first.revision, 2);
+        assert_eq!(slow.next().await.unwrap().unwrap(), first);
+        assert_eq!(session.updates().next().await.unwrap().unwrap(), first);
+        assert_eq!(session.snapshot().unwrap(), first);
         let report = session.drain_metrics();
-        assert_eq!(report.events, [Metric::PageNonempty]);
+        assert_eq!(
+            report.events.iter().map(|m| m.kind).collect::<Vec<_>>(),
+            [SearchStarted, PageNonempty]
+        );
         assert_eq!(report.dropped, 0);
         assert!(session.drain_metrics().events.is_empty());
-        assert!(session.more());
-        let ((), ()) = tokio::join!(session.shutdown(), session.shutdown());
-        assert!(fast.next().await.unwrap().closed);
+        session.dispatch(Intent::More).await.unwrap();
+        let (a, b) = tokio::join!(session.shutdown(), session.shutdown());
+        a.unwrap();
+        b.unwrap();
         assert!(fast.next().await.is_none());
-        assert!(session.subscribe().next().await.unwrap().closed);
-        assert!(!session.more());
+        assert!(session.updates().next().await.is_none());
+        assert!(session.snapshot().is_none());
+        assert!(matches!(
+            session.dispatch(Intent::More).await,
+            Err(SessionError::Closed)
+        ));
     })
     .await
     .unwrap();
@@ -38,59 +60,136 @@ async fn slow_observer_gets_the_latest_frame_without_double_counting() {
 
 #[tokio::test]
 async fn dropping_the_last_owner_wakes_a_waiting_reader() {
-    let session = Session::new();
-    let sub = session.subscribe();
-    assert_eq!(sub.next().await.unwrap().revision, 0);
+    let session = Session::open().await.unwrap();
+    let mut stream = session.updates();
+    assert_eq!(stream.next().await.unwrap().unwrap().revision, 0);
     drop(session);
-    let last = timeout(Duration::from_secs(2), sub.next())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(last.closed);
-}
-
-#[test]
-fn analytics_has_a_finite_wire_vocabulary() {
-    use search_demo::Fact::*;
-    let events = [
-        EmptySearch,
-        PageApplied { kept: 0 },
-        PageApplied { kept: 17 },
-        FetchFailed,
-        ResolveFailed,
-    ]
-    .map(Metric::from);
-    assert_eq!(
-        serde_json::to_value(events).unwrap(),
-        serde_json::json!([
-            "no_candidates",
-            "page_empty",
-            "page_nonempty",
-            "fetch_failed",
-            "resolve_failed"
-        ])
+    assert!(
+        timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 
 #[tokio::test]
-async fn recording_the_actual_actor_does_not_duplicate_effects_or_metrics() {
+async fn live_and_replay_share_a_transition_but_only_live_records() {
     timeout(Duration::from_secs(3), async {
-        let (session, recording) = Session::record_for_qa(std::num::NonZeroUsize::new(10).unwrap());
-        let sub = session.subscribe();
+        let (session, recording) = Session::record_for_qa(NonZeroUsize::new(10).unwrap()).unwrap();
+        let mut stream = session.updates();
         session.enable_metrics(true);
-        assert!(session.start("rust 45".into()));
+        session.dispatch(start("rust 45")).await.unwrap();
         let view = loop {
-            let v = sub.next().await.unwrap();
-            if !v.rows.is_empty() {
-                break v;
+            let view = stream.next().await.unwrap().unwrap().view;
+            if !view.rows.is_empty() {
+                break view;
             }
         };
-        session.shutdown().await;
-        assert_eq!(session.drain_metrics().events, [Metric::PageNonempty]);
-        let tape = recording.await.unwrap().unwrap();
+        session.shutdown().await.unwrap();
+        let events = session.drain_metrics().events;
+        assert_eq!(
+            events.iter().map(|m| m.kind).collect::<Vec<_>>(),
+            [SearchStarted, PageNonempty]
+        );
+        let json = serde_json::to_string(&events).unwrap();
+        assert!(!json.contains("rust") && !json.contains("45") && !json.contains("query"));
+        let tape = recording.await.unwrap();
         assert_eq!(tape.steps(), 3);
+        assert!(tape.transitions().last().unwrap().step.time_ms > 0);
+        assert_eq!(
+            tape.transitions()
+                .flat_map(|t| t.metrics.iter().copied())
+                .collect::<Vec<_>>(),
+            events
+        );
         assert_eq!(tape.replay().unwrap().rows, view.rows);
         assert!(session.drain_metrics().events.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn production_metrics_require_consent_and_can_be_revoked() {
+    let session = Session::open().await.unwrap();
+    session.dispatch(start("private")).await.unwrap();
+    assert!(session.drain_metrics().events.is_empty());
+    session.enable_metrics(true);
+    session.dispatch(start("another")).await.unwrap();
+    session.enable_metrics(false);
+    session.dispatch(Intent::Reset).await.unwrap();
+    session.enable_metrics(true);
+    assert!(session.drain_metrics().events.is_empty());
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_terminal_reply_ends_the_stream_with_an_error() {
+    use rust_state_uniffi::Engine;
+    use search_demo::{Reply, Search};
+    let engine = Engine::start(Search::default(), |_| async { Reply::Rows(vec![]) }).unwrap();
+    let mut stream = engine.updates();
+    engine.dispatch(start("bad driver")).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if stream
+                .next()
+                .await
+                .expect("expected terminal error")
+                .is_err()
+            {
+                break;
+            }
+        }
+        assert!(stream.next().await.is_none());
+        assert!(engine.shutdown().await.is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn superseding_an_in_flight_effect_drops_its_future_and_never_counts_a_result() {
+    use rust_state_uniffi::Engine;
+    use search_demo::{Reply, Search};
+    use tokio::sync::oneshot;
+    let (started, active) = oneshot::channel();
+    let (held, dropped) = oneshot::channel::<()>();
+    let mut signals = Some((started, held));
+    let (engine, tape) = Engine::record(
+        Search::default(),
+        move |_| {
+            let signals = signals.take();
+            async move {
+                if let Some((started, _guard)) = signals {
+                    let _ = started.send(());
+                    std::future::pending::<()>().await;
+                }
+                Reply::Candidates(vec![])
+            }
+        },
+        NonZeroUsize::new(5).unwrap(),
+    )
+    .unwrap();
+    timeout(Duration::from_secs(2), async {
+        engine.enable_metrics(true);
+        engine.dispatch(start("old")).await.unwrap();
+        active.await.unwrap();
+        engine.dispatch(start("new")).await.unwrap();
+        assert!(dropped.await.is_err());
+        let mut stream = engine.updates();
+        while stream.next().await.unwrap().unwrap().view.pending {}
+        engine.shutdown().await.unwrap();
+        assert_eq!(
+            engine
+                .drain_metrics()
+                .events
+                .iter()
+                .map(|e| e.kind)
+                .collect::<Vec<_>>(),
+            [SearchStarted, SearchStarted, NoCandidates]
+        );
+        assert_eq!(tape.await.unwrap().replay().unwrap().query, "new");
     })
     .await
     .unwrap();

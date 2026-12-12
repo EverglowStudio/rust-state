@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 pub use metrics::{Batch, Metrics};
 pub use replay::{Mismatch, Recorder, Recording, Tape};
-pub use testing::TestStore;
+pub use testing::{Expected, TestStore};
 
 /// Unique within a store. Never route a reply to another session.
 pub type TaskId = u64;
@@ -64,12 +64,51 @@ pub struct Step<W, F> {
     pub facts: Vec<F>,
 }
 
+/// One decision shared by publication, execution, testing and QA. Only the
+/// allowlisted metrics leave through the analytics channel. Input may contain PII.
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct Transition<I, R, W, F, V, M> {
+    pub input: Input<I, R>,
+    pub step: Step<W, F>,
+    pub view: V,
+    pub metrics: Vec<M>,
+}
+
+pub type TransitionOf<S> = Transition<
+    <S as Feature>::Intent,
+    <S as Feature>::Reply,
+    <S as Feature>::Work,
+    <S as Feature>::Fact,
+    <S as Feature>::View,
+    <S as Feature>::Metric,
+>;
+
 /// The implementing value is the entire application state for this store.
 pub trait Feature: Sized {
     type Intent;
     type Reply;
     type Work;
     type Fact;
+    type View;
+    type Metric;
+
+    /// Read-only product projections. Use () for headless features.
+    fn view(&self) -> Self::View;
+
+    /// Pure allowlist projection for applied inputs only. No SDK calls here.
+    fn metrics(
+        &self,
+        _input: &Input<Self::Intent, Self::Reply>,
+        _step: &Step<Self::Work, Self::Fact>,
+    ) -> Vec<Self::Metric> {
+        Vec::new()
+    }
 
     /// Stable name plus rules revision, checked before replay.
     const SCHEMA: &'static str;
@@ -82,12 +121,17 @@ pub trait Feature: Sized {
     /// Pure, synchronous transition. Supply time, randomness and I/O as inputs.
     fn reduce(
         &mut self,
-        input: Input<Self::Intent, Self::Reply>,
+        input: &Input<Self::Intent, Self::Reply>,
         cx: &mut Context<Self::Work, Self::Fact>,
     );
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 struct Tasks {
     last: TaskId,
     active: BTreeSet<TaskId>,
@@ -127,6 +171,12 @@ impl<W, F> Context<'_, W, F> {
 }
 
 /// One owner serializes inputs. Only the reducer gets mutable state access.
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct Store<S> {
     state: S,
     seq: u64,
@@ -153,15 +203,15 @@ impl<S: Feature> Store<S> {
         &self.tasks.active
     }
 
-    pub fn send(&mut self, intent: S::Intent) -> Step<S::Work, S::Fact> {
+    pub fn send(&mut self, intent: S::Intent) -> TransitionOf<S> {
         self.dispatch(Input::Send(intent))
     }
 
-    pub fn receive(&mut self, id: TaskId, reply: S::Reply) -> Step<S::Work, S::Fact> {
+    pub fn receive(&mut self, id: TaskId, reply: S::Reply) -> TransitionOf<S> {
         self.dispatch(Input::Receive { id, reply })
     }
 
-    pub fn dispatch(&mut self, input: Input<S::Intent, S::Reply>) -> Step<S::Work, S::Fact> {
+    pub fn dispatch(&mut self, input: Input<S::Intent, S::Reply>) -> TransitionOf<S> {
         self.dispatch_at(self.time_ms, input)
     }
 
@@ -171,7 +221,7 @@ impl<S: Feature> Store<S> {
         &mut self,
         time_ms: u64,
         input: Input<S::Intent, S::Reply>,
-    ) -> Step<S::Work, S::Fact> {
+    ) -> TransitionOf<S> {
         self.seq = self.seq.checked_add(1).expect("input sequence exhausted");
         let admission = match &input {
             _ if time_ms < self.time_ms => Admission::TimeWentBack,
@@ -198,13 +248,23 @@ impl<S: Feature> Store<S> {
         if admission == Admission::Applied {
             self.time_ms = time_ms;
             self.state.reduce(
-                input,
+                &input,
                 &mut Context {
                     tasks: &mut self.tasks,
                     step: &mut step,
                 },
             );
         }
-        step
+        let metrics = if admission == Admission::Applied {
+            self.state.metrics(&input, &step)
+        } else {
+            Vec::new()
+        };
+        Transition {
+            input,
+            step,
+            view: self.state.view(),
+            metrics,
+        }
     }
 }

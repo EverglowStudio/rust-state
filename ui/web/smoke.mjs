@@ -7,6 +7,7 @@ async function exercise(page, label) {
   page.setDefaultTimeout(7000);
   page.on("pageerror", error => console.error(error));
   const button = name => page.getByRole("button", { name, exact: true });
+  assert.equal(await page.evaluate(() => !!window.__uniffiBackend), label === "Electron");
   await page.getByLabel("本地打点").check();
   await button("搜索").click();
   for (const n of [19, 39, 44]) {
@@ -16,9 +17,13 @@ async function exercise(page, label) {
   }
   assert.equal(await page.getByText("Rust 20", { exact: true }).count(), 0);
   await button("读取并清空").click();
-  await page.getByText("page_nonempty · page_nonempty · page_nonempty", { exact: true }).waitFor();
+  await page.getByText("SearchStarted · PageNonempty · MoreStarted · PageNonempty · MoreStarted · PageNonempty", { exact: true }).waitFor();
   await button("读取并清空").click();
   await page.getByText("暂无新事件", { exact: true }).waitFor();
+  await page.getByLabel("关键词").fill("界".repeat(100));
+  await button("搜索").click();
+  await page.getByText("关键词超过 256 字节，请缩短后重试。", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("listitem").count(), 44);
   await button("清空").click();
   await page.getByRole("listitem").first().waitFor({ state: "detached" });
   await page.getByLabel("关键词").fill("rust 45");
@@ -29,9 +34,9 @@ async function exercise(page, label) {
   await button("搜索").click();
   await page.getByText("共 0 条", { exact: true }).waitFor();
   await button("读取并清空").click();
-  await page.getByText("page_nonempty", { exact: true }).waitFor();
+  await page.getByText("SearchStarted · PageNonempty", { exact: true }).waitFor();
   await page.evaluate(() => window.shutdownSearch());
-  console.log(label + " pages [19, 39, 44], three facts, reset, single match, shutdown OK");
+  console.log(label + " pages [19, 39, 44], metrics, validation, reset, single match, shutdown OK");
 }
 
 if (process.env.ELECTRON_PATH) {

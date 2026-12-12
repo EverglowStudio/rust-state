@@ -1,11 +1,12 @@
-use rust_state_core::{Context, Feature, Input, TaskId};
+use rust_state_core::{Context, Feature, Input, Step, TaskId};
 use serde::{Deserialize, Serialize};
 
 const PAGE: usize = 20;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum Intent {
-    Start(String),
+    Start { query: String },
+    Retry,
     More,
     Reset,
 }
@@ -32,10 +33,12 @@ pub enum Fact {
 }
 
 /// Closed vocabulary at the export boundary. No user-controlled strings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Enum))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "snake_case")]
-pub enum Metric {
+pub enum MetricKind {
+    SearchStarted,
+    MoreStarted,
+    RetryStarted,
     NoCandidates,
     PageEmpty,
     PageNonempty,
@@ -43,8 +46,8 @@ pub enum Metric {
     ResolveFailed,
 }
 
-impl From<Fact> for Metric {
-    fn from(fact: Fact) -> Self {
+impl From<&Fact> for MetricKind {
+    fn from(fact: &Fact) -> Self {
         match fact {
             Fact::EmptySearch => Self::NoCandidates,
             Fact::PageApplied { kept: 0 } => Self::PageEmpty,
@@ -55,23 +58,49 @@ impl From<Fact> for Metric {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum Latency {
+    Under50Ms,
+    Under200Ms,
+    Under1S,
+    Under5S,
+    AtLeast5S,
+}
+
+impl From<u64> for Latency {
+    fn from(ms: u64) -> Self {
+        match ms {
+            0..50 => Self::Under50Ms,
+            50..200 => Self::Under200Ms,
+            200..1000 => Self::Under1S,
+            1000..5000 => Self::Under5S,
+            _ => Self::AtLeast5S,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct Metric {
+    pub kind: MetricKind,
+    pub latency: Option<Latency>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct Row {
     pub id: u32,
     pub title: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
-pub struct Snapshot {
-    pub revision: u64,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct SearchView {
+    pub query: String,
     pub rows: Vec<Row>,
     pub pending: bool,
     pub more: bool,
     pub failed: bool,
-    pub closed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +113,8 @@ pub enum Stage {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Search {
+    pub query: String,
+    pub started_ms: u64,
     pub pending: Option<(TaskId, Stage)>,
     pub candidates: Vec<u32>,
     pub offset: usize,
@@ -92,15 +123,10 @@ pub struct Search {
 }
 
 impl Search {
-    pub fn view(&self, revision: u64) -> Snapshot {
-        Snapshot {
-            revision,
-            rows: self.rows.clone(),
-            pending: self.pending.is_some(),
-            more: self.offset < self.candidates.len() && (self.offset > 0 || self.failed),
-            failed: self.failed,
-            closed: false,
-        }
+    fn fetch(&mut self, cx: &mut Context<Work, Fact>) {
+        self.failed = false;
+        self.started_ms = cx.now_ms();
+        self.pending = Some((cx.run(Work::Fetch(self.query.clone())), Stage::Fetch));
     }
 
     fn page(&mut self, cx: &mut Context<Work, Fact>) {
@@ -110,7 +136,7 @@ impl Search {
         self.pending = Some((cx.run(Work::Resolve(ids)), Stage::Resolve { count }));
     }
 
-    fn complete(&mut self, reply: Reply, cx: &mut Context<Work, Fact>) {
+    fn complete(&mut self, reply: &Reply, cx: &mut Context<Work, Fact>) {
         let Some((_, stage)) = self.pending.take() else {
             return;
         };
@@ -119,7 +145,7 @@ impl Search {
                 if ids.is_empty() {
                     cx.fact(Fact::EmptySearch);
                 } else {
-                    self.candidates = ids;
+                    self.candidates.clone_from(ids);
                     self.page(cx);
                 }
             }
@@ -127,7 +153,7 @@ impl Search {
                 cx.fact(Fact::PageApplied {
                     kept: rows.len() as u32,
                 });
-                self.rows.extend(rows);
+                self.rows.extend_from_slice(rows);
                 // A missing row still consumes its candidate slot.
                 self.offset += count;
             }
@@ -153,7 +179,49 @@ impl Feature for Search {
     type Reply = Reply;
     type Work = Work;
     type Fact = Fact;
-    const SCHEMA: &'static str = "demo.search/v1";
+    type View = SearchView;
+    type Metric = Metric;
+    const SCHEMA: &'static str = "demo.search/v2";
+
+    fn view(&self) -> SearchView {
+        SearchView {
+            query: self.query.clone(),
+            rows: self.rows.clone(),
+            pending: self.pending.is_some(),
+            more: self.offset < self.candidates.len() && self.offset > 0,
+            failed: self.failed,
+        }
+    }
+
+    fn metrics(&self, input: &Input<Intent, Reply>, step: &Step<Work, Fact>) -> Vec<Metric> {
+        // Suppress blank queries, repeated taps while pending and exhausted cursors.
+        if let Input::Send(intent) = input {
+            if !step
+                .effects
+                .iter()
+                .any(|e| matches!(e, rust_state_core::Effect::Run { .. }))
+            {
+                return vec![];
+            }
+            let kind = match intent {
+                Intent::Start { .. } => MetricKind::SearchStarted,
+                Intent::More => MetricKind::MoreStarted,
+                Intent::Retry => MetricKind::RetryStarted,
+                Intent::Reset => return vec![],
+            };
+            return vec![Metric {
+                kind,
+                latency: None,
+            }];
+        }
+        step.facts
+            .iter()
+            .map(|fact| Metric {
+                kind: fact.into(),
+                latency: Some((step.time_ms - self.started_ms).into()),
+            })
+            .collect()
+    }
 
     fn accepts(&self, id: TaskId, reply: &Reply) -> bool {
         let Some((expected, stage)) = &self.pending else {
@@ -175,23 +243,34 @@ impl Feature for Search {
         }
     }
 
-    fn reduce(&mut self, input: Input<Intent, Reply>, cx: &mut Context<Work, Fact>) {
+    fn reduce(&mut self, input: &Input<Intent, Reply>, cx: &mut Context<Work, Fact>) {
         match input {
-            Input::Send(action @ (Intent::Start(_) | Intent::Reset)) => {
+            Input::Send(action @ (Intent::Start { .. } | Intent::Reset)) => {
                 if let Some((id, _)) = self.pending.take() {
                     cx.cancel(id);
                 }
                 *self = Self::default();
-                if let Intent::Start(query) = action {
-                    let query = query.trim();
-                    if !query.is_empty() {
-                        self.pending = Some((cx.run(Work::Fetch(query.to_owned())), Stage::Fetch));
+                if let Intent::Start { query } = action {
+                    self.query = query.trim().to_owned();
+                    if !self.query.is_empty() {
+                        self.fetch(cx);
                     }
                 }
             }
             Input::Send(Intent::More) => {
-                if self.pending.is_none() && self.offset < self.candidates.len() {
+                if !self.failed && self.pending.is_none() && self.offset < self.candidates.len() {
+                    self.started_ms = cx.now_ms();
                     self.page(cx);
+                }
+            }
+            Input::Send(Intent::Retry) => {
+                if self.failed && self.pending.is_none() {
+                    if self.candidates.is_empty() {
+                        self.fetch(cx);
+                    } else {
+                        self.started_ms = cx.now_ms();
+                        self.page(cx);
+                    }
                 }
             }
             Input::Receive { reply, .. } => self.complete(reply, cx),

@@ -1,85 +1,56 @@
 # rust-state-core
 
-让多个 Rust 产品共用一套状态管理、测试、回放与打点机制。**业务状态由各产品的 Rust 类型定义，所有平台只提交意图、观察快照。** 根库默认零第三方依赖，开启 `serde` 后可以保存和读取测试轨迹。
+五端共用同一套 Rust 状态机。UI 提交 `Intent`，Rust 串行处理输入、执行异步工作，把带版本的只读快照交给各平台。一次决策产生一份 `Transition`，测试、打点和回放都能逐步检查它。
 
-[设计与取舍](docs/design.md) · [五端运行方式](docs/platforms.md) · [参考源码](docs/evidence.md) · [严格测试示例](demo/tests/search.rs) · [跨仓消费者](consumers/autosave/src/lib.rs)
+[设计与取舍](docs/design.md) · [五端调用与构建](docs/platforms.md) · [调研依据](docs/evidence.md) · [TCA 式测试](demo/tests/search.rs) · [真实 Actor 回放](demo/examples/replay.rs)
 
-## 先跑一次
+## 先跑搜索
 
-仓库工具链固定为 Rust 1.98.0。在仓库根目录执行以下命令。
+仓库固定 Rust 1.98.0。以下命令在仓库根目录执行。首次构建需要获取 [EverglowStudio/uniffi-rs](https://github.com/EverglowStudio/uniffi-rs/tree/9339bfdc850109c685f5c5e17119800fa07288fb) 及其依赖。
 
 ```sh
 cargo run --locked -p search-demo --example session
 tools/check.sh
 ```
 
-第一条命令启动真实的 Rust 会话。合成目录有 45 个候选，第 20 条已被删除，三页分别显示 **19、39、44** 条。第二条执行格式检查、Clippy、工作区测试、独立消费者测试，并通过同一个异步会话录制后离线回放。
-
-要保留一份可检查的轨迹，使用新的输出文件名。
+合成目录有 45 个候选，编号 20 的记录已删除。每次取 20 个候选，三页累计显示 **19、39、44 行**。三次有效请求各有一个开始事件和一个结果事件。指标默认关闭，示例显式开启并读出本地事件，未接入线上统计。
 
 ```sh
-cargo run --locked -p search-demo --example replay -- record target/search-qa.json
-cargo run --locked -p search-demo --example replay -- verify target/search-qa.json
+dir=$(mktemp -d)
+cargo run --locked -p search-demo --example replay -- record "$dir/qa.json"
+cargo run --locked -p search-demo --example replay -- verify "$dir/qa.json"
 ```
 
-录制过程输出 3 次 `PageNonempty`。验证过程只输出 `replayed 7 steps, 44 rows`。另有一份来自独立 TypeScript 宿主的 [19 步对照](demo/tests/host_trace.rs)，覆盖取消、过期应答、失败重试和换账号。两份数据都是合成样本。
+两次验证都应输出 `replayed 7 steps, 44 rows`。只有录制命令启动 Actor。验证命令从检查点重算决策，不执行请求，也不写入打点队列。文件包含原始输入和状态，只可用于可信的合成 QA 数据。
 
-## 在其他仓库使用
+## 在其他仓库复用
 
-将下列内容放进业务仓的 `Cargo.toml`。路径以两个仓库并列放置为例，路径相对于声明它的清单。如果只需要内存中的状态、测试和回放，去掉 `features` 即可。
+| 所需能力 | 引入的包 | 业务仓负责 |
+| --- | --- | --- |
+| 纯状态转换、虚拟时间、穷尽断言、内存回放、指标缓冲 | [rust-state-core](src/lib.rs)，默认零第三方依赖 | 定义 `Feature`，按需开启 `serde` |
+| 共享异步运行时、任务取消、快照订阅、指标收集和 QA 录制 | [rust-state-uniffi](runtime/src/lib.rs) | 把仓库或 SDK 封装为 `Work → Future<Reply>`，导出具体会话和 DTO |
+| 一份完整接线示例 | [search-demo](demo/src/session.rs) | 参考搜索流程，业务仓无需依赖这个包 |
+
+并列目录的消费项目可以使用以下清单。团队共享时可将前两个路径改成同一 Git 地址和固定的 `rev`。只用同步内核的项目只需第一行依赖。
 
 ```toml
 [dependencies]
 rust-state-core = { path = "../rust-state-core", features = ["serde"] }
+rust-state-uniffi = { path = "../rust-state-core/runtime" }
+uniffi = { git = "https://github.com/EverglowStudio/uniffi-rs.git", rev = "9339bfdc850109c685f5c5e17119800fa07288fb", default-features = false, features = ["macro-scaffolding", "async-runtime", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
 ```
 
-当团队准备好自己的 Git 远端后，改用 `git` 和固定的 `rev`。本仓库还没有发布到注册表。由消费仓定义 `Feature`、副作用执行器、可公开的指标和跨语言 DTO。消费仓无需引入 `search-demo`、Tokio 或 UniFFI。
+若消费仓已把同一提交检出到 `uniffi-rs/`，保留自己的 `uniffi` 路径依赖，在**最外层工作区**加下列配置。用 `cargo tree -i uniffi_core` 确认整个应用解析到同一份运行时。
 
-```rust
-use rust_state_core::{Context, Feature, Input, Store};
-
-#[derive(Default)]
-struct Counter(u32);
-
-impl Feature for Counter {
-    type Intent = ();
-    type Reply = ();
-    type Work = ();
-    type Fact = ();
-    const SCHEMA: &'static str = "counter/v1";
-
-    fn reduce(&mut self, input: Input<(), ()>, cx: &mut Context<(), ()>) {
-        if let Input::Send(()) = input {
-            self.0 += 1;
-            cx.fact(());
-        }
-    }
-}
-
-let mut store = Store::new(Counter::default());
-let step = store.send(());
-assert_eq!(store.state().0, 1);
-assert_eq!(step.facts, [()]);
+```toml
+[patch."https://github.com/EverglowStudio/uniffi-rs.git"]
+uniffi = { path = "uniffi-rs/uniffi" }
 ```
 
-[独立的草稿防抖工作区](consumers/autosave/Cargo.toml) 展示了带任务的用法。编辑后等待 300 毫秒，再次编辑会取消旧计时器。测试推进虚拟时间，注入迟到的旧计时器，只允许最新修订产生保存请求。
+[独立草稿防抖消费者](consumers/autosave/src/lib.rs)演示了只依赖根库的另一种业务。运行 `cargo test --locked --offline --manifest-path consumers/autosave/Cargo.toml` 即可验证取消、迟到计时器和保存请求。通用库和消费者均不依赖相邻工作目录。
 
-```sh
-cargo tree --offline --manifest-path consumers/autosave/Cargo.toml
-cargo test --locked --offline --manifest-path consumers/autosave/Cargo.toml
-```
+## 各端入口
 
-## 从哪段代码读起
+[SwiftUI](ui/apple/SearchPanel.swift) · [Compose](ui/android/SearchPanel.kt) · [React Worker](ui/web/src/worker.ts) · [Electron](ui/electron/main.cjs) · [ArkUI](ui/harmony/entry/src/main/ets/pages/SearchPanel.ets)
 
-| 关注点 | 入口 | 核心约束 |
-| --- | --- | --- |
-| 状态与任务 | [Feature、Store、Context](src/lib.rs) | 一个写入者。先校验答复，再消费任务，最后执行纯同步转换 |
-| TCA 式测试 | [TestStore](src/testing.rs) · [失败对照](tests/contracts.rs) | 每步断言完整状态、命令及事实，结束检查未完成任务 |
-| 确定性回放 | [Recorder 与 Tape](src/replay.rs) · [录制程序](demo/examples/replay.rs) | 重算命令，只比较结果。没有执行器或上报接口 |
-| 打点 | [有界缓冲](src/metrics.rs) · [搜索指标词表](demo/src/search.rs) | 默认关闭，可撤回，指标只从生效的业务事实产生 |
-| 产品示例 | [搜索状态机](demo/src/search.rs) · [异步会话](demo/src/session.rs) · [合成数据源](demo/src/catalog.rs) | 请求、取消、分页、订阅、关闭全部由 Rust 处理 |
-| 平台 | [SwiftUI](ui/apple/SearchPanel.swift) · [Compose](ui/android/SearchPanel.kt) · [React](ui/web/src/main.tsx) · [Electron](ui/electron/main.cjs) · [ArkUI](ui/harmony/SearchPanel.ets) | 原生页面示例和同一 Rust 会话，具体编译与运行范围见[验证记录](docs/platforms.md) |
-
-## 使用边界
-
-录制器会保存原始输入和每一步的状态，只用于可信的合成 QA 数据。业务宿主默认不会录制或发点。示例的数据源为本地模拟目录，没有连接聊天后端、落库或上传指标。移动端提供组件、绑定和验证程序，未包含签名后的整机应用。
+五端均从同一个 `#[uniffi::export] impl Session` 生成。Swift 和 Kotlin 消费原生流，Web 使用 Wasm Worker，Electron 使用生成的 N-API preload，HarmonyOS 使用生成的 ArkTS 和 OHOS Node-API。详细命令、构建机要求、ArkTS 生成器补丁与验证范围见[平台说明](docs/platforms.md)。

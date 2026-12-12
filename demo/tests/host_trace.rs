@@ -1,6 +1,6 @@
 //! Compare against a separately captured TypeScript consumer, then replay Rust.
 use rust_state_core::{Effect, Input, Metrics, Recorder, Recording};
-use search_demo::{Intent, Metric, Reply, Row, Search, Work};
+use search_demo::{Intent, MetricKind, Reply, Row, Search, Work};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
@@ -18,7 +18,11 @@ fn host_trace_matches_all_19_inputs_and_only_five_outcomes() {
         let raw = &frame["input"];
         let id = || raw["id"].as_u64().unwrap();
         let input = match raw["type"].as_str().unwrap() {
-            "start" => Input::Send(Intent::Start("synthetic".to_owned())),
+            "start" => Input::Send(Intent::Start {
+                query: "synthetic".to_owned(),
+            }),
+            // The historical host had one button for retry and pagination.
+            "more" if recorder.state().failed => Input::Send(Intent::Retry),
             "more" => Input::Send(Intent::More),
             "account_changed" => Input::Send(Intent::Reset),
             "fetched" => Input::Receive {
@@ -46,7 +50,8 @@ fn host_trace_matches_all_19_inputs_and_only_five_outcomes() {
             },
             other => panic!("unexpected input {other}"),
         };
-        let step = recorder.dispatch(input);
+        let tx = recorder.dispatch(input);
+        let step = tx.step;
         assert_eq!(frame["seq"], step.seq);
         if step.admission != rust_state_core::Admission::Applied {
             assert_eq!(step.admission, rust_state_core::Admission::Stale);
@@ -77,7 +82,7 @@ fn host_trace_matches_all_19_inputs_and_only_five_outcomes() {
             })
             .collect();
         assert_eq!(frame["commands"], json!(commands), "step {}", step.seq);
-        let v = recorder.state().view(step.seq);
+        let v = tx.view;
         assert_eq!(
             frame["view"],
             json!({
@@ -86,25 +91,44 @@ fn host_trace_matches_all_19_inputs_and_only_five_outcomes() {
             "step {}",
             step.seq
         );
-        for fact in step.facts {
-            metrics.record(Metric::from(fact));
+        for event in tx.metrics {
+            metrics.record(event);
         }
     }
     assert_eq!(ignored, [4, 17]);
+    let batch = metrics.drain();
+    assert_eq!(batch.dropped, 0);
     assert_eq!(
-        metrics.drain().events,
+        batch.events.iter().filter(|m| m.latency.is_some()).count(),
+        5
+    );
+    assert_eq!(
+        batch.events.iter().map(|m| m.kind).collect::<Vec<_>>(),
         [
-            Metric::PageNonempty,
-            Metric::ResolveFailed,
-            Metric::PageNonempty,
-            Metric::PageNonempty,
-            Metric::NoCandidates
+            MetricKind::SearchStarted,
+            MetricKind::SearchStarted,
+            MetricKind::PageNonempty,
+            MetricKind::MoreStarted,
+            MetricKind::ResolveFailed,
+            MetricKind::RetryStarted,
+            MetricKind::PageNonempty,
+            MetricKind::MoreStarted,
+            MetricKind::PageNonempty,
+            MetricKind::SearchStarted,
+            MetricKind::SearchStarted,
+            MetricKind::NoCandidates,
         ]
     );
-    let tape = recorder.finish().unwrap();
+    let tape = recorder.finish();
     assert_eq!(tape.steps(), 19);
     let bytes = serde_json::to_vec(&tape).unwrap();
     let parsed: Recording<Search> = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(parsed.replay().unwrap(), Search::default());
+    assert_eq!(
+        parsed.replay().unwrap(),
+        Search {
+            query: "synthetic".into(),
+            ..Search::default()
+        }
+    );
     assert!(metrics.drain().events.is_empty());
 }

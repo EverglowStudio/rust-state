@@ -1,19 +1,8 @@
-export type Intent =
-  | { type: "start"; query: string }
-  | { type: "metrics"; enabled: boolean }
-  | { type: "more" | "reset" | "drain" }
-  | { type: "shutdown" };
+import type { Intent, Report, Snapshot } from "../../generated/components/search_demo/index.js";
 
-export interface Snapshot {
-  revision: number;
-  rows: { id: number; title: string }[];
-  pending: boolean;
-  more: boolean;
-  failed: boolean;
-  closed: boolean;
-}
-
+// Only local transport controls live here. All business payloads come from UniFFI.
+export type Command = Intent | { tag: "Metrics"; enabled: boolean } | { tag: "Drain" } | { tag: "Shutdown" };
 export type Update =
   | { type: "snapshot"; value: Snapshot }
-  | { type: "report"; events: string[]; dropped: number }
+  | { type: "report"; value: Report }
   | { type: "closed" | "rejected" | "error" };

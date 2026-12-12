@@ -1,8 +1,8 @@
-//! Explicit QA recordings. No disk access, callbacks, executors or telemetry sinks.
-use super::{Feature, Input, Step, Store};
-use std::num::NonZeroUsize;
+//! Bounded QA recordings. No disk access, executors or telemetry sinks.
+use super::{Feature, Input, Store, Transition, TransitionOf};
+use std::{collections::VecDeque, num::NonZeroUsize};
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 #[derive(Clone, Debug)]
 #[cfg_attr(
@@ -10,25 +10,24 @@ const FORMAT: u32 = 1;
     derive(serde::Serialize, serde::Deserialize),
     serde(deny_unknown_fields)
 )]
-struct Frame<S, I, R, W, F> {
-    input: Input<I, R>,
-    output: Step<W, F>,
-    state: S,
+struct Frame<S, T> {
+    transition: T,
+    after: Store<S>,
 }
 
-/// Exact QA oracle. Contains raw data. Only record approved, bounded fixtures.
+/// Contains raw inputs and full private state. Only for trusted synthetic QA data.
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
     serde(deny_unknown_fields)
 )]
-pub struct Tape<S, I, R, W, F> {
+pub struct Tape<S, T> {
     format: u32,
     schema: String,
-    initial: S,
-    count: u64,
-    frames: Vec<Frame<S, I, R, W, F>>,
+    checkpoint: Store<S>,
+    end_seq: u64,
+    frames: VecDeque<Frame<S, T>>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -36,22 +35,20 @@ pub enum Mismatch {
     Format,
     Schema,
     Incomplete,
+    Checkpoint,
     Sequence(u64),
     Admission(u64),
     Effects(u64),
     Facts(u64),
     State(u64),
+    View(u64),
+    Metrics(u64),
+    Unfinished(u64),
 }
 
-pub type Recording<S> = Tape<
-    S,
-    <S as Feature>::Intent,
-    <S as Feature>::Reply,
-    <S as Feature>::Work,
-    <S as Feature>::Fact,
->;
+pub type Recording<S> = Tape<S, TransitionOf<S>>;
 
-/// Wrap a fresh store explicitly. The normal Store path never clones state.
+/// Explicit QA wrapper. Normal Store dispatch never clones the full state.
 pub struct Recorder<S: Feature> {
     store: Store<S>,
     limit: NonZeroUsize,
@@ -61,22 +58,20 @@ pub struct Recorder<S: Feature> {
 impl<S> Recorder<S>
 where
     S: Feature + Clone,
-    S::Intent: Clone,
-    S::Reply: Clone,
-    S::Work: Clone,
-    S::Fact: Clone,
+    TransitionOf<S>: Clone,
 {
     pub fn new(initial: S, limit: NonZeroUsize) -> Self {
+        let store = Store::new(initial);
         Self {
-            store: Store::new(initial.clone()),
-            limit,
             tape: Tape {
                 format: FORMAT,
                 schema: S::SCHEMA.to_owned(),
-                initial,
-                count: 0,
-                frames: Vec::new(),
+                checkpoint: store.clone(),
+                end_seq: 0,
+                frames: VecDeque::new(),
             },
+            store,
+            limit,
         }
     }
 
@@ -84,8 +79,7 @@ where
         self.store.state()
     }
 
-    /// Once full, keep processing live inputs but refuse an incomplete export.
-    pub fn dispatch(&mut self, input: Input<S::Intent, S::Reply>) -> Step<S::Work, S::Fact> {
+    pub fn dispatch(&mut self, input: Input<S::Intent, S::Reply>) -> TransitionOf<S> {
         self.dispatch_at(self.store.time_ms, input)
     }
 
@@ -93,78 +87,110 @@ where
         &mut self,
         time_ms: u64,
         input: Input<S::Intent, S::Reply>,
-    ) -> Step<S::Work, S::Fact> {
-        let capture = self.tape.frames.len() < self.limit.get();
-        let copy = capture.then(|| input.clone());
-        let output = self.store.dispatch_at(time_ms, input);
-        self.tape.count = output.seq;
-        if let Some(input) = copy {
-            self.tape.frames.push(Frame {
-                input,
-                output: output.clone(),
-                state: self.store.state().clone(),
-            });
+    ) -> TransitionOf<S> {
+        let tx = self.store.dispatch_at(time_ms, input);
+        if self.tape.frames.len() == self.limit.get() {
+            self.tape.checkpoint = self.tape.frames.pop_front().unwrap().after;
         }
-        output
+        self.tape.end_seq = tx.step.seq;
+        self.tape.frames.push_back(Frame {
+            transition: tx.clone(),
+            after: self.store.clone(),
+        });
+        tx
     }
 
-    pub fn finish(self) -> Result<Recording<S>, Mismatch> {
-        self.tape.check_length()?;
-        Ok(self.tape)
+    pub fn finish(self) -> Recording<S> {
+        self.tape
     }
 }
 
-impl<S, I, R, W, F> Tape<S, I, R, W, F> {
-    fn check_length(&self) -> Result<(), Mismatch> {
-        if self.frames.len() as u64 == self.count {
-            Ok(())
-        } else {
-            Err(Mismatch::Incomplete)
-        }
+impl<S, T> Tape<S, T> {
+    pub fn steps(&self) -> usize {
+        self.frames.len()
     }
-
-    pub fn steps(&self) -> u64 {
-        self.count
+    pub fn checkpoint_seq(&self) -> u64 {
+        self.checkpoint.seq
+    }
+    pub fn transitions(&self) -> impl Iterator<Item = &T> {
+        self.frames.iter().map(|frame| &frame.transition)
     }
 }
 
-impl<S, I, R, W, F> Tape<S, I, R, W, F>
+impl<S, I, R, W, F, V, M> Tape<S, Transition<I, R, W, F, V, M>>
 where
-    S: Feature<Intent = I, Reply = R, Work = W, Fact = F> + Clone + PartialEq,
+    S: Feature<Intent = I, Reply = R, Work = W, Fact = F, View = V, Metric = M> + Clone + PartialEq,
     I: Clone,
     R: Clone,
     W: PartialEq,
     F: PartialEq,
+    V: PartialEq,
+    M: PartialEq,
 {
-    /// Recompute each transition. Only a final state or first divergence escapes.
+    /// Strict completion for CI. Use replay_prefix to inspect an interrupted session.
     pub fn replay(&self) -> Result<S, Mismatch> {
+        let store = self.verify()?;
+        if !store.pending().is_empty() {
+            return Err(Mismatch::Unfinished(store.seq));
+        }
+        Ok(store.state)
+    }
+
+    pub fn replay_prefix(&self) -> Result<S, Mismatch> {
+        self.verify().map(|store| store.state)
+    }
+
+    fn verify(&self) -> Result<Store<S>, Mismatch> {
         if self.format != FORMAT {
             return Err(Mismatch::Format);
         }
         if self.schema != S::SCHEMA {
             return Err(Mismatch::Schema);
         }
-        self.check_length()?;
-        let mut store = Store::new(self.initial.clone());
+        if self.end_seq.checked_sub(self.checkpoint.seq) != Some(self.frames.len() as u64) {
+            return Err(Mismatch::Incomplete);
+        }
+        let mut store = self.checkpoint.clone();
+        if store
+            .tasks
+            .active
+            .iter()
+            .any(|id| !(1..=store.tasks.last).contains(id))
+            || (store.seq == 0 && (store.tasks.last != 0 || store.time_ms != 0))
+            || store.tasks.last == u64::MAX
+        {
+            return Err(Mismatch::Checkpoint);
+        }
         for frame in &self.frames {
-            let step = store.dispatch_at(frame.output.time_ms, frame.input.clone());
+            let expected = &frame.transition;
+            let actual = store.dispatch_at(expected.step.time_ms, expected.input.clone());
+            let step = actual.step;
             let seq = step.seq;
-            if seq != frame.output.seq {
+            if seq != expected.step.seq || seq != frame.after.seq {
                 return Err(Mismatch::Sequence(seq));
             }
-            if step.admission != frame.output.admission {
+            if step.admission != expected.step.admission {
                 return Err(Mismatch::Admission(seq));
             }
-            if step.effects != frame.output.effects {
+            if step.effects != expected.step.effects {
                 return Err(Mismatch::Effects(seq));
             }
-            if step.facts != frame.output.facts {
+            if step.facts != expected.step.facts {
                 return Err(Mismatch::Facts(seq));
             }
-            if store.state() != &frame.state {
+            if store.state != frame.after.state
+                || store.tasks != frame.after.tasks
+                || store.time_ms != frame.after.time_ms
+            {
                 return Err(Mismatch::State(seq));
             }
+            if actual.view != expected.view {
+                return Err(Mismatch::View(seq));
+            }
+            if actual.metrics != expected.metrics {
+                return Err(Mismatch::Metrics(seq));
+            }
         }
-        Ok(store.state)
+        Ok(store)
     }
 }

@@ -1,205 +1,107 @@
-use crate::{Intent, Metric, Reply, Search, Snapshot, catalog};
-use rust_state_core::{Effect, Input, Metrics, Mismatch, Recorder, Recording, Store, TaskId};
-use serde::Serialize;
-use std::{
-    future::Future,
-    num::NonZeroUsize,
-    pin::Pin,
-    sync::{Arc, Mutex},
-};
-use tokio::sync::{mpsc, oneshot, watch};
+use crate::{Intent, Metric, Search, SearchView, catalog};
+use futures_util::StreamExt;
+use rust_state_core::Recording;
+use rust_state_uniffi::{Engine, Published};
+use std::{num::NonZeroUsize, sync::Arc};
+use tokio::sync::oneshot;
+use uniffi::async_runtime::{BoxStream, actor::ActorError};
 
-pub type QaTape = Result<Recording<Search>, Mismatch>;
-enum Engine {
-    Live(Store<Search>),
-    Qa(Box<Recorder<Search>>, oneshot::Sender<QaTape>),
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum SessionError {
+    #[error("query exceeds 256 UTF-8 bytes")]
+    QueryTooLong,
+    #[error("session closed")]
+    Closed,
+    #[error("state writer failed")]
+    WriterFailed,
 }
 
-type SharedMetrics = Arc<Mutex<Metrics<Metric>>>;
-type Job = Pin<Box<dyn Future<Output = (TaskId, Reply)>>>;
+impl From<ActorError> for SessionError {
+    fn from(error: ActorError) -> Self {
+        match error {
+            ActorError::Closed | ActorError::Cancelled => Self::Closed,
+            _ => Self::WriterFailed,
+        }
+    }
+}
 
-#[derive(Serialize)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Snapshot {
+    pub revision: u64,
+    pub view: SearchView,
+}
+
+impl From<Published<SearchView>> for Snapshot {
+    fn from(value: Published<SearchView>) -> Self {
+        Self {
+            revision: value.revision,
+            view: value.view,
+        }
+    }
+}
+
+#[derive(uniffi::Record)]
 pub struct Report {
     pub events: Vec<Metric>,
     pub dropped: u64,
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Object))]
+#[derive(uniffi::Object)]
 pub struct Session {
-    inbox: mpsc::Sender<Intent>,
-    views: watch::Receiver<Snapshot>,
-    stop: watch::Sender<bool>,
-    metrics: SharedMetrics,
+    engine: Engine<Search>,
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Object))]
-pub struct Subscription {
-    // Each subscription has an independent read cursor, never shared with the writer.
-    cursor: tokio::sync::Mutex<watch::Receiver<Snapshot>>,
-}
-
-#[cfg_attr(not(target_arch = "wasm32"), uniffi::export)]
-impl Subscription {
-    pub async fn next(&self) -> Option<Snapshot> {
-        let mut cursor = self.cursor.lock().await;
-        cursor.changed().await.ok()?;
-        let view = cursor.borrow_and_update().clone();
-        Some(view)
-    }
-}
-
-#[cfg_attr(not(target_arch = "wasm32"), uniffi::export)]
+#[uniffi::export]
 impl Session {
-    #[cfg_attr(not(target_arch = "wasm32"), uniffi::constructor)]
-    pub fn new() -> Arc<Self> {
-        Self::spawn(Engine::Live(Store::new(Search::default())))
+    /// The fork enters its shared runtime for async constructors.
+    #[uniffi::constructor]
+    pub async fn open() -> Result<Arc<Self>, SessionError> {
+        let engine = Engine::start(Search::default(), catalog::execute)?;
+        Ok(Arc::new(Self { engine }))
     }
 
-    pub fn subscribe(&self) -> Arc<Subscription> {
-        let mut cursor = self.views.clone();
-        cursor.mark_changed();
-        Arc::new(Subscription {
-            cursor: tokio::sync::Mutex::new(cursor),
-        })
+    pub async fn dispatch(&self, intent: Intent) -> Result<(), SessionError> {
+        if matches!(&intent, Intent::Start { query } if query.len() > 256) {
+            return Err(SessionError::QueryTooLong);
+        }
+        Ok(self.engine.dispatch(intent).await?)
     }
 
-    /// False indicates saturation, excessive input or a closing session.
-    pub fn start(&self, query: String) -> bool {
-        query.len() <= 256 && self.enqueue(Intent::Start(query))
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        self.engine.snapshot().map(Into::into)
     }
 
-    pub fn more(&self) -> bool {
-        self.enqueue(Intent::More)
-    }
-
-    pub fn reset(&self) -> bool {
-        self.enqueue(Intent::Reset)
+    pub fn updates(&self) -> BoxStream<'static, Result<Snapshot, SessionError>> {
+        Box::pin(
+            self.engine
+                .updates()
+                .map(|v| v.map(Into::into).map_err(Into::into)),
+        )
     }
 
     pub fn enable_metrics(&self, enabled: bool) {
-        self.metrics.lock().unwrap().set_enabled(enabled);
+        self.engine.enable_metrics(enabled);
     }
 
     pub fn drain_metrics(&self) -> Report {
-        let batch = self.metrics.lock().unwrap().drain();
+        let batch = self.engine.drain_metrics();
         Report {
             events: batch.events,
             dropped: batch.dropped,
         }
     }
 
-    /// Idempotent. The writer drops its work before terminating the view stream.
-    pub async fn shutdown(&self) {
-        self.stop.send_replace(true);
-        let mut cursor = self.views.clone();
-        while cursor.changed().await.is_ok() {}
+    pub async fn shutdown(&self) -> Result<(), SessionError> {
+        Ok(self.engine.shutdown().await?)
     }
 }
 
 impl Session {
-    /// Rust-only entry for synthetic QA sessions. Never exported to end-user UI.
-    /// The receiver returns the processed prefix when the actor stops.
-    pub fn record_for_qa(limit: NonZeroUsize) -> (Arc<Self>, oneshot::Receiver<QaTape>) {
-        let (tx, rx) = oneshot::channel();
-        let capture = Recorder::new(Search::default(), limit);
-        (Self::spawn(Engine::Qa(Box::new(capture), tx)), rx)
+    /// Intentionally absent from generated bindings.
+    pub fn record_for_qa(
+        limit: NonZeroUsize,
+    ) -> Result<(Arc<Self>, oneshot::Receiver<Recording<Search>>), SessionError> {
+        let (engine, tape) = Engine::record(Search::default(), catalog::execute, limit)?;
+        Ok((Arc::new(Self { engine }), tape))
     }
-
-    fn spawn(engine: Engine) -> Arc<Self> {
-        let (inbox, rx) = mpsc::channel(32);
-        let (tx, views) = watch::channel(Snapshot::default());
-        let (stop, shutdown) = watch::channel(false);
-        let metrics = Arc::new(Mutex::new(Metrics::new(NonZeroUsize::new(64).unwrap())));
-        let output = metrics.clone();
-        #[cfg(not(target_arch = "wasm32"))]
-        std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .expect("demo runtime")
-                .block_on(run(engine, rx, tx, shutdown, output));
-        });
-        #[cfg(target_arch = "wasm32")]
-        wasm_bindgen_futures::spawn_local(run(engine, rx, tx, shutdown, output));
-        Arc::new(Self {
-            inbox,
-            views,
-            stop,
-            metrics,
-        })
-    }
-
-    fn enqueue(&self, intent: Intent) -> bool {
-        !*self.stop.borrow() && self.inbox.try_send(intent).is_ok()
-    }
-}
-
-async fn run(
-    mut engine: Engine,
-    mut rx: mpsc::Receiver<Intent>,
-    views: watch::Sender<Snapshot>,
-    mut shutdown: watch::Receiver<bool>,
-    metrics: SharedMetrics,
-) {
-    // Search allows at most one job. Dropping that future cancels the timer.
-    let mut job: Option<(TaskId, Job)> = None;
-    let mut revision = 0;
-    loop {
-        let input = tokio::select! {
-            biased;
-            _ = shutdown.changed() => break,
-            message = rx.recv() => match message {
-                Some(intent) => Input::Send(intent),
-                None => break,
-            },
-            (id, reply) = async { job.as_mut().unwrap().1.as_mut().await }, if job.is_some() => {
-                job = None;
-                Input::Receive { id, reply }
-            }
-        };
-        let (step, state) = match &mut engine {
-            Engine::Live(store) => (store.dispatch(input), store.state()),
-            Engine::Qa(recorder, _) => (recorder.dispatch(input), recorder.state()),
-        };
-        // The bundled driver only produces well-formed replies. A real driver must
-        // translate a protocol failure into a terminal failure or cancellation.
-        if !step.facts.is_empty() {
-            let mut sink = metrics.lock().unwrap();
-            for fact in step.facts {
-                sink.record(fact.into());
-            }
-        }
-        for effect in step.effects {
-            match effect {
-                Effect::Cancel { id } => {
-                    if job.as_ref().is_some_and(|j| j.0 == id) {
-                        job = None;
-                    }
-                }
-                Effect::Run { id, work } => {
-                    assert!(job.is_none(), "search launched overlapping requests");
-                    job = Some((
-                        id,
-                        Box::pin(async move { (id, catalog::execute(work).await) }),
-                    ));
-                }
-            }
-        }
-        let mut next = state.view(revision);
-        if *views.borrow() != next {
-            revision += 1;
-            next.revision = revision;
-            views.send_replace(next);
-        }
-    }
-    drop(job);
-    if let Engine::Qa(recorder, tx) = engine {
-        let _ = tx.send(recorder.finish());
-    }
-    views.send_replace(Snapshot {
-        closed: true,
-        revision: revision + 1,
-        ..Snapshot::default()
-    });
 }

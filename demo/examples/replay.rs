@@ -1,6 +1,7 @@
 //! Use the same actor as the five UIs, then verify a trusted synthetic QA tape.
+use futures_util::StreamExt;
 use rust_state_core::Recording;
-use search_demo::{Search, Session};
+use search_demo::{Intent, Search, Session};
 use std::{error::Error, fs, num::NonZeroUsize};
 
 #[tokio::main(flavor = "current_thread")]
@@ -8,12 +9,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let tape: Recording<Search> = match args.as_slice() {
         [mode, file] if mode == "record" => {
-            let (session, recorded) = Session::record_for_qa(NonZeroUsize::new(64).unwrap());
-            let stream = session.subscribe();
+            let (session, recorded) = Session::record_for_qa(NonZeroUsize::new(64).unwrap())?;
+            let mut stream = session.updates();
             session.enable_metrics(true);
-            assert!(session.start("rust".to_owned()));
+            session
+                .dispatch(Intent::Start {
+                    query: "rust".into(),
+                })
+                .await?;
             while let Some(view) = stream.next().await {
-                if view.closed || view.failed {
+                let view = view?.view;
+                if view.failed {
                     return Err("demo search failed".into());
                 }
                 if view.pending || view.rows.is_empty() {
@@ -22,11 +28,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 if !view.more {
                     break;
                 }
-                assert!(session.more());
+                session.dispatch(Intent::More).await?;
             }
-            session.shutdown().await;
+            session.shutdown().await?;
             println!("live metrics={:?}", session.drain_metrics().events);
-            let recording = recorded.await?.map_err(|e| format!("{e:?}"))?;
+            let recording = recorded.await?;
             let out = fs::File::create_new(file)?;
             serde_json::to_writer_pretty(out, &recording)?;
             recording

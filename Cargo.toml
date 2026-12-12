@@ -1,7 +1,10 @@
 [workspace]
-members = ["demo", "tools/bindgen"]
+members = ["demo", "runtime"]
 default-members = [".", "demo"]
 resolver = "3"
+
+[workspace.dependencies]
+uniffi = { git = "https://github.com/EverglowStudio/uniffi-rs.git", rev = "9339bfdc850109c685f5c5e17119800fa07288fb", default-features = false }
 
 [package]
 name = "rust-state-core"

@@ -1,24 +1,29 @@
 @main struct Smoke {
-    static func main() async {
-        let session = Session()
-        let feed = session.subscribe()
-        let first = await feed.next()
-        precondition(first?.revision == 0)
+    static func main() async throws {
+        let session = try await Session.open()
+        let feed = session.updates()
         session.enableMetrics(enabled: true)
-        precondition(session.start(query: "rust"))
         var pages: [Int] = []
-        while let frame = await feed.next(), !frame.closed {
-            if frame.pending { continue }
-            pages.append(frame.rows.count)
-            if frame.more {
-                precondition(session.more())
+        for try await snapshot in feed {
+            if snapshot.revision == 0 {
+                try await session.dispatch(intent: .start(query: "rust"))
+                continue
+            }
+            let view = snapshot.view
+            if view.pending { continue }
+            pages.append(view.rows.count)
+            if view.more {
+                try await session.dispatch(intent: .more)
             } else {
-                await session.shutdown()
+                try await session.shutdown()
             }
         }
+        try await feed.close()
         precondition(pages == [19, 39, 44])
-        precondition(session.drainMetrics().events == [.pageNonempty, .pageNonempty, .pageNonempty])
-        precondition(!session.more())
+        precondition(session.snapshot() == nil)
+        precondition(session.drainMetrics().events.map(\.kind) == [
+            .searchStarted, .pageNonempty, .moreStarted, .pageNonempty, .moreStarted, .pageNonempty
+        ])
         print("Swift pages", pages)
     }
 }
