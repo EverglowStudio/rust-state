@@ -1,5 +1,8 @@
-//! Run a long-lived UniFFI actor on the caller's executor.
+//! Share in-flight work or run a long-lived UniFFI actor on the caller's executor.
 #![forbid(unsafe_code)]
+
+mod in_flight;
+pub use in_flight::{InFlight, Ticket};
 
 use futures_util::{StreamExt, stream};
 use rust_state_core::{

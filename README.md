@@ -28,6 +28,7 @@ rust-state-core = { path = "../rust-state-core" }
 | --- | --- | --- |
 | 自己控制时钟、输入与回复 | 根库 [Store](consumers/autosave/src/main.rs) | 每次提交返回一次转换，宿主负责执行效果 |
 | 一次异步调用里串行写入、读回 | 根库 [run_operation](demo/examples/operation.rs) | 调用者的执行器得到最终结果，无须引入 UniFFI |
+| 多个调用者等待同一项工作 | 运行时 [InFlight](runtime/src/in_flight.rs) 和[受控示例](runtime/tests/in_flight.rs) | 每位调用者取得原结果，首次完成或最后一人退出时结算一次 |
 | 多次提交、取消和跨端订阅 | 运行时 [Engine](runtime/src/lib.rs) 与[会话](demo/src/session.rs) | dispatch 确认接纳，业务结果在快照流中，退出时关闭会话 |
 | 验证任务顺序与输出 | 根库 [TestStore](demo/tests/search.rs) | `finish()` 检查所有工作完成 |
 | 排查合成录制 | 根库 [Recording](src/replay.rs) 与[示例命令](demo/examples/replay.rs) | `replay()` 一次返回终态或首个结构偏差，`metrics()` 可单独读取指标 |
