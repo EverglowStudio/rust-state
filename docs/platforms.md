@@ -14,11 +14,9 @@
 
 ## 生成器为什么单独构建
 
-[根清单](../Cargo.toml)固定 `EverglowStudio/uniffi-rs@9339bfdc850109c685f5c5e17119800fa07288fb`，包含独立工作区 `f3522554` 的提交。该版本的 `async_runtime` 与后者相同。生成器的 `cli-ohos` 依赖带有 N-API 组件，和业务动态库在同一次 Cargo feature 合并中构建会引入未解析的 `_napi_*` 符号。
+[根清单](../Cargo.toml)固定 `EverglowStudio/uniffi-rs@ac09e6a9ba8305eac894f633841f629d62a8c7c4`。[build-bindgen.sh](../tools/build-bindgen.sh) 用 `cargo metadata --locked` 找到同一版本的 `uniffi/Cargo.toml`，直接用 fork 自带的 `Cargo.lock` 和 `cli-ohos` 构建 `uniffi-bindgen`。CLI 与业务动态库分两次构建，防止 Cargo 合并 feature 后把 N-API 依赖带进业务库，导致 `_napi_*` 符号无法解析。
 
-[build-bindgen.sh](../tools/build-bindgen.sh) 从 `cargo metadata --locked` 找出同一提交，使用 `git archive` 在 `target/` 中展开一份构建副本，以 fork 自带的 `Cargo.lock` 和 `cli-ohos` 构建 `uniffi-bindgen`。源码检出、Cargo 缓存和生成后的绑定均保持原样。
-
-[ArkTS 模板补丁](../tools/patches/ark-stream-owner.patch)只作用于该构建副本中的 `uniffi_js_facade/src/ark.rs`。在 DevEco SDK 6.0.2 下，原生成代码触发 `10605087` 与 `10505001`。补丁为捕获异常标明 `Error`，让对象只通过 `closeFromOwner()` 管理子流，保留 `ArkOutputStream<Snapshot>` 的元素类型，消除把具体视图流强转为 `UniFfiStream<ArkValue>` 的错误。升级 fork 时一起复查该补丁，补丁不再适用时构建会失败。HAR 使用本地 `0.1.0` 元数据，打包工具仍对模块版本、源码随包和缺少签名发出警告。当前包用于本地验证。
+[ArkTS 生成器](https://github.com/EverglowStudio/uniffi-rs/blob/ac09e6a9ba8305eac894f633841f629d62a8c7c4/uniffi_js_facade/src/ark.rs)在对象和会话内部通过 `ArkStreamLifecycle` 管理流。业务端保留 `UniFfiStream<Snapshot>` 的类型，清理时无需把快照强转为 `ArkValue`。原生拉取出错时，只有对象关闭引发的取消会被当作流结束，其余异常按 `Error` 重抛，符合 DevEco 的 `arkts-limited-throw` 规则。可在 fork 的[生命周期测试](https://github.com/EverglowStudio/uniffi-rs/blob/ac09e6a9ba8305eac894f633841f629d62a8c7c4/uniffi_bindgen_javascript/tests/ark-lifecycle.cjs)中查看记录解码、取消和清理断言。
 
 ## Rust 门面
 
@@ -158,4 +156,4 @@ rustup target add aarch64-unknown-linux-ohos
 tools/ohos.sh
 ```
 
-本地库为 `ui/harmony/generated/search-demo.har`。应用位于 `ui/harmony/entry/build/default/outputs/default/entry-default-unsigned.hap`。安装到真机还需要产品自己的签名。
+本地库为 `ui/harmony/generated/search-demo.har`。应用位于 `ui/harmony/entry/build/default/outputs/default/entry-default-unsigned.hap`。HAR 使用本地 `0.1.0` 元数据。打包工具会提示模块版本、源码随包和缺少签名，安装到真机还需要产品自己的签名。

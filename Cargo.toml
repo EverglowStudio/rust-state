@@ -4,7 +4,7 @@ default-members = [".", "demo"]
 resolver = "3"
 
 [workspace.dependencies]
-uniffi = { git = "https://github.com/EverglowStudio/uniffi-rs.git", rev = "9339bfdc850109c685f5c5e17119800fa07288fb", default-features = false }
+uniffi = { git = "https://github.com/EverglowStudio/uniffi-rs.git", rev = "ac09e6a9ba8305eac894f633841f629d62a8c7c4", default-features = false }
 
 [package]
 name = "rust-state-core"

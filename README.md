@@ -6,7 +6,7 @@
 
 ## 先跑搜索
 
-仓库固定 Rust 1.98.0。以下命令在仓库根目录执行。首次构建需要获取 [EverglowStudio/uniffi-rs](https://github.com/EverglowStudio/uniffi-rs/tree/9339bfdc850109c685f5c5e17119800fa07288fb) 及其依赖。
+仓库固定 Rust 1.98.0。以下命令在仓库根目录执行。首次构建需要获取 [EverglowStudio/uniffi-rs](https://github.com/EverglowStudio/uniffi-rs/tree/ac09e6a9ba8305eac894f633841f629d62a8c7c4) 及其依赖。
 
 ```sh
 cargo run --locked -p search-demo --example session
@@ -37,15 +37,10 @@ cargo run --locked -p search-demo --example replay -- verify "$dir/qa.json"
 [dependencies]
 rust-state-core = { path = "../rust-state-core", features = ["serde"] }
 rust-state-uniffi = { path = "../rust-state-core/runtime" }
-uniffi = { git = "https://github.com/EverglowStudio/uniffi-rs.git", rev = "9339bfdc850109c685f5c5e17119800fa07288fb", default-features = false, features = ["macro-scaffolding", "async-runtime", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
+uniffi = { git = "https://github.com/EverglowStudio/uniffi-rs.git", rev = "ac09e6a9ba8305eac894f633841f629d62a8c7c4", default-features = false, features = ["macro-scaffolding", "async-runtime", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
 ```
 
-若消费仓已把同一提交检出到 `uniffi-rs/`，保留自己的 `uniffi` 路径依赖，在**最外层工作区**加下列配置。用 `cargo tree -i uniffi_core` 确认整个应用解析到同一份运行时。
-
-```toml
-[patch."https://github.com/EverglowStudio/uniffi-rs.git"]
-uniffi = { path = "uniffi-rs/uniffi" }
-```
+建议消费仓与本仓使用相同的 UniFFI Git 地址和 `rev`。若使用子模块，请先把子模块对齐到相同提交，再在最外层工作区统一依赖来源。用 `cargo tree -i uniffi_core` 确认整个应用只解析到一份运行时。
 
 [独立草稿防抖消费者](consumers/autosave/src/lib.rs)演示了只依赖根库的另一种业务。运行 `cargo test --locked --offline --manifest-path consumers/autosave/Cargo.toml` 即可验证取消、迟到计时器和保存请求。通用库和消费者均不依赖相邻工作目录。
 
@@ -53,4 +48,4 @@ uniffi = { path = "uniffi-rs/uniffi" }
 
 [SwiftUI](ui/apple/SearchPanel.swift) · [Compose](ui/android/SearchPanel.kt) · [React Worker](ui/web/src/worker.ts) · [Electron](ui/electron/main.cjs) · [ArkUI](ui/harmony/entry/src/main/ets/pages/SearchPanel.ets)
 
-五端均从同一个 `#[uniffi::export] impl Session` 生成。Swift 和 Kotlin 消费原生流，Web 使用 Wasm Worker，Electron 使用生成的 N-API preload，HarmonyOS 使用生成的 ArkTS 和 OHOS Node-API。详细命令、构建机要求、ArkTS 生成器补丁与验证范围见[平台说明](docs/platforms.md)。
+五端均从同一个 `#[uniffi::export] impl Session` 生成。Swift 和 Kotlin 消费原生流，Web 使用 Wasm Worker，Electron 使用生成的 N-API preload，HarmonyOS 使用生成的 ArkTS 和 OHOS Node-API。详细命令、构建机要求、生成器版本与验证范围见[平台说明](docs/platforms.md)。

@@ -23,10 +23,10 @@
 
 | 讨论项 | 采用方式 |
 | --- | --- |
-| 通用异步执行器 | [fork 的 Actor](https://github.com/EverglowStudio/uniffi-rs/blob/9339bfdc850109c685f5c5e17119800fa07288fb/uniffi_core/src/async_runtime/actor/mod.rs) 串行处理输入，[托管任务](https://github.com/EverglowStudio/uniffi-rs/blob/9339bfdc850109c685f5c5e17119800fa07288fb/uniffi_core/src/async_runtime/actor/managed.rs)执行可取消工作 |
+| 通用异步执行器 | [fork 的 Actor](https://github.com/EverglowStudio/uniffi-rs/blob/ac09e6a9ba8305eac894f633841f629d62a8c7c4/uniffi_core/src/async_runtime/actor/mod.rs) 串行处理输入，[托管任务](https://github.com/EverglowStudio/uniffi-rs/blob/ac09e6a9ba8305eac894f633841f629d62a8c7c4/uniffi_core/src/async_runtime/actor/managed.rs)执行可取消工作 |
 | 回放容量 | [录制器](../src/replay.rs)把移出帧的步后状态、时间和任务表作为检查点。[容量为 1 的测试](../demo/tests/replay.rs)从在途任务恢复 |
 | 打点管线 | [纯指标映射](../demo/src/search.rs)与[授权缓冲](../src/metrics.rs)分开，回放校验映射但不采集 |
-| 多端绑定 | [fork 的运行时](https://github.com/EverglowStudio/uniffi-rs/blob/9339bfdc850109c685f5c5e17119800fa07288fb/uniffi_core/src/async_runtime/mod.rs)提供 `BoxStream`。[CLI](https://github.com/EverglowStudio/uniffi-rs/blob/9339bfdc850109c685f5c5e17119800fa07288fb/uniffi/src/cli/javascript.rs)生成 Wasm 和 N-API，[ArkTS 生成器](https://github.com/EverglowStudio/uniffi-rs/blob/9339bfdc850109c685f5c5e17119800fa07288fb/uniffi_js_facade/src/ark.rs)额外应用[本地补丁](../tools/patches/ark-stream-owner.patch) |
+| 多端绑定 | [fork 的运行时](https://github.com/EverglowStudio/uniffi-rs/blob/ac09e6a9ba8305eac894f633841f629d62a8c7c4/uniffi_core/src/async_runtime/mod.rs)提供 `BoxStream`。[CLI](https://github.com/EverglowStudio/uniffi-rs/blob/ac09e6a9ba8305eac894f633841f629d62a8c7c4/uniffi/src/cli/javascript.rs)生成 Wasm 和 N-API，[ArkTS 生成器](https://github.com/EverglowStudio/uniffi-rs/blob/ac09e6a9ba8305eac894f633841f629d62a8c7c4/uniffi_js_facade/src/ark.rs)直接生成带类型的快照流 |
 
 ## 对照样本来源
 
