@@ -1,10 +1,13 @@
 //! Bounded QA recordings. No disk access, executors or telemetry sinks.
-use super::{Feature, Input, Store, Transition, TransitionOf};
-use std::{collections::VecDeque, num::NonZeroUsize};
+use super::{Admission, Effect, Feature, Input, Store, Transition, TransitionOf};
+use std::{collections::VecDeque, fmt, num::NonZeroUsize};
+
+#[cfg(test)]
+mod tests;
 
 const FORMAT: u32 = 2;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -16,7 +19,7 @@ struct Frame<S, T> {
 }
 
 /// Contains raw inputs and full private state. Only for trusted synthetic QA data.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -28,6 +31,51 @@ pub struct Tape<S, T> {
     checkpoint: Store<S>,
     end_seq: u64,
     frames: VecDeque<Frame<S, T>>,
+}
+
+impl<S, T> fmt::Debug for Tape<S, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tape")
+            .field("checkpoint_seq", &self.checkpoint_seq())
+            .field("steps", &self.steps())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum InputKind {
+    Send,
+    Receive,
+}
+
+/// Structural counts from one recorded step. Contains no payloads or task IDs.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct TraceStep {
+    pub seq: u64,
+    pub input: InputKind,
+    pub admission: Admission,
+    pub runs: usize,
+    pub cancels: usize,
+    pub facts: usize,
+    pub metrics: usize,
+    pub pending: usize,
+}
+
+impl fmt::Display for TraceStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "step {} {:?} {:?} runs={} cancels={} facts={} metrics={} pending={}",
+            self.seq,
+            self.input,
+            self.admission,
+            self.runs,
+            self.cancels,
+            self.facts,
+            self.metrics,
+            self.pending
+        )
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -45,6 +93,31 @@ pub enum Mismatch {
     Metrics(u64),
     Unfinished(u64),
 }
+
+/// First strict replay failure. Paths use framework field names and zero-based
+/// list positions only. Feature-defined values, including map keys, are opaque.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Divergence {
+    pub mismatch: Mismatch,
+    pub path: String,
+}
+
+impl Mismatch {
+    fn at(self, path: impl Into<String>) -> Divergence {
+        Divergence {
+            mismatch: self,
+            path: path.into(),
+        }
+    }
+}
+
+impl fmt::Display for Divergence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} at {}", self.mismatch, self.path)
+    }
+}
+
+impl std::error::Error for Divergence {}
 
 pub type Recording<S> = Tape<S, TransitionOf<S>>;
 
@@ -112,9 +185,47 @@ impl<S, T> Tape<S, T> {
     pub fn checkpoint_seq(&self) -> u64 {
         self.checkpoint.seq
     }
+    /// Raw QA data, including inputs and task IDs. Use `trace()` for diagnostics.
     pub fn transitions(&self) -> impl Iterator<Item = &T> {
         self.frames.iter().map(|frame| &frame.transition)
     }
+}
+
+impl<S, I, R, W, F, V, M> Tape<S, Transition<I, R, W, F, V, M>> {
+    /// Inspect the retained steps in order without executing any feature code.
+    /// These summaries describe the recording. Call `verify()` to check it.
+    pub fn trace(&self) -> impl ExactSizeIterator<Item = TraceStep> + DoubleEndedIterator + '_ {
+        self.frames.iter().map(|frame| {
+            let tx = &frame.transition;
+            let step = &tx.step;
+            let runs = step
+                .effects
+                .iter()
+                .filter(|e| matches!(e, Effect::Run { .. }))
+                .count();
+            TraceStep {
+                seq: step.seq,
+                input: match tx.input {
+                    Input::Send(_) => InputKind::Send,
+                    Input::Receive { .. } => InputKind::Receive,
+                },
+                admission: step.admission,
+                runs,
+                cancels: step.effects.len() - runs,
+                facts: step.facts.len(),
+                metrics: tx.metrics.len(),
+                pending: frame.after.tasks.active.len(),
+            }
+        })
+    }
+}
+
+fn first_difference<T: PartialEq>(actual: &[T], expected: &[T]) -> Option<usize> {
+    actual
+        .iter()
+        .zip(expected)
+        .position(|(a, b)| a != b)
+        .or_else(|| (actual.len() != expected.len()).then_some(actual.len().min(expected.len())))
 }
 
 impl<S, I, R, W, F, V, M> Tape<S, Transition<I, R, W, F, V, M>>
@@ -127,28 +238,46 @@ where
     V: PartialEq,
     M: PartialEq,
 {
-    /// Strict completion for CI. Use replay_prefix to inspect an interrupted session.
+    /// Strictly verify completion without returning private state.
+    pub fn verify(&self) -> Result<(), Divergence> {
+        self.verify_complete().map(drop)
+    }
+
+    /// Strict completion for CI. Use `replay_prefix` to inspect an interrupted session.
     pub fn replay(&self) -> Result<S, Mismatch> {
-        let store = self.verify()?;
-        if !store.pending().is_empty() {
-            return Err(Mismatch::Unfinished(store.seq));
-        }
-        Ok(store.state)
+        self.verify_complete()
+            .map(|store| store.state)
+            .map_err(|e| e.mismatch)
     }
 
     pub fn replay_prefix(&self) -> Result<S, Mismatch> {
-        self.verify().map(|store| store.state)
+        self.verify_prefix()
+            .map(|store| store.state)
+            .map_err(|e| e.mismatch)
     }
 
-    fn verify(&self) -> Result<Store<S>, Mismatch> {
+    fn verify_complete(&self) -> Result<Store<S>, Divergence> {
+        let store = self.verify_prefix()?;
+        if !store.pending().is_empty() {
+            let path = if self.frames.is_empty() {
+                "checkpoint.tasks.active"
+            } else {
+                "after.tasks.active"
+            };
+            return Err(Mismatch::Unfinished(store.seq).at(path));
+        }
+        Ok(store)
+    }
+
+    fn verify_prefix(&self) -> Result<Store<S>, Divergence> {
         if self.format != FORMAT {
-            return Err(Mismatch::Format);
+            return Err(Mismatch::Format.at("format"));
         }
         if self.schema != S::SCHEMA {
-            return Err(Mismatch::Schema);
+            return Err(Mismatch::Schema.at("schema"));
         }
         if self.end_seq.checked_sub(self.checkpoint.seq) != Some(self.frames.len() as u64) {
-            return Err(Mismatch::Incomplete);
+            return Err(Mismatch::Incomplete.at("end_seq"));
         }
         let mut store = self.checkpoint.clone();
         if store
@@ -156,39 +285,61 @@ where
             .active
             .iter()
             .any(|id| !(1..=store.tasks.last).contains(id))
-            || (store.seq == 0 && (store.tasks.last != 0 || store.time_ms != 0))
-            || store.tasks.last == u64::MAX
         {
-            return Err(Mismatch::Checkpoint);
+            return Err(Mismatch::Checkpoint.at("checkpoint.tasks.active"));
+        }
+        if (store.seq == 0 && store.tasks.last != 0) || store.tasks.last == u64::MAX {
+            return Err(Mismatch::Checkpoint.at("checkpoint.tasks.last"));
+        }
+        if store.seq == 0 && store.time_ms != 0 {
+            return Err(Mismatch::Checkpoint.at("checkpoint.time_ms"));
         }
         for frame in &self.frames {
             let expected = &frame.transition;
             let actual = store.dispatch_at(expected.step.time_ms, expected.input.clone());
             let step = actual.step;
             let seq = step.seq;
-            if seq != expected.step.seq || seq != frame.after.seq {
-                return Err(Mismatch::Sequence(seq));
+            if seq != expected.step.seq {
+                return Err(Mismatch::Sequence(seq).at("transition.step.seq"));
+            }
+            if seq != frame.after.seq {
+                return Err(Mismatch::Sequence(seq).at("after.seq"));
             }
             if step.admission != expected.step.admission {
-                return Err(Mismatch::Admission(seq));
+                return Err(Mismatch::Admission(seq).at("transition.step.admission"));
             }
-            if step.effects != expected.step.effects {
-                return Err(Mismatch::Effects(seq));
+            if let Some(i) = first_difference(&step.effects, &expected.step.effects) {
+                let field = match (step.effects.get(i), expected.step.effects.get(i)) {
+                    (Some(Effect::Run { id: a, .. }), Some(Effect::Run { id: b, .. })) => {
+                        if a == b { ".work" } else { ".id" }
+                    }
+                    (Some(Effect::Cancel { .. }), Some(Effect::Cancel { .. })) => ".id",
+                    _ => "",
+                };
+                return Err(
+                    Mismatch::Effects(seq).at(format!("transition.step.effects[{i}]{field}"))
+                );
             }
-            if step.facts != expected.step.facts {
-                return Err(Mismatch::Facts(seq));
+            if let Some(i) = first_difference(&step.facts, &expected.step.facts) {
+                return Err(Mismatch::Facts(seq).at(format!("transition.step.facts[{i}]")));
             }
-            if store.state != frame.after.state
-                || store.tasks != frame.after.tasks
-                || store.time_ms != frame.after.time_ms
-            {
-                return Err(Mismatch::State(seq));
+            if store.state != frame.after.state {
+                return Err(Mismatch::State(seq).at("after.state"));
+            }
+            if store.tasks.last != frame.after.tasks.last {
+                return Err(Mismatch::State(seq).at("after.tasks.last"));
+            }
+            if store.tasks.active != frame.after.tasks.active {
+                return Err(Mismatch::State(seq).at("after.tasks.active"));
+            }
+            if store.time_ms != frame.after.time_ms {
+                return Err(Mismatch::State(seq).at("after.time_ms"));
             }
             if actual.view != expected.view {
-                return Err(Mismatch::View(seq));
+                return Err(Mismatch::View(seq).at("transition.view"));
             }
-            if actual.metrics != expected.metrics {
-                return Err(Mismatch::Metrics(seq));
+            if let Some(i) = first_difference(&actual.metrics, &expected.metrics) {
+                return Err(Mismatch::Metrics(seq).at(format!("transition.metrics[{i}]")));
             }
         }
         Ok(store)

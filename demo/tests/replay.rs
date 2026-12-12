@@ -19,50 +19,84 @@ fn sample(capacity: usize) -> Recorder<Search> {
 #[test]
 fn first_divergence_is_reported_with_no_raw_payload() {
     let valid = serde_json::to_value(sample(4).finish()).unwrap();
-    for (pointer, replacement, error) in [
-        ("/format", json!(1), Mismatch::Format),
-        ("/schema", json!("other/v1"), Mismatch::Schema),
-        ("/end_seq", json!(3), Mismatch::Incomplete),
+    for (pointer, replacement, error, path) in [
+        ("/format", json!(1), Mismatch::Format, "format"),
+        ("/schema", json!("other/v1"), Mismatch::Schema, "schema"),
+        ("/end_seq", json!(3), Mismatch::Incomplete, "end_seq"),
         (
             "/frames/0/transition/step/seq",
             json!(2),
             Mismatch::Sequence(1),
+            "transition.step.seq",
+        ),
+        (
+            "/frames/0/after/seq",
+            json!(2),
+            Mismatch::Sequence(1),
+            "after.seq",
         ),
         (
             "/frames/1/transition/input/Receive/id",
             json!(99),
             Mismatch::Admission(2),
+            "transition.step.admission",
         ),
         (
             "/frames/0/transition/input/Send/Start/query",
             json!("changed"),
             Mismatch::Effects(1),
+            "transition.step.effects[0].work",
         ),
         (
             "/frames/1/transition/step/facts",
             json!([]),
             Mismatch::Facts(2),
+            "transition.step.facts[0]",
         ),
         (
             "/frames/0/after/state/failed",
             json!(true),
             Mismatch::State(1),
+            "after.state",
+        ),
+        (
+            "/frames/0/after/tasks/active",
+            json!([]),
+            Mismatch::State(1),
+            "after.tasks.active",
+        ),
+        (
+            "/frames/0/after/tasks/last",
+            json!(2),
+            Mismatch::State(1),
+            "after.tasks.last",
+        ),
+        (
+            "/frames/0/after/time_ms",
+            json!(70),
+            Mismatch::State(1),
+            "after.time_ms",
         ),
         (
             "/frames/1/transition/view/failed",
             json!(true),
             Mismatch::View(2),
+            "transition.view",
         ),
         (
             "/frames/1/transition/metrics/0/latency",
             json!("under50_ms"),
             Mismatch::Metrics(2),
+            "transition.metrics[0]",
         ),
     ] {
         let mut data = valid.clone();
         *data.pointer_mut(pointer).unwrap() = replacement;
         let tape: Recording<Search> = serde_json::from_value(data).unwrap();
         assert_eq!(tape.replay(), Err(error), "{pointer}");
+        let detail = tape.verify().unwrap_err();
+        assert_eq!(detail.mismatch, error, "{pointer}");
+        assert_eq!(detail.path, path, "{pointer}");
     }
     let mut missing: Value = valid;
     missing["frames"].as_array_mut().unwrap().pop();
@@ -76,6 +110,8 @@ fn capacity_one_keeps_a_pending_checkpoint_and_replays_its_reply() {
     assert_eq!(tape.checkpoint_seq(), 1);
     assert_eq!(tape.steps(), 1);
     assert_eq!(tape.transitions().next().unwrap().step.seq, 2);
+    assert_eq!(tape.trace().next().unwrap().seq, 2);
+    tape.verify().unwrap();
     let restored: Recording<Search> =
         serde_json::from_slice(&serde_json::to_vec(&tape).unwrap()).unwrap();
     assert_eq!(
@@ -90,6 +126,7 @@ fn capacity_one_keeps_a_pending_checkpoint_and_replays_its_reply() {
     corrupt["checkpoint"]["tasks"]["active"] = json!([2]);
     let bad: Recording<Search> = serde_json::from_value(corrupt).unwrap();
     assert_eq!(bad.replay(), Err(Mismatch::Checkpoint));
+    assert_eq!(bad.verify().unwrap_err().path, "checkpoint.tasks.active");
 }
 
 #[test]
@@ -100,6 +137,7 @@ fn prefix_allows_pending_work_but_ci_requires_a_complete_flow() {
     }));
     let tape = recorder.finish();
     assert_eq!(tape.replay(), Err(Mismatch::Unfinished(3)));
+    assert_eq!(tape.verify().unwrap_err().mismatch, Mismatch::Unfinished(3));
     assert_eq!(
         tape.replay_prefix().unwrap().pending,
         Some((2, Stage::Fetch))

@@ -31,19 +31,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 session.dispatch(Intent::More).await?;
             }
             session.shutdown().await?;
-            println!("live metrics={:?}", session.drain_metrics().events);
+            println!("live metrics={}", session.drain_metrics().events.len());
             let recording = recorded.await?;
             let out = fs::File::create_new(file)?;
             serde_json::to_writer_pretty(out, &recording)?;
             recording
         }
-        [mode, file] if mode == "verify" => {
+        [mode, file] if mode == "verify" || mode == "inspect" => {
             if fs::metadata(file)?.len() > 4 * 1024 * 1024 {
                 return Err("fixture exceeds 4 MiB".into());
             }
-            serde_json::from_slice(&fs::read(file)?)?
+            // A parser error can quote private values or arbitrary keys.
+            let tape: Recording<Search> =
+                serde_json::from_slice(&fs::read(file)?).map_err(|_| "invalid QA recording")?;
+            if mode == "inspect" {
+                for step in tape.trace() {
+                    println!("{step}");
+                }
+                tape.verify().map_err(|e| format!("replay diverged: {e}"))?;
+                println!("verified {} steps", tape.steps());
+                return Ok(());
+            }
+            tape
         }
-        _ => return Err("usage: replay [record|verify] <trusted-fixture.json>".into()),
+        _ => return Err("usage: replay [record|verify|inspect] <trusted-fixture.json>".into()),
     };
     let state = tape
         .replay()

@@ -54,3 +54,45 @@ impl<M> Metrics<M> {
         }
     }
 }
+
+/// Collect one transition at a time through the same consent and eviction checks
+/// as individual events. The sink never needs the raw input or state.
+impl<M> Extend<M> for Metrics<M> {
+    fn extend<T: IntoIterator<Item = M>>(&mut self, events: T) {
+        for event in events {
+            self.record(event);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_transition_collection_preserves_order_consent_and_eviction_count() {
+        let mut sink = Metrics::new(NonZeroUsize::new(2).unwrap());
+        sink.extend([0, 1]);
+        sink.set_enabled(true);
+        sink.extend([2, 3]);
+        sink.extend([4, 5, 6]);
+        assert_eq!(
+            sink.drain(),
+            Batch {
+                events: vec![5, 6],
+                dropped: 3
+            }
+        );
+        sink.extend([7, 8, 9]);
+        sink.set_enabled(false);
+        sink.set_enabled(true);
+        sink.extend([10]);
+        assert_eq!(
+            sink.drain(),
+            Batch {
+                events: vec![10],
+                dropped: 0
+            }
+        );
+    }
+}

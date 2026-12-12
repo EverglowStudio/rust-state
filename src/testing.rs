@@ -1,36 +1,73 @@
 use super::{Admission, Effect, Feature, Input, Store, TaskId};
-use std::fmt::Debug;
+use std::{fmt::Debug, vec::IntoIter};
 
-/// Write the expected UI and telemetry independently of the production mapper.
-pub struct Expected<W, F, V, M> {
-    pub effects: Vec<Effect<W>>,
-    pub facts: Vec<F>,
-    pub view: V,
-    pub metrics: Vec<M>,
+/// Edit the previous expected state and view, and account for each output in order.
+/// The expectations start from the values supplied to [`TestStore::new`].
+pub struct Expected<'a, S: Feature> {
+    pub state: &'a mut S,
+    pub view: &'a mut S::View,
+    seq: u64,
+    effects: IntoIter<Effect<S::Work>>,
+    facts: IntoIter<S::Fact>,
+    metrics: IntoIter<S::Metric>,
 }
 
-impl<W, F, V: Default, M> Default for Expected<W, F, V, M> {
-    fn default() -> Self {
-        Self {
-            effects: vec![],
-            facts: vec![],
-            view: V::default(),
-            metrics: vec![],
+impl<S> Expected<'_, S>
+where
+    S: Feature,
+    S::Work: Debug + PartialEq,
+    S::Fact: Debug + PartialEq,
+    S::Metric: Debug + PartialEq,
+{
+    /// Check the next command and capture its ID for a state assertion or a later reply.
+    #[track_caller]
+    pub fn run(&mut self, work: S::Work) -> TaskId {
+        match self.effects.next() {
+            Some(Effect::Run { id, work: actual }) => {
+                assert_eq!(actual, work, "step {} effects: run", self.seq);
+                id
+            }
+            other => panic!(
+                "step {} effects: expected run {work:?}, got {other:?}",
+                self.seq
+            ),
         }
+    }
+
+    #[track_caller]
+    pub fn cancel(&mut self, id: TaskId) {
+        assert_eq!(
+            self.effects.next(),
+            Some(Effect::Cancel { id }),
+            "step {} effects: cancel",
+            self.seq
+        );
+    }
+
+    #[track_caller]
+    pub fn fact(&mut self, fact: S::Fact) {
+        assert_eq!(self.facts.next(), Some(fact), "step {} facts", self.seq);
+    }
+
+    #[track_caller]
+    pub fn metric(&mut self, metric: S::Metric) {
+        assert_eq!(
+            self.metrics.next(),
+            Some(metric),
+            "step {} metrics",
+            self.seq
+        );
     }
 }
 
-type ExpectedOf<S> = Expected<
-    <S as Feature>::Work,
-    <S as Feature>::Fact,
-    <S as Feature>::View,
-    <S as Feature>::Metric,
->;
-
 /// Exhaustive deterministic assertions. No task runs until the test supplies a reply.
+/// Return captured IDs from a step to refer to its tasks in subsequent steps.
+/// An empty closure asserts unchanged state and view, and no commands, facts or metrics.
 #[must_use = "call finish() after asserting all steps"]
-pub struct TestStore<S> {
+pub struct TestStore<S: Feature> {
     store: Store<S>,
+    expected_state: S,
+    expected_view: S::View,
     finished: bool,
     now_ms: u64,
 }
@@ -43,9 +80,14 @@ where
     S::View: Debug + PartialEq,
     S::Metric: Debug + PartialEq,
 {
-    pub fn new(state: S) -> Self {
+    /// Supply the initial view independently of the feature's projection.
+    #[track_caller]
+    pub fn new(state: S, expected_view: S::View) -> Self {
+        assert_eq!(state.view(), expected_view, "initial view");
         Self {
-            store: Store::new(state),
+            store: Store::new(state.clone()),
+            expected_state: state,
+            expected_view,
             finished: false,
             now_ms: 0,
         }
@@ -56,29 +98,22 @@ where
     }
 
     #[track_caller]
-    pub fn send(
+    pub fn send<T>(
         &mut self,
         intent: S::Intent,
-        change: impl FnOnce(&mut S),
-        expected: ExpectedOf<S>,
-    ) {
-        self.check(Input::Send(intent), Admission::Applied, change, expected);
+        expect: impl FnOnce(&mut Expected<'_, S>) -> T,
+    ) -> T {
+        self.check(Input::Send(intent), Admission::Applied, expect)
     }
 
     #[track_caller]
-    pub fn receive(
+    pub fn receive<T>(
         &mut self,
         id: TaskId,
         reply: S::Reply,
-        change: impl FnOnce(&mut S),
-        expected: ExpectedOf<S>,
-    ) {
-        self.check(
-            Input::Receive { id, reply },
-            Admission::Applied,
-            change,
-            expected,
-        );
+        expect: impl FnOnce(&mut Expected<'_, S>) -> T,
+    ) -> T {
+        self.check(Input::Receive { id, reply }, Admission::Applied, expect)
     }
 
     #[track_caller]
@@ -98,35 +133,35 @@ where
     #[track_caller]
     fn unchanged(&mut self, id: TaskId, reply: S::Reply, reason: Admission) {
         let active = self.store.pending().clone();
-        let expected = Expected {
-            effects: vec![],
-            facts: vec![],
-            view: self.store.state().view(),
-            metrics: vec![],
-        };
-        self.check(Input::Receive { id, reply }, reason, |_| {}, expected);
+        self.check(Input::Receive { id, reply }, reason, |_| {});
         assert_eq!(self.store.pending(), &active, "rejection consumed a task");
     }
 
     #[track_caller]
-    fn check(
+    fn check<T>(
         &mut self,
         input: Input<S::Intent, S::Reply>,
         admission: Admission,
-        change: impl FnOnce(&mut S),
-        expected: ExpectedOf<S>,
-    ) {
-        let mut state = self.store.state().clone();
-        change(&mut state);
+        expect: impl FnOnce(&mut Expected<'_, S>) -> T,
+    ) -> T {
         let tx = self.store.dispatch_at(self.now_ms, input);
-        let step = tx.step;
-        let seq = step.seq;
-        assert_eq!(step.admission, admission, "step {seq} admission");
-        assert_eq!(self.store.state(), &state, "step {seq} state");
-        assert_eq!(step.effects, expected.effects, "step {seq} effects");
-        assert_eq!(step.facts, expected.facts, "step {seq} facts");
-        assert_eq!(tx.view, expected.view, "step {seq} view");
-        assert_eq!(tx.metrics, expected.metrics, "step {seq} metrics");
+        let seq = tx.step.seq;
+        assert_eq!(tx.step.admission, admission, "step {seq} admission");
+        let mut expected = Expected {
+            state: &mut self.expected_state,
+            view: &mut self.expected_view,
+            seq,
+            effects: tx.step.effects.into_iter(),
+            facts: tx.step.facts.into_iter(),
+            metrics: tx.metrics.into_iter(),
+        };
+        let result = expect(&mut expected);
+        assert_eq!(expected.effects.next(), None, "step {seq} effects");
+        assert_eq!(expected.facts.next(), None, "step {seq} facts");
+        assert_eq!(expected.metrics.next(), None, "step {seq} metrics");
+        assert_eq!(self.store.state(), expected.state, "step {seq} state");
+        assert_eq!(&tx.view, expected.view, "step {seq} view");
+        result
     }
 
     #[track_caller]
@@ -140,7 +175,7 @@ where
     }
 }
 
-impl<S> Drop for TestStore<S> {
+impl<S: Feature> Drop for TestStore<S> {
     fn drop(&mut self) {
         if !self.finished && !std::thread::panicking() {
             panic!("TestStore dropped without finish()");

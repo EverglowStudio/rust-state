@@ -8,7 +8,7 @@ mod testing;
 use std::collections::BTreeSet;
 
 pub use metrics::{Batch, Metrics};
-pub use replay::{Mismatch, Recorder, Recording, Tape};
+pub use replay::{Divergence, InputKind, Mismatch, Recorder, Recording, Tape, TraceStep};
 pub use testing::{Expected, TestStore};
 
 /// Unique within a store. Never route a reply to another session.
@@ -155,6 +155,17 @@ impl<W, F> Context<'_, W, F> {
         let id = self.tasks.last;
         self.tasks.active.insert(id);
         self.step.effects.push(Effect::Run { id, work });
+        id
+    }
+
+    /// Replace the task in this feature-owned slot, cancelling it before the new run.
+    /// Clear the slot when handling its reply. Other slots are unaffected.
+    pub fn run_latest(&mut self, slot: &mut Option<TaskId>, work: W) -> TaskId {
+        if let Some(previous) = *slot {
+            self.cancel(previous);
+        }
+        let id = self.run(work);
+        *slot = Some(id);
         id
     }
 

@@ -4,12 +4,22 @@
 
 [设计与取舍](docs/design.md) · [五端调用与构建](docs/platforms.md) · [调研依据](docs/evidence.md) · [TCA 式测试](demo/tests/search.rs) · [真实 Actor 回放](demo/examples/replay.rs)
 
+## 从哪一个例子开始
+
+| 场景 | 最小入口 | 要验证的行为 |
+| --- | --- | --- |
+| 输入防抖 | [独立草稿消费者](consumers/autosave/src/lib.rs) | `run_latest`、迟到回复和手动时钟 |
+| 一次提交后核对结果 | [单次调用](demo/examples/operation.rs) | 跨步骤转交资源、逐步打点、丢弃外部数据后回放 |
+| 长期搜索窗口 | [搜索会话](demo/src/session.rs) | 多次意图、取消、快照流和关闭 |
+| 排查一次 QA 录制 | [回放命令](demo/examples/replay.rs) | 查看安全步骤摘要、校验首次偏差 |
+
 ## 先跑搜索
 
 仓库固定 Rust 1.98.0。以下命令在仓库根目录执行。首次构建需要获取 [EverglowStudio/uniffi-rs](https://github.com/EverglowStudio/uniffi-rs/tree/ac09e6a9ba8305eac894f633841f629d62a8c7c4) 及其依赖。
 
 ```sh
 cargo run --locked -p search-demo --example session
+cargo run --locked -p search-demo --example operation
 tools/check.sh
 ```
 
@@ -18,10 +28,11 @@ tools/check.sh
 ```sh
 dir=$(mktemp -d)
 cargo run --locked -p search-demo --example replay -- record "$dir/qa.json"
+cargo run --locked -p search-demo --example replay -- inspect "$dir/qa.json"
 cargo run --locked -p search-demo --example replay -- verify "$dir/qa.json"
 ```
 
-两次验证都应输出 `replayed 7 steps, 44 rows`。只有录制命令启动 Actor。验证命令从检查点重算决策，不执行请求，也不写入打点队列。文件包含原始输入和状态，只可用于可信的合成 QA 数据。
+`inspect` 默认只显示步骤、接纳结果和计数。`record` 和 `verify` 应输出 `replayed 7 steps, 44 rows`。只有录制命令启动 Actor。验证命令从检查点重算决策，不执行请求，也不写入打点队列。文件包含原始输入和状态，只可用于可信的合成 QA 数据。
 
 ## 在其他仓库复用
 

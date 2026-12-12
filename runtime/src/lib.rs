@@ -1,5 +1,8 @@
-//! One UniFFI actor per store. The caller provides an existing executor and the I/O driver.
+//! Run a short serial operation or a long-lived UniFFI actor on the caller's executor.
 #![forbid(unsafe_code)]
+mod operation;
+pub use operation::{OperationError, run_operation};
+
 use futures_util::{StreamExt, stream};
 use rust_state_core::{
     Admission, Batch, Effect, Feature, Input, Metrics, Recorder, Recording, Store, TaskId,
@@ -128,10 +131,7 @@ impl<S: RuntimeFeature> Writer<S> {
             }
         }
         if !tx.metrics.is_empty() {
-            let mut sink = self.metrics.lock().unwrap();
-            for metric in tx.metrics {
-                sink.record(metric);
-            }
+            self.metrics.lock().unwrap().extend(tx.metrics);
         }
         self.views.send_if_modified(|current| {
             let current = current.as_mut().unwrap();

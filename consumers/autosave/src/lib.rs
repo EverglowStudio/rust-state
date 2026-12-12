@@ -32,12 +32,9 @@ impl Feature for Draft {
     fn reduce(&mut self, input: &Input<u32, ()>, cx: &mut Context<WaitMs, SaveRequested>) {
         match input {
             Input::Send(revision) => {
-                if let Some(id) = self.pending.take() {
-                    cx.cancel(id);
-                }
                 self.revision = *revision;
                 self.edited_at_ms = cx.now_ms();
-                self.pending = Some(cx.run(WaitMs(300)));
+                cx.run_latest(&mut self.pending, WaitMs(300));
             }
             Input::Receive { .. } => {
                 self.pending = None;
@@ -53,65 +50,84 @@ impl Feature for Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_state_core::{
-        Effect::{Cancel, Run},
-        Expected, TestStore,
-    };
+    use rust_state_core::TestStore;
+
+    fn editing() -> (TestStore<Draft>, TaskId) {
+        let mut store = TestStore::new(Draft::default(), 0);
+        let first = store.send(8, |e| {
+            let id = e.run(WaitMs(300));
+            e.state.revision = 8;
+            e.state.pending = Some(id);
+            *e.view = 8;
+            id
+        });
+        (store, first)
+    }
 
     #[test]
     fn only_the_latest_edit_reaches_the_save_boundary() {
-        let mut s = TestStore::new(Draft::default());
-        s.send(
-            8,
-            |s| {
-                s.revision = 8;
-                s.pending = Some(1);
-            },
-            Expected {
-                view: 8,
-                effects: vec![Run {
-                    id: 1,
-                    work: WaitMs(300),
-                }],
-                ..Expected::default()
-            },
-        );
-        s.advance_ms(120);
-        s.send(
-            9,
-            |s| {
-                s.revision = 9;
-                s.edited_at_ms = 120;
-                s.pending = Some(2);
-            },
-            Expected {
-                view: 9,
-                effects: vec![
-                    Cancel { id: 1 },
-                    Run {
-                        id: 2,
-                        work: WaitMs(300),
-                    },
-                ],
-                ..Expected::default()
-            },
-        );
-        s.advance_ms(180);
-        s.late(1, ());
-        s.advance_ms(120);
-        s.receive(
-            2,
-            (),
-            |s| s.pending = None,
-            Expected {
-                view: 9,
-                facts: vec![SaveRequested {
-                    revision: 9,
+        let (mut store, first) = editing();
+        store.advance_ms(120);
+        let latest = store.send(9, |e| {
+            e.cancel(first);
+            let id = e.run(WaitMs(300));
+            e.state.revision = 9;
+            e.state.edited_at_ms = 120;
+            e.state.pending = Some(id);
+            *e.view = 9;
+            id
+        });
+        store.advance_ms(180);
+        store.late(first, ());
+        store.advance_ms(120);
+        store.receive(latest, (), |e| {
+            e.state.pending = None;
+            e.fact(SaveRequested {
+                revision: 9,
+                idle_ms: 300,
+            });
+        });
+        store.finish();
+    }
+
+    #[test]
+    fn a_replacement_in_one_draft_does_not_cancel_another_draft() {
+        let (mut left, first) = editing();
+        let (mut right, other) = editing();
+        let latest = left.send(10, |e| {
+            e.cancel(first);
+            let id = e.run(WaitMs(300));
+            e.state.revision = 10;
+            e.state.pending = Some(id);
+            *e.view = 10;
+            id
+        });
+        for (store, id, revision) in [(&mut left, latest, 10), (&mut right, other, 8)] {
+            store.advance_ms(300);
+            store.receive(id, (), |e| {
+                e.state.pending = None;
+                e.fact(SaveRequested {
+                    revision,
                     idle_ms: 300,
-                }],
-                ..Expected::default()
-            },
-        );
-        s.finish();
+                });
+            });
+        }
+        left.late(first, ());
+        left.finish();
+        right.finish();
+    }
+
+    #[test]
+    #[should_panic(expected = "step 2 effects: cancel")]
+    fn cancellation_must_target_the_expected_task() {
+        let (mut store, _) = editing();
+        store.send(9, |e| e.cancel(TaskId::MAX));
+    }
+
+    #[test]
+    #[should_panic(expected = "step 2 effects: expected run")]
+    fn a_replacement_must_account_for_cancellation_before_the_new_run() {
+        let (mut store, _) = editing();
+        store.send(9, |e| e.run(WaitMs(300)));
     }
 }

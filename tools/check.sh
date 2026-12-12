@@ -10,3 +10,5 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cargo run -q --locked -p search-demo --example replay -- record "$dir/qa.json"
 cargo run -q --locked -p search-demo --example replay -- verify "$dir/qa.json" | grep -Fx 'replayed 7 steps, 44 rows'
+cargo run -q --locked -p search-demo --example replay -- inspect "$dir/qa.json" | grep -Fx 'verified 7 steps'
+cargo run -q --locked -p search-demo --example operation | grep -Fx 'verified 3 steps, 2 live metrics, 0 replay metrics'

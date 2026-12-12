@@ -1,13 +1,11 @@
-use rust_state_core::{
-    Admission, Context, Effect, Expected, Feature, Input, Metrics, Store, TestStore,
-};
+use rust_state_core::{Admission, Context, Feature, Input, Metrics, TaskId, TestStore};
 use std::num::NonZeroUsize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 struct Probe(Vec<u8>);
 
 impl Feature for Probe {
-    type Intent = u8;
+    type Intent = Vec<u8>;
     type Reply = u8;
     type Work = u8;
     type Fact = u8;
@@ -15,10 +13,12 @@ impl Feature for Probe {
     type Metric = ();
     fn view(&self) {}
     const SCHEMA: &'static str = "test/v1";
-    fn reduce(&mut self, input: &Input<u8, u8>, cx: &mut Context<u8, u8>) {
+    fn reduce(&mut self, input: &Input<Vec<u8>, u8>, cx: &mut Context<u8, u8>) {
         match input {
-            Input::Send(n) => {
-                cx.run(*n);
+            Input::Send(jobs) => {
+                for job in jobs {
+                    cx.run(*job);
+                }
             }
             Input::Receive { reply, .. } => {
                 self.0.push(*reply);
@@ -30,81 +30,89 @@ impl Feature for Probe {
 
 #[test]
 fn independent_tasks_can_reply_out_of_order_exactly_once() {
-    let mut store = Store::new(Probe::default());
-    let _ = store.send(4);
-    let _ = store.send(8);
-    assert_eq!(store.receive(9, 0).step.admission, Admission::UnknownTask);
-    assert_eq!(store.receive(2, 8).step.facts, [8]);
-    assert_eq!(store.receive(2, 0).step.admission, Admission::Stale);
-    assert_eq!(store.receive(1, 4).step.facts, [4]);
-    assert_eq!(store.state().0, [8, 4]);
-    assert!(store.pending().is_empty());
+    let mut s = TestStore::new(Probe::default(), ());
+    let (first, second) = s.send(vec![4, 8], |e| (e.run(4), e.run(8)));
+    s.reject(TaskId::MAX, 0, Admission::UnknownTask);
+    s.receive(second, 8, |e| {
+        e.state.0.push(8);
+        e.fact(8);
+    });
+    s.late(second, 0);
+    s.receive(first, 4, |e| {
+        e.state.0.push(4);
+        e.fact(4);
+    });
+    s.finish();
 }
 
 #[test]
 #[should_panic(expected = "unfinished tasks")]
 fn finish_detects_an_unresolved_job() {
-    let mut s = TestStore::new(Probe::default());
-    s.send(
-        1,
-        |_| {},
-        Expected {
-            effects: vec![Effect::Run { id: 1, work: 1 }],
-            ..Expected::default()
-        },
-    );
+    let mut s = TestStore::new(Probe::default(), ());
+    s.send(vec![1], |e| e.run(1));
     s.finish();
 }
 
 #[test]
 #[should_panic(expected = "step 1 effects")]
 fn unexpected_effects_fail_at_the_originating_step() {
-    let mut s = TestStore::new(Probe::default());
-    s.send(1, |_| {}, Expected::default());
+    let mut s = TestStore::new(Probe::default(), ());
+    s.send(vec![1, 2], |e| e.run(1));
+}
+
+#[test]
+#[should_panic(expected = "step 1 effects")]
+fn a_missing_run_cannot_return_a_handle() {
+    let mut s = TestStore::new(Probe::default(), ());
+    s.send(vec![], |e| e.run(1));
+}
+
+#[test]
+#[should_panic(expected = "step 1 effects")]
+fn work_arguments_must_match_in_order() {
+    let mut s = TestStore::new(Probe::default(), ());
+    s.send(vec![4, 8], |e| (e.run(8), e.run(4)));
+}
+
+#[test]
+#[should_panic(expected = "step 2 admission")]
+fn receiving_an_unknown_task_is_not_an_applied_step() {
+    let mut s = TestStore::new(Probe::default(), ());
+    s.send(vec![1], |e| e.run(1));
+    s.receive(TaskId::MAX, 7, |_| {});
 }
 
 #[test]
 #[should_panic(expected = "step 2 state")]
 fn missing_state_change_fails_the_test() {
-    let mut s = TestStore::new(Probe::default());
-    s.send(
-        1,
-        |_| {},
-        Expected {
-            effects: vec![Effect::Run { id: 1, work: 1 }],
-            ..Expected::default()
-        },
-    );
-    s.receive(
-        1,
-        7,
-        |_| {},
-        Expected {
-            facts: vec![7],
-            ..Expected::default()
-        },
-    );
+    let mut s = TestStore::new(Probe::default(), ());
+    let id = s.send(vec![1], |e| e.run(1));
+    s.receive(id, 7, |e| e.fact(7));
 }
 
 #[test]
 #[should_panic(expected = "step 2 facts")]
 fn missing_fact_fails_the_test() {
-    let mut s = TestStore::new(Probe::default());
-    s.send(
-        1,
-        |_| {},
-        Expected {
-            effects: vec![Effect::Run { id: 1, work: 1 }],
-            ..Expected::default()
-        },
-    );
-    s.receive(1, 7, |s| s.0.push(7), Expected::default());
+    let mut s = TestStore::new(Probe::default(), ());
+    let id = s.send(vec![1], |e| e.run(1));
+    s.receive(id, 7, |e| e.state.0.push(7));
+}
+
+#[test]
+#[should_panic(expected = "step 2 facts")]
+fn wrong_fact_fails_the_test() {
+    let mut s = TestStore::new(Probe::default(), ());
+    let id = s.send(vec![1], |e| e.run(1));
+    s.receive(id, 7, |e| {
+        e.state.0.push(7);
+        e.fact(8);
+    });
 }
 
 #[test]
 #[should_panic(expected = "without finish")]
 fn forgetting_finish_is_detected() {
-    let _s = TestStore::new(Probe::default());
+    let _s = TestStore::new(Probe::default(), ());
 }
 
 #[test]
