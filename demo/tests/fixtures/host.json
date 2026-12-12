@@ -1,0 +1,21 @@
+{"version":1,"count":19,"steps":[
+    {"seq":1,"input":{"type":"start"},"commands":[{"type":"fetch","id":1}],"view":{"shown":0,"pending":true,"more":false,"failed":false}},
+    {"seq":2,"input":{"type":"fetched","id":1,"total":21},"commands":[{"type":"resolve","offset":0,"count":20,"id":2}],"view":{"shown":0,"pending":true,"more":false,"failed":false}},
+    {"seq":3,"input":{"type":"start"},"commands":[{"type":"cancel","id":2},{"type":"fetch","id":3}],"view":{"shown":0,"pending":true,"more":false,"failed":false}},
+    {"seq":4,"input":{"type":"resolved","id":2,"kept":20},"commands":[],"view":{"shown":0,"pending":true,"more":false,"failed":false}},
+    {"seq":5,"input":{"type":"fetched","id":3,"total":45},"commands":[{"type":"resolve","offset":0,"count":20,"id":4}],"view":{"shown":0,"pending":true,"more":false,"failed":false}},
+    {"seq":6,"input":{"type":"resolved","id":4,"kept":19},"commands":[],"view":{"shown":19,"pending":false,"more":true,"failed":false}},
+    {"seq":7,"input":{"type":"more"},"commands":[{"type":"resolve","offset":20,"count":20,"id":5}],"view":{"shown":19,"pending":true,"more":true,"failed":false}},
+    {"seq":8,"input":{"type":"more"},"commands":[],"view":{"shown":19,"pending":true,"more":true,"failed":false}},
+    {"seq":9,"input":{"type":"failed","id":5},"commands":[],"view":{"shown":19,"pending":false,"more":true,"failed":true}},
+    {"seq":10,"input":{"type":"more"},"commands":[{"type":"resolve","offset":20,"count":20,"id":6}],"view":{"shown":19,"pending":true,"more":true,"failed":false}},
+    {"seq":11,"input":{"type":"resolved","id":6,"kept":20},"commands":[],"view":{"shown":39,"pending":false,"more":true,"failed":false}},
+    {"seq":12,"input":{"type":"more"},"commands":[{"type":"resolve","offset":40,"count":5,"id":7}],"view":{"shown":39,"pending":true,"more":true,"failed":false}},
+    {"seq":13,"input":{"type":"resolved","id":7,"kept":5},"commands":[],"view":{"shown":44,"pending":false,"more":false,"failed":false}},
+    {"seq":14,"input":{"type":"more"},"commands":[],"view":{"shown":44,"pending":false,"more":false,"failed":false}},
+    {"seq":15,"input":{"type":"start"},"commands":[{"type":"fetch","id":8}],"view":{"shown":0,"pending":true,"more":false,"failed":false}},
+    {"seq":16,"input":{"type":"account_changed"},"commands":[{"type":"cancel","id":8}],"view":{"shown":0,"pending":false,"more":false,"failed":false}},
+    {"seq":17,"input":{"type":"fetched","id":8,"total":31},"commands":[],"view":{"shown":0,"pending":false,"more":false,"failed":false}},
+    {"seq":18,"input":{"type":"start"},"commands":[{"type":"fetch","id":9}],"view":{"shown":0,"pending":true,"more":false,"failed":false}},
+    {"seq":19,"input":{"type":"fetched","id":9,"total":0},"commands":[],"view":{"shown":0,"pending":false,"more":false,"failed":false}}
+]}

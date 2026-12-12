@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "search-ohos"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+search-demo = { path = "../../../demo" }
+serde_json = "1"
+napi-ohos = { git = "https://github.com/EverglowStudio/ohos-rs.git", rev = "bdbb03ed75f283b4b1ac2ca937a4c4f139df35df", default-features = false, features = ["napi8", "tokio_rt"] }
+napi-derive-ohos = { git = "https://github.com/EverglowStudio/ohos-rs.git", rev = "bdbb03ed75f283b4b1ac2ca937a4c4f139df35df" }

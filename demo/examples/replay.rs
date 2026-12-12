@@ -1,0 +1,47 @@
+//! Use the same actor as the five UIs, then verify a trusted synthetic QA tape.
+use rust_state_core::Recording;
+use search_demo::{Search, Session};
+use std::{error::Error, fs, num::NonZeroUsize};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let tape: Recording<Search> = match args.as_slice() {
+        [mode, file] if mode == "record" => {
+            let (session, recorded) = Session::record_for_qa(NonZeroUsize::new(64).unwrap());
+            let stream = session.subscribe();
+            session.enable_metrics(true);
+            assert!(session.start("rust".to_owned()));
+            while let Some(view) = stream.next().await {
+                if view.closed || view.failed {
+                    return Err("demo search failed".into());
+                }
+                if view.pending || view.rows.is_empty() {
+                    continue;
+                }
+                if !view.more {
+                    break;
+                }
+                assert!(session.more());
+            }
+            session.shutdown().await;
+            println!("live metrics={:?}", session.drain_metrics().events);
+            let recording = recorded.await?.map_err(|e| format!("{e:?}"))?;
+            let out = fs::File::create_new(file)?;
+            serde_json::to_writer_pretty(out, &recording)?;
+            recording
+        }
+        [mode, file] if mode == "verify" => {
+            if fs::metadata(file)?.len() > 4 * 1024 * 1024 {
+                return Err("fixture exceeds 4 MiB".into());
+            }
+            serde_json::from_slice(&fs::read(file)?)?
+        }
+        _ => return Err("usage: replay [record|verify] <trusted-fixture.json>".into()),
+    };
+    let state = tape
+        .replay()
+        .map_err(|e| format!("replay diverged: {e:?}"))?;
+    println!("replayed {} steps, {} rows", tape.steps(), state.rows.len());
+    Ok(())
+}

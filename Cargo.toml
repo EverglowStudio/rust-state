@@ -1,0 +1,23 @@
+[workspace]
+members = ["demo", "tools/bindgen"]
+default-members = [".", "demo"]
+resolver = "3"
+
+[package]
+name = "rust-state-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Deterministic state transitions, controlled effects and replay for native and Web apps"
+publish = false
+include = ["src/**", "README.md", "Cargo.toml"]
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
