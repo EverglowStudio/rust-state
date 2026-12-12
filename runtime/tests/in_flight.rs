@@ -1,106 +1,232 @@
 use futures_util::FutureExt;
-use rust_state_core::TaskId;
-use rust_state_uniffi::{InFlight, Ticket};
-use std::sync::{Arc, Mutex};
+use rust_state_core::{Context, Feature, Input, Step, TaskId};
+use rust_state_uniffi::{Calls, Completion};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    convert::Infallible,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::oneshot;
+use uniffi::async_runtime::BoxFuture;
 
 type Response = Result<String, String>;
+type Registry = Arc<Mutex<Calls<Saves, Response>>>;
 
-#[derive(Default)]
-struct Registry {
-    jobs: InFlight<Response>,
-    settled: Vec<(TaskId, Option<Response>)>,
+#[derive(Clone)]
+enum Intent {
+    Save(u8),
+    Withdraw(TaskId),
 }
 
-fn wait(
-    registry: &Arc<Mutex<Registry>>,
-    ticket: Ticket<Response>,
-) -> impl Future<Output = Response> + 'static + use<> {
-    let registry = registry.clone();
-    ticket.wait(move |id, result| {
-        let mut registry = registry.try_lock().expect("callback must run outside lock");
-        if registry.jobs.settle(id, result) {
-            registry.settled.push((id, result.cloned()));
-        }
-    })
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Saves {
+    pending: BTreeMap<u8, TaskId>,
+    settled: Vec<(TaskId, Option<bool>)>,
+}
+
+thread_local! { static REDUCTIONS: Cell<u64> = const { Cell::new(0) }; }
+
+impl Feature for Saves {
+    const SCHEMA: &'static str = "saves/v1";
+    type Intent = Intent;
+    type Reply = bool;
+    type Work = u8;
+    type Fact = TaskId;
+    type View = ();
+    type Metric = &'static str;
+
+    fn view(&self) {}
+
+    fn reduce(&mut self, input: &Input<Intent, bool>, cx: &mut Context<u8, TaskId>) {
+        REDUCTIONS.set(REDUCTIONS.get() + 1);
+        let (id, result) = match *input {
+            Input::Send(Intent::Save(key)) => {
+                if let Some(id) = self.pending.get(&key) {
+                    cx.fact(*id);
+                } else {
+                    self.pending.insert(key, cx.run(key));
+                }
+                return;
+            }
+            Input::Send(Intent::Withdraw(id)) => {
+                cx.cancel(id);
+                (id, None)
+            }
+            Input::Receive { id, reply } => (id, Some(reply)),
+        };
+        self.pending.retain(|_, current| *current != id);
+        self.settled.push((id, result));
+    }
+
+    fn metrics(&self, input: &Input<Intent, bool>, step: &Step<u8, TaskId>) -> Vec<Self::Metric> {
+        vec![match input {
+            Input::Send(Intent::Save(_)) if step.facts.is_empty() => "started",
+            Input::Send(Intent::Save(_)) => "joined",
+            Input::Send(Intent::Withdraw(_)) => "cancelled",
+            Input::Receive { .. } => "finished",
+        }]
+    }
+}
+
+fn settle(owner: &Registry, end: Completion<'_, Response>) {
+    owner
+        .try_lock()
+        .expect("callback must run outside lock")
+        .settle(end, Response::is_ok, Intent::Withdraw);
+}
+
+fn save(
+    owner: &Registry,
+    key: u8,
+    work: impl Future<Output = Response> + Send + 'static,
+) -> BoxFuture<'static, Response> {
+    let registry = owner.clone();
+    // A prebuilt dependency may reenter this owner on drop. If we join
+    // instead of running, leave it outside the lock for the caller to drop.
+    let mut work = Some(work);
+    let (_, wait) = owner
+        .lock()
+        .unwrap()
+        .call(
+            Intent::Save(key),
+            Ok::<_, Infallible>,
+            |_, _| work.take().unwrap(),
+            move |end| settle(&registry, end),
+        )
+        .unwrap();
+    wait
+}
+
+fn join(owner: &Registry, key: u8) -> BoxFuture<'static, Response> {
+    save(owner, key, async { panic!("joined work must not run") })
 }
 
 #[test]
 fn completion_and_original_error_reach_every_waiter_but_settle_once() {
     for result in [Ok("accepted".to_owned()), Err("server denial".to_owned())] {
-        let registry = Arc::new(Mutex::new(Registry::default()));
+        let registry = Registry::default();
         let (send, recv) = oneshot::channel();
-        let (first, second) = {
-            let mut state = registry.lock().unwrap();
-            let first = state.jobs.start(1, async { recv.await.unwrap() });
-            (first, state.jobs.join(1))
-        };
-        let mut first = Box::pin(wait(&registry, first));
+        let mut first = save(&registry, 1, async { recv.await.unwrap() });
         assert!(first.as_mut().now_or_never().is_none());
-        let second = wait(&registry, second);
+        let second = join(&registry, 1);
         send.send(result.clone()).unwrap();
         assert_eq!(second.now_or_never(), Some(result.clone()));
-        assert!(registry.lock().unwrap().jobs.is_empty());
+        assert!(registry.lock().unwrap().is_idle());
         assert_eq!(first.now_or_never(), Some(result.clone()));
-        assert_eq!(registry.lock().unwrap().settled, [(1, Some(result))]);
+        assert_eq!(
+            registry.lock().unwrap().store().state().settled,
+            [(1, Some(result.is_ok()))]
+        );
     }
 }
 
 #[test]
 fn one_waiter_can_leave_before_poll_and_the_last_drop_releases_the_work() {
-    let registry = Arc::new(Mutex::new(Registry::default()));
+    let registry = Registry::default();
     let (send, recv) = oneshot::channel();
-    let (first, second) = {
-        let mut state = registry.lock().unwrap();
-        let first = state.jobs.start(1, async { recv.await.unwrap() });
-        (first, state.jobs.join(1))
-    };
-    let first = wait(&registry, first);
-    let second = wait(&registry, second);
+    let first = save(&registry, 1, async { recv.await.unwrap() });
+    let second = join(&registry, 1);
     drop(first);
     assert!(!send.is_closed());
-    assert!(registry.lock().unwrap().settled.is_empty());
+    assert!(registry.lock().unwrap().store().state().settled.is_empty());
     assert!(second.now_or_never().is_none());
     assert!(send.is_closed());
-    assert_eq!(registry.lock().unwrap().settled, [(1, None)]);
-    assert!(registry.lock().unwrap().jobs.is_empty());
+    let calls = registry.lock().unwrap();
+    assert_eq!(calls.store().state().settled, [(1, None)]);
+    assert!(calls.is_idle());
 }
 
 #[test]
 fn dropping_unpolled_dependent_work_can_reenter_the_same_registry() {
-    let registry = Arc::new(Mutex::new(Registry::default()));
+    let registry = Registry::default();
     let (send, recv) = oneshot::channel();
-    let first = registry
-        .lock()
-        .unwrap()
-        .jobs
-        .start(1, async { recv.await.unwrap() });
-    let dependent = registry
-        .lock()
-        .unwrap()
-        .jobs
-        .start(2, wait(&registry, first));
-    let dependent = wait(&registry, dependent);
+    let first = save(&registry, 1, async { recv.await.unwrap() });
+    let dependent = save(&registry, 2, first);
+    let unused = save(&registry, 3, std::future::pending());
+    let joined = save(&registry, 2, unused);
+    assert_eq!(
+        registry.lock().unwrap().store().state().settled,
+        [(3, None)]
+    );
+    drop(joined);
     drop(dependent);
     assert!(send.is_closed());
-    assert_eq!(registry.lock().unwrap().settled, [(2, None), (1, None)]);
-    assert!(registry.lock().unwrap().jobs.is_empty());
+    let calls = registry.lock().unwrap();
+    assert_eq!(
+        calls.store().state().settled,
+        [(3, None), (2, None), (1, None)]
+    );
+    assert!(calls.is_idle());
     assert_eq!(Arc::strong_count(&registry), 1);
 }
 
 #[test]
 fn a_caller_can_join_between_the_final_poll_and_settlement() {
-    let mut jobs = InFlight::default();
-    let ticket = jobs.start(1, async { 42 });
+    let registry = Registry::default();
     let mut late = None;
-    let first = ticket.wait(|id, result| {
-        late = Some(jobs.join(id));
-        assert!(jobs.settle(id, result));
-    });
-    assert_eq!(first.now_or_never(), Some(42));
-    let late = late
+    let (_, first) = registry
+        .lock()
         .unwrap()
-        .wait(|id, result| assert!(!jobs.settle(id, result)));
-    assert_eq!(late.now_or_never(), Some(42));
-    assert!(jobs.is_empty());
+        .call(
+            Intent::Save(1),
+            Ok::<_, Infallible>,
+            |_, _| async { Ok("saved".to_owned()) },
+            |end| {
+                late = Some(join(&registry, 1));
+                settle(&registry, end);
+            },
+        )
+        .unwrap();
+    assert_eq!(first.now_or_never(), Some(Ok("saved".to_owned())));
+    assert_eq!(late.unwrap().now_or_never(), Some(Ok("saved".to_owned())));
+    let calls = registry.lock().unwrap();
+    assert!(calls.is_idle());
+    assert_eq!(calls.store().state().settled, [(1, Some(true))]);
+}
+
+#[test]
+fn an_old_caller_cannot_withdraw_a_replacement_with_the_same_id() {
+    let registry = Registry::default();
+    let old = save(&registry, 1, std::future::pending());
+    *registry.lock().unwrap() = Calls::default();
+    let new = save(&registry, 1, async { Ok("new".to_owned()) });
+    drop(old);
+    assert!(!registry.lock().unwrap().is_idle());
+    assert_eq!(new.now_or_never(), Some(Ok("new".to_owned())));
+    assert_eq!(
+        registry.lock().unwrap().store().state().settled,
+        [(1, Some(true))]
+    );
+}
+
+#[test]
+fn recording_uses_the_live_checkpoint_and_reduces_each_input_once() {
+    let registry = Registry::default();
+    registry.lock().unwrap().metrics.set_enabled(true);
+    REDUCTIONS.set(0);
+    let first = save(&registry, 1, std::future::pending());
+    registry
+        .lock()
+        .unwrap()
+        .record(NonZeroUsize::new(3).unwrap());
+    let second = join(&registry, 1);
+    drop(first);
+    drop(second);
+    let tape = registry.lock().unwrap().finish_recording().unwrap();
+    assert_eq!(REDUCTIONS.get(), 3);
+    assert_eq!(tape.checkpoint_seq(), 1);
+    assert_eq!(
+        tape.metrics().map(|(_, m)| *m).collect::<Vec<_>>(),
+        ["joined", "cancelled"]
+    );
+    let mut calls = registry.lock().unwrap();
+    assert_eq!(
+        calls.metrics.drain().events,
+        ["started", "joined", "cancelled"]
+    );
+    assert_eq!(&tape.replay().unwrap(), calls.store().state());
+    assert!(calls.metrics.drain().events.is_empty());
+    assert!(calls.is_idle());
 }

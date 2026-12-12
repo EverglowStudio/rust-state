@@ -134,18 +134,26 @@ where
     TransitionOf<S>: Clone,
 {
     pub fn new(initial: S, limit: NonZeroUsize) -> Self {
-        let store = Store::new(initial);
+        Self::from_store(Store::new(initial), limit)
+    }
+
+    /// Begin recording from an existing store, preserving its logical clock and tasks.
+    pub fn from_store(store: Store<S>, limit: NonZeroUsize) -> Self {
         Self {
             tape: Tape {
                 format: FORMAT,
                 schema: S::SCHEMA.to_owned(),
                 checkpoint: store.clone(),
-                end_seq: 0,
+                end_seq: store.seq,
                 frames: VecDeque::new(),
             },
             store,
             limit,
         }
+    }
+
+    pub fn store(&self) -> &Store<S> {
+        &self.store
     }
 
     pub fn state(&self) -> &S {

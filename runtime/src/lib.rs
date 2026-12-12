@@ -2,11 +2,12 @@
 #![forbid(unsafe_code)]
 
 mod in_flight;
-pub use in_flight::{InFlight, Ticket};
+pub use in_flight::{Calls, Completion};
 
 use futures_util::{StreamExt, stream};
 use rust_state_core::{
     Admission, Batch, Effect, Feature, Input, Metrics, Recorder, Recording, Store, TaskId,
+    TransitionOf,
 };
 use std::{
     collections::BTreeMap,
@@ -72,9 +73,18 @@ pub struct Published<V> {
 }
 
 type Sink<M> = Arc<Mutex<Metrics<M>>>;
-enum Mode<S: RuntimeFeature> {
+enum Mode<S: RuntimeFeature, R = oneshot::Sender<Recording<S>>> {
     Live(Store<S>),
-    Qa(Box<Recorder<S>>, oneshot::Sender<Recording<S>>),
+    Qa(Box<Recorder<S>>, R),
+}
+
+impl<S: RuntimeFeature, R> Mode<S, R> {
+    fn dispatch_at(&mut self, now: u64, input: Input<S::Intent, S::Reply>) -> TransitionOf<S> {
+        match self {
+            Self::Live(store) => store.dispatch_at(now, input),
+            Self::Qa(recorder, _) => recorder.dispatch_at(now, input),
+        }
+    }
 }
 
 struct Writer<S: RuntimeFeature> {
@@ -119,10 +129,11 @@ impl<S: RuntimeFeature> Handler<Dispatch<S>> for Writer<S> {
 impl<S: RuntimeFeature> Writer<S> {
     fn apply(&mut self, msg: Dispatch<S>, ctx: &ActorContext) -> Result<(), ActorError> {
         let now = self.started.elapsed().as_millis() as u64;
-        let tx = match self.mode.as_mut().expect("writer is alive") {
-            Mode::Live(store) => store.dispatch_at(now, msg.input),
-            Mode::Qa(recorder, _) => recorder.dispatch_at(now, msg.input),
-        };
+        let tx = self
+            .mode
+            .as_mut()
+            .expect("writer is alive")
+            .dispatch_at(now, msg.input);
         if let Input::Receive { id, .. } = tx.input {
             self.jobs.remove(&id);
             // Each driver future is one-shot. An invalid terminal result must not

@@ -28,10 +28,20 @@ rust-state-core = { path = "../rust-state-core" }
 | --- | --- | --- |
 | 自己控制时钟、输入与回复 | 根库 [Store](consumers/autosave/src/main.rs) | 每次提交返回一次转换，宿主负责执行效果 |
 | 一次异步调用里串行写入、读回 | 根库 [run_operation](demo/examples/operation.rs) | 调用者的执行器得到最终结果，无须引入 UniFFI |
-| 多个调用者等待同一项工作 | 运行时 [InFlight](runtime/src/in_flight.rs) 和[受控示例](runtime/tests/in_flight.rs) | 每位调用者取得原结果，首次完成或最后一人退出时结算一次 |
+| 多个调用者等待同一项工作 | 运行时 [Calls](runtime/src/in_flight.rs) 和[受控示例](runtime/tests/in_flight.rs) | 每位调用者取得原结果，首次完成或最后一人退出时结算一次 |
 | 多次提交、取消和跨端订阅 | 运行时 [Engine](runtime/src/lib.rs) 与[会话](demo/src/session.rs) | dispatch 确认接纳，业务结果在快照流中，退出时关闭会话 |
 | 验证任务顺序与输出 | 根库 [TestStore](demo/tests/search.rs) | `finish()` 检查所有工作完成 |
 | 排查合成录制 | 根库 [Recording](src/replay.rs) 与[示例命令](demo/examples/replay.rs) | `replay()` 一次返回终态或首个结构偏差，`metrics()` 可单独读取指标 |
+
+## 多个调用者共享一次保存
+
+在持有会话锁时调用 `Calls::call`。业务用一个事实指明加入哪个任务或拒绝请求。只有新的 `Run` 才构造工作。返回的 Future 已经绑定取消清理，解锁后可直接等待或丢弃。第一个结果或最后一次退出通过原会话的 `settle` 结算，其他等待者仍能拿到原始成功值或错误。
+
+```sh
+cargo test --locked -p rust-state-uniffi --test in_flight
+```
+
+[完整测试](runtime/tests/in_flight.rs)覆盖未轮询就退出、依赖工作释放时重入、同号任务换会话和进行中开始录制。接入前请看[锁边界与终态约束](docs/design.md#多个调用者等待同一项工作)。
 
 ## 运行完整的异步搜索和回放示例
 
