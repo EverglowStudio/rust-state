@@ -1,9 +1,8 @@
 use futures_util::FutureExt;
 use rust_state_core::{
-    Admission, Batch, Context, Effect, Feature, Input, Metrics, Mismatch, Recorder, Step, Store,
-    TaskId, TransitionOf,
+    Admission, Batch, Context, Effect, Feature, Input, Metrics, Mismatch, OperationError, Recorder,
+    Step, Store, TaskId, TransitionOf, run_operation,
 };
-use rust_state_uniffi::{OperationError, run_operation};
 use std::{error::Error, num::NonZeroUsize};
 use tokio::sync::oneshot;
 
@@ -231,7 +230,7 @@ fn dropping_the_waiter_cancels_the_current_read_after_the_write() {
     assert!(release.send(()).is_err());
     assert_eq!(events, ["started", "saved", "reading"]);
     let tape = recorder.finish();
-    assert_eq!(tape.replay(), Err(Mismatch::Unfinished(2)));
+    assert_eq!(tape.replay().unwrap_err().mismatch, Mismatch::Unfinished(2));
     assert_eq!(tape.replay_prefix().unwrap(), Transfer::Reading);
     assert_eq!(writes, 1);
 }

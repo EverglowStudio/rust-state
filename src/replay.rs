@@ -192,6 +192,15 @@ impl<S, T> Tape<S, T> {
 }
 
 impl<S, I, R, W, F, V, M> Tape<S, Transition<I, R, W, F, V, M>> {
+    /// Borrow recorded metrics in step and emission order, skipping empty steps.
+    /// This reads the retained window without replaying or publishing anything.
+    pub fn metrics(&self) -> impl Iterator<Item = (u64, &M)> {
+        self.transitions().flat_map(|tx| {
+            let seq = tx.step.seq;
+            tx.metrics.iter().map(move |metric| (seq, metric))
+        })
+    }
+
     /// Inspect the retained steps in order without executing any feature code.
     /// These summaries describe the recording. Call `verify()` to check it.
     pub fn trace(&self) -> impl ExactSizeIterator<Item = TraceStep> + DoubleEndedIterator + '_ {
@@ -240,23 +249,12 @@ where
 {
     /// Strictly verify completion without returning private state.
     pub fn verify(&self) -> Result<(), Divergence> {
-        self.verify_complete().map(drop)
+        self.replay().map(drop)
     }
 
-    /// Strict completion for CI. Use `replay_prefix` to inspect an interrupted session.
-    pub fn replay(&self) -> Result<S, Mismatch> {
-        self.verify_complete()
-            .map(|store| store.state)
-            .map_err(|e| e.mismatch)
-    }
-
-    pub fn replay_prefix(&self) -> Result<S, Mismatch> {
-        self.verify_prefix()
-            .map(|store| store.state)
-            .map_err(|e| e.mismatch)
-    }
-
-    fn verify_complete(&self) -> Result<Store<S>, Divergence> {
+    /// Return the final state or the first divergence in one strict pass.
+    /// Use `replay_prefix` to inspect an interrupted session.
+    pub fn replay(&self) -> Result<S, Divergence> {
         let store = self.verify_prefix()?;
         if !store.pending().is_empty() {
             let path = if self.frames.is_empty() {
@@ -266,7 +264,12 @@ where
             };
             return Err(Mismatch::Unfinished(store.seq).at(path));
         }
-        Ok(store)
+        Ok(store.state)
+    }
+
+    /// Perform the same checks as `replay` but allow tasks to remain pending.
+    pub fn replay_prefix(&self) -> Result<S, Divergence> {
+        self.verify_prefix().map(|store| store.state)
     }
 
     fn verify_prefix(&self) -> Result<Store<S>, Divergence> {

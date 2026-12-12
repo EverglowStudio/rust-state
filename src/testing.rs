@@ -1,68 +1,112 @@
 use super::{Admission, Effect, Feature, Input, Store, TaskId};
-use std::{fmt::Debug, vec::IntoIter};
+
+struct Outputs<'a, T> {
+    seq: u64,
+    channel: &'static str,
+    values: &'a [T],
+    index: usize,
+}
+
+impl<'a, T> Outputs<'a, T> {
+    fn new(seq: u64, channel: &'static str, values: &'a [T]) -> Self {
+        Self {
+            seq,
+            channel,
+            values,
+            index: 0,
+        }
+    }
+
+    #[track_caller]
+    fn take(&mut self) -> (usize, &'a T) {
+        let i = self.index;
+        let Some(value) = self.values.get(i) else {
+            panic!("step {} {}[{i}]: missing", self.seq, self.channel);
+        };
+        self.index += 1;
+        (i, value)
+    }
+
+    #[track_caller]
+    fn check(&mut self, expected: T)
+    where
+        T: PartialEq,
+    {
+        let (i, actual) = self.take();
+        assert!(
+            *actual == expected,
+            "step {} {}[{i}]: mismatch",
+            self.seq,
+            self.channel
+        );
+    }
+
+    #[track_caller]
+    fn finish(&self) {
+        assert!(
+            self.index == self.values.len(),
+            "step {} {}[{}]: unexpected",
+            self.seq,
+            self.channel,
+            self.index
+        );
+    }
+}
 
 /// Edit the previous expected state and view, and account for each output in order.
 /// The expectations start from the values supplied to [`TestStore::new`].
 pub struct Expected<'a, S: Feature> {
     pub state: &'a mut S,
     pub view: &'a mut S::View,
-    seq: u64,
-    effects: IntoIter<Effect<S::Work>>,
-    facts: IntoIter<S::Fact>,
-    metrics: IntoIter<S::Metric>,
+    effects: Outputs<'a, Effect<S::Work>>,
+    facts: Outputs<'a, S::Fact>,
+    metrics: Outputs<'a, S::Metric>,
 }
 
 impl<S> Expected<'_, S>
 where
     S: Feature,
-    S::Work: Debug + PartialEq,
-    S::Fact: Debug + PartialEq,
-    S::Metric: Debug + PartialEq,
+    S::Work: PartialEq,
+    S::Fact: PartialEq,
+    S::Metric: PartialEq,
 {
     /// Check the next command and capture its ID for a state assertion or a later reply.
     #[track_caller]
     pub fn run(&mut self, work: S::Work) -> TaskId {
-        match self.effects.next() {
-            Some(Effect::Run { id, work: actual }) => {
-                assert_eq!(actual, work, "step {} effects: run", self.seq);
-                id
-            }
-            other => panic!(
-                "step {} effects: expected run {work:?}, got {other:?}",
-                self.seq
-            ),
-        }
+        let (i, effect) = self.effects.take();
+        let seq = self.effects.seq;
+        let Effect::Run { id, work: actual } = effect else {
+            panic!("step {seq} effects[{i}]: mismatch");
+        };
+        assert!(*actual == work, "step {seq} effects[{i}].work: mismatch");
+        *id
     }
 
     #[track_caller]
     pub fn cancel(&mut self, id: TaskId) {
-        assert_eq!(
-            self.effects.next(),
-            Some(Effect::Cancel { id }),
-            "step {} effects: cancel",
-            self.seq
-        );
+        let (i, effect) = self.effects.take();
+        let seq = self.effects.seq;
+        let Effect::Cancel { id: actual } = effect else {
+            panic!("step {seq} effects[{i}]: mismatch");
+        };
+        assert!(*actual == id, "step {seq} effects[{i}].id: mismatch");
     }
 
     #[track_caller]
     pub fn fact(&mut self, fact: S::Fact) {
-        assert_eq!(self.facts.next(), Some(fact), "step {} facts", self.seq);
+        self.facts.check(fact);
     }
 
     #[track_caller]
     pub fn metric(&mut self, metric: S::Metric) {
-        assert_eq!(
-            self.metrics.next(),
-            Some(metric),
-            "step {} metrics",
-            self.seq
-        );
+        self.metrics.check(metric);
     }
 }
 
 /// Exhaustive deterministic assertions. No task runs until the test supplies a reply.
 /// Return captured IDs from a step to refer to its tasks in subsequent steps.
 /// An empty closure asserts unchanged state and view, and no commands, facts or metrics.
+/// Diagnostics use zero-based output positions and never print values or task IDs.
 #[must_use = "call finish() after asserting all steps"]
 pub struct TestStore<S: Feature> {
     store: Store<S>,
@@ -74,16 +118,16 @@ pub struct TestStore<S: Feature> {
 
 impl<S> TestStore<S>
 where
-    S: Feature + Clone + Debug + PartialEq,
-    S::Work: Debug + PartialEq,
-    S::Fact: Debug + PartialEq,
-    S::View: Debug + PartialEq,
-    S::Metric: Debug + PartialEq,
+    S: Feature + Clone + PartialEq,
+    S::Work: PartialEq,
+    S::Fact: PartialEq,
+    S::View: PartialEq,
+    S::Metric: PartialEq,
 {
     /// Supply the initial view independently of the feature's projection.
     #[track_caller]
     pub fn new(state: S, expected_view: S::View) -> Self {
-        assert_eq!(state.view(), expected_view, "initial view");
+        assert!(state.view() == expected_view, "initial view: mismatch");
         Self {
             store: Store::new(state.clone()),
             expected_state: state,
@@ -93,8 +137,11 @@ where
         }
     }
 
-    pub fn advance_ms(&mut self, delta: u64) {
+    /// Advance the logical clock and return its new value in milliseconds.
+    #[track_caller]
+    pub fn advance_ms(&mut self, delta: u64) -> u64 {
         self.now_ms = self.now_ms.checked_add(delta).expect("test clock overflow");
+        self.now_ms
     }
 
     #[track_caller]
@@ -116,25 +163,33 @@ where
         self.check(Input::Receive { id, reply }, Admission::Applied, expect)
     }
 
+    /// Assert the task already completed or was cancelled.
     #[track_caller]
     pub fn late(&mut self, id: TaskId, reply: S::Reply) {
         self.unchanged(id, reply, Admission::Stale);
     }
 
+    /// Assert this store has never issued the task ID.
     #[track_caller]
-    pub fn reject(&mut self, id: TaskId, reply: S::Reply, reason: Admission) {
-        assert!(matches!(
-            reason,
-            Admission::UnknownTask | Admission::InvalidReply
-        ));
-        self.unchanged(id, reply, reason);
+    pub fn unknown_task(&mut self, id: TaskId, reply: S::Reply) {
+        self.unchanged(id, reply, Admission::UnknownTask);
+    }
+
+    /// Assert the feature rejected the reply and the task remains active.
+    #[track_caller]
+    pub fn invalid_reply(&mut self, id: TaskId, reply: S::Reply) {
+        self.unchanged(id, reply, Admission::InvalidReply);
     }
 
     #[track_caller]
     fn unchanged(&mut self, id: TaskId, reply: S::Reply, reason: Admission) {
         let active = self.store.pending().clone();
         self.check(Input::Receive { id, reply }, reason, |_| {});
-        assert_eq!(self.store.pending(), &active, "rejection consumed a task");
+        assert!(
+            self.store.pending() == &active,
+            "step {} tasks.active: mismatch",
+            self.store.seq
+        );
     }
 
     #[track_caller]
@@ -146,21 +201,26 @@ where
     ) -> T {
         let tx = self.store.dispatch_at(self.now_ms, input);
         let seq = tx.step.seq;
-        assert_eq!(tx.step.admission, admission, "step {seq} admission");
+        assert!(
+            tx.step.admission == admission,
+            "step {seq} admission: mismatch"
+        );
         let mut expected = Expected {
             state: &mut self.expected_state,
             view: &mut self.expected_view,
-            seq,
-            effects: tx.step.effects.into_iter(),
-            facts: tx.step.facts.into_iter(),
-            metrics: tx.metrics.into_iter(),
+            effects: Outputs::new(seq, "effects", &tx.step.effects),
+            facts: Outputs::new(seq, "facts", &tx.step.facts),
+            metrics: Outputs::new(seq, "metrics", &tx.metrics),
         };
         let result = expect(&mut expected);
-        assert_eq!(expected.effects.next(), None, "step {seq} effects");
-        assert_eq!(expected.facts.next(), None, "step {seq} facts");
-        assert_eq!(expected.metrics.next(), None, "step {seq} metrics");
-        assert_eq!(self.store.state(), expected.state, "step {seq} state");
-        assert_eq!(&tx.view, expected.view, "step {seq} view");
+        expected.effects.finish();
+        expected.facts.finish();
+        expected.metrics.finish();
+        assert!(
+            self.store.state() == expected.state,
+            "step {seq} state: mismatch"
+        );
+        assert!(tx.view == *expected.view, "step {seq} view: mismatch");
         result
     }
 
@@ -169,8 +229,9 @@ where
         self.finished = true;
         assert!(
             self.store.pending().is_empty(),
-            "unfinished tasks: {:?}",
-            self.store.pending()
+            "step {} tasks.active: unfinished tasks ({})",
+            self.store.seq,
+            self.store.pending().len()
         );
     }
 }

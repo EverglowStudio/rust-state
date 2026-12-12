@@ -1,4 +1,4 @@
-use rust_state_core::{Admission, TaskId, TestStore};
+use rust_state_core::{TaskId, TestStore};
 use search_demo::{
     Fact, Intent, Latency, Metric, MetricKind::*, Reply, Row, Search, SearchView, Stage, Work,
 };
@@ -35,12 +35,12 @@ fn started(raw: &str, query: &str) -> (TestStore<Search>, TaskId) {
 #[test]
 fn cancellation_retry_and_duplicates_are_exhaustive() {
     let (mut s, first) = started("a", "a");
-    s.advance_ms(5);
+    let now = s.advance_ms(5);
     let fetch = s.send(start("b"), |e| {
         e.cancel(first);
         let id = e.run(Work::Fetch("b".into()));
         e.state.query = "b".into();
-        e.state.started_ms = 5;
+        e.state.started_ms = now;
         e.state.pending = Some((id, Stage::Fetch));
         e.view.query = "b".into();
         e.metric(event(SearchStarted, None));
@@ -65,11 +65,11 @@ fn cancellation_retry_and_duplicates_are_exhaustive() {
         e.metric(event(ResolveFailed, Some(Latency::Under200Ms)));
     });
     s.send(Intent::More, |_| {});
-    s.advance_ms(1000);
+    let now = s.advance_ms(1000);
     let retry = s.send(Intent::Retry, |e| {
         let id = e.run(Work::Resolve(vec![10, 11]));
         e.state.pending = Some((id, Stage::Resolve { count: 2 }));
-        e.state.started_ms = 1055;
+        e.state.started_ms = now;
         e.state.failed = false;
         e.view.pending = true;
         e.view.failed = false;
@@ -120,10 +120,10 @@ fn invalid_pages_preserve_the_pending_task_until_a_valid_reply() {
             e.metric(event(RetryStarted, None));
             id
         });
-        s.reject(0, Reply::Failed, Admission::UnknownTask);
-        s.reject(TaskId::MAX, Reply::Failed, Admission::UnknownTask);
-        s.reject(resolve, Reply::Candidates(vec![3]), Admission::InvalidReply);
-        s.reject(resolve, Reply::Rows(rows), Admission::InvalidReply);
+        s.unknown_task(0, Reply::Failed);
+        s.unknown_task(TaskId::MAX, Reply::Failed);
+        s.invalid_reply(resolve, Reply::Candidates(vec![3]));
+        s.invalid_reply(resolve, Reply::Rows(rows));
         s.receive(resolve, Reply::Rows(vec![]), |e| {
             e.state.pending = None;
             e.state.offset = 2;
@@ -138,7 +138,7 @@ fn invalid_pages_preserve_the_pending_task_until_a_valid_reply() {
 #[test]
 fn fetch_retry_uses_committed_query_and_resets_latency() {
     let (mut s, fetch) = started(" x ", "x");
-    s.advance_ms(5000);
+    let now = s.advance_ms(5000);
     s.receive(fetch, Reply::Failed, |e| {
         e.state.pending = None;
         e.state.failed = true;
@@ -150,7 +150,7 @@ fn fetch_retry_uses_committed_query_and_resets_latency() {
     let retry = s.send(Intent::Retry, |e| {
         let id = e.run(Work::Fetch("x".into()));
         e.state.failed = false;
-        e.state.started_ms = 5000;
+        e.state.started_ms = now;
         e.state.pending = Some((id, Stage::Fetch));
         e.view.failed = false;
         e.view.pending = true;
@@ -169,11 +169,7 @@ fn fetch_retry_uses_committed_query_and_resets_latency() {
 #[test]
 fn blank_query_cancels_but_never_counts_as_no_matches() {
     let (mut s, fetch) = started(" abc ", "abc");
-    s.reject(
-        fetch,
-        Reply::Candidates(vec![1, 1]),
-        Admission::InvalidReply,
-    );
+    s.invalid_reply(fetch, Reply::Candidates(vec![1, 1]));
     s.send(start("   "), |e| {
         e.cancel(fetch);
         *e.state = Search::default();
@@ -184,7 +180,7 @@ fn blank_query_cancels_but_never_counts_as_no_matches() {
 }
 
 #[test]
-#[should_panic(expected = "initial view")]
+#[should_panic(expected = "initial view: mismatch")]
 fn initial_view_is_checked_independently() {
     let _s = TestStore::new(
         Search::default(),
@@ -196,7 +192,7 @@ fn initial_view_is_checked_independently() {
 }
 
 #[test]
-#[should_panic(expected = "step 1 view")]
+#[should_panic(expected = "step 1 view: mismatch")]
 fn missing_ui_change_fails_at_its_origin() {
     let mut s = TestStore::new(Search::default(), SearchView::default());
     s.send(start("x"), |e| {
@@ -208,7 +204,7 @@ fn missing_ui_change_fails_at_its_origin() {
 }
 
 #[test]
-#[should_panic(expected = "step 1 metrics")]
+#[should_panic(expected = "step 1 metrics[0]: unexpected")]
 fn missing_telemetry_fails_at_its_origin() {
     let mut s = TestStore::new(Search::default(), SearchView::default());
     s.send(start("x"), |e| {
@@ -221,7 +217,7 @@ fn missing_telemetry_fails_at_its_origin() {
 }
 
 #[test]
-#[should_panic(expected = "step 2 metrics")]
+#[should_panic(expected = "step 2 metrics[0]: mismatch")]
 fn wrong_latency_bucket_fails_at_its_origin() {
     let (mut s, fetch) = started("x", "x");
     s.receive(fetch, Reply::Failed, |e| {

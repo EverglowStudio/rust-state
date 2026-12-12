@@ -76,6 +76,18 @@ fn trace_only_exposes_shape_and_counts() {
 }
 
 #[test]
+fn metrics_borrow_each_recorded_value_in_emission_order() {
+    let tape = sample();
+    let mut metrics = tape.metrics();
+    for expected in &tape.frames[0].transition.metrics {
+        let (seq, metric) = metrics.next().unwrap();
+        assert_eq!(seq, 1);
+        assert!(std::ptr::eq(metric, expected));
+    }
+    assert!(metrics.next().is_none());
+}
+
+#[test]
 fn only_the_first_different_index_is_reported_even_when_lengths_differ() {
     let mut tape = sample();
     let metrics = &mut tape.frames[0].transition.metrics;
@@ -85,8 +97,8 @@ fn only_the_first_different_index_is_reported_even_when_lengths_differ() {
     let err = tape.verify().unwrap_err();
     assert_eq!(err.to_string(), "Metrics(1) at transition.metrics[1]");
     assert!(!format!("{err:?}").contains("private"));
-    assert_eq!(tape.replay().err(), Some(err.mismatch));
-    assert_eq!(tape.replay_prefix().err(), Some(err.mismatch));
+    assert_eq!(tape.replay().err().as_ref(), Some(&err));
+    assert_eq!(tape.replay_prefix().err().as_ref(), Some(&err));
 
     tape.frames[0].transition.step.effects[1] = Effect::Cancel { id: 814_701 };
     let err = tape.verify().unwrap_err();

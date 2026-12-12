@@ -1,13 +1,15 @@
-//! Single-writer state machine. The host executes commands after a transition.
-//! The library never schedules a task, reads a clock or calls an analytics SDK.
+//! Use [`Store`] to handle each transition yourself, or [`run_operation`] to drive
+//! one serial request on your executor. The host supplies all I/O and time.
 #![forbid(unsafe_code)]
 
 mod metrics;
+mod operation;
 mod replay;
 mod testing;
 use std::collections::BTreeSet;
 
 pub use metrics::{Batch, Metrics};
+pub use operation::{OperationError, run_operation};
 pub use replay::{Divergence, InputKind, Mismatch, Recorder, Recording, Tape, TraceStep};
 pub use testing::{Expected, TestStore};
 
@@ -214,10 +216,13 @@ impl<S: Feature> Store<S> {
         &self.tasks.active
     }
 
+    /// Send at the current logical time. Use [`Self::dispatch_at`] to advance it.
     pub fn send(&mut self, intent: S::Intent) -> TransitionOf<S> {
         self.dispatch(Input::Send(intent))
     }
 
+    /// Complete a task at the current logical time. For a timer, pass the elapsed
+    /// time and [`Input::Receive`] to [`Self::dispatch_at`] instead.
     pub fn receive(&mut self, id: TaskId, reply: S::Reply) -> TransitionOf<S> {
         self.dispatch(Input::Receive { id, reply })
     }

@@ -32,7 +32,7 @@ impl Feature for Probe {
 fn independent_tasks_can_reply_out_of_order_exactly_once() {
     let mut s = TestStore::new(Probe::default(), ());
     let (first, second) = s.send(vec![4, 8], |e| (e.run(4), e.run(8)));
-    s.reject(TaskId::MAX, 0, Admission::UnknownTask);
+    s.unknown_task(TaskId::MAX, 0);
     s.receive(second, 8, |e| {
         e.state.0.push(8);
         e.fact(8);
@@ -46,7 +46,24 @@ fn independent_tasks_can_reply_out_of_order_exactly_once() {
 }
 
 #[test]
-#[should_panic(expected = "unfinished tasks")]
+fn advancing_the_clock_returns_total_elapsed_time() {
+    let mut s = TestStore::new(Probe::default(), ());
+    assert_eq!(s.advance_ms(5), 5);
+    assert_eq!(s.advance_ms(50), 55);
+    assert_eq!(s.advance_ms(1000), 1055);
+    s.finish();
+}
+
+#[test]
+#[should_panic(expected = "test clock overflow")]
+fn advancing_the_clock_cannot_wrap_around() {
+    let mut s = TestStore::new(Probe::default(), ());
+    s.advance_ms(u64::MAX);
+    s.advance_ms(1);
+}
+
+#[test]
+#[should_panic(expected = "step 1 tasks.active: unfinished tasks (1)")]
 fn finish_detects_an_unresolved_job() {
     let mut s = TestStore::new(Probe::default(), ());
     s.send(vec![1], |e| e.run(1));
@@ -54,28 +71,28 @@ fn finish_detects_an_unresolved_job() {
 }
 
 #[test]
-#[should_panic(expected = "step 1 effects")]
+#[should_panic(expected = "step 1 effects[1]: unexpected")]
 fn unexpected_effects_fail_at_the_originating_step() {
     let mut s = TestStore::new(Probe::default(), ());
     s.send(vec![1, 2], |e| e.run(1));
 }
 
 #[test]
-#[should_panic(expected = "step 1 effects")]
+#[should_panic(expected = "step 1 effects[0]: missing")]
 fn a_missing_run_cannot_return_a_handle() {
     let mut s = TestStore::new(Probe::default(), ());
     s.send(vec![], |e| e.run(1));
 }
 
 #[test]
-#[should_panic(expected = "step 1 effects")]
+#[should_panic(expected = "step 1 effects[0].work: mismatch")]
 fn work_arguments_must_match_in_order() {
     let mut s = TestStore::new(Probe::default(), ());
     s.send(vec![4, 8], |e| (e.run(8), e.run(4)));
 }
 
 #[test]
-#[should_panic(expected = "step 2 admission")]
+#[should_panic(expected = "step 2 admission: mismatch")]
 fn receiving_an_unknown_task_is_not_an_applied_step() {
     let mut s = TestStore::new(Probe::default(), ());
     s.send(vec![1], |e| e.run(1));
@@ -83,7 +100,7 @@ fn receiving_an_unknown_task_is_not_an_applied_step() {
 }
 
 #[test]
-#[should_panic(expected = "step 2 state")]
+#[should_panic(expected = "step 2 state: mismatch")]
 fn missing_state_change_fails_the_test() {
     let mut s = TestStore::new(Probe::default(), ());
     let id = s.send(vec![1], |e| e.run(1));
@@ -91,7 +108,7 @@ fn missing_state_change_fails_the_test() {
 }
 
 #[test]
-#[should_panic(expected = "step 2 facts")]
+#[should_panic(expected = "step 2 facts[0]: unexpected")]
 fn missing_fact_fails_the_test() {
     let mut s = TestStore::new(Probe::default(), ());
     let id = s.send(vec![1], |e| e.run(1));
@@ -99,7 +116,7 @@ fn missing_fact_fails_the_test() {
 }
 
 #[test]
-#[should_panic(expected = "step 2 facts")]
+#[should_panic(expected = "step 2 facts[0]: mismatch")]
 fn wrong_fact_fails_the_test() {
     let mut s = TestStore::new(Probe::default(), ());
     let id = s.send(vec![1], |e| e.run(1));

@@ -91,9 +91,7 @@ fn host_trace_matches_all_19_inputs_and_only_five_outcomes() {
             "step {}",
             step.seq
         );
-        for event in tx.metrics {
-            metrics.record(event);
-        }
+        metrics.extend(tx.metrics);
     }
     assert_eq!(ignored, [4, 17]);
     let batch = metrics.drain();
@@ -130,5 +128,10 @@ fn host_trace_matches_all_19_inputs_and_only_five_outcomes() {
             ..Search::default()
         }
     );
+    assert_eq!(
+        parsed.metrics().map(|(seq, _)| seq).collect::<Vec<_>>(),
+        [1, 3, 6, 7, 9, 10, 11, 12, 13, 15, 18, 19]
+    );
+    assert!(parsed.metrics().map(|(_, event)| event).eq(&batch.events));
     assert!(metrics.drain().events.is_empty());
 }

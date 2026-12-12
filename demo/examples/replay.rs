@@ -1,12 +1,13 @@
 //! Use the same actor as the five UIs, then verify a trusted synthetic QA tape.
 use futures_util::StreamExt;
-use rust_state_core::Recording;
+use rust_state_core::{Divergence, Recording};
 use search_demo::{Intent, Search, Session};
 use std::{error::Error, fs, num::NonZeroUsize};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let diverged = |e: Divergence| format!("replay diverged: {e}");
     let tape: Recording<Search> = match args.as_slice() {
         [mode, file] if mode == "record" => {
             let (session, recorded) = Session::record_for_qa(NonZeroUsize::new(64).unwrap())?;
@@ -48,7 +49,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 for step in tape.trace() {
                     println!("{step}");
                 }
-                tape.verify().map_err(|e| format!("replay diverged: {e}"))?;
+                tape.verify().map_err(diverged)?;
                 println!("verified {} steps", tape.steps());
                 return Ok(());
             }
@@ -56,9 +57,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => return Err("usage: replay [record|verify|inspect] <trusted-fixture.json>".into()),
     };
-    let state = tape
-        .replay()
-        .map_err(|e| format!("replay diverged: {e:?}"))?;
+    let state = tape.replay().map_err(diverged)?;
     println!("replayed {} steps, {} rows", tape.steps(), state.rows.len());
     Ok(())
 }

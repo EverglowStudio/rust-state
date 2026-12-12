@@ -1,6 +1,5 @@
 //! One save, one read-back and a replay. The bytes never enter the state machine.
-use rust_state_core::{Context, Feature, Input, Metrics, Recorder, Step};
-use rust_state_uniffi::run_operation;
+use rust_state_core::{Context, Feature, Input, Metrics, Recorder, Step, run_operation};
 use std::{convert::Infallible, num::NonZeroUsize};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +73,7 @@ async fn main() {
     let mut qa = Recorder::new(Save::Ready, limit);
     let mut sink = Metrics::new(limit);
     sink.set_enabled(true);
+    let mut guarded_steps = 0;
     let (verified, stored) = run_operation(
         (),
         |input| qa.dispatch(input),
@@ -90,6 +90,8 @@ async fn main() {
             Ok::<_, Infallible>((stored, ok))
         },
         |events| {
+            // The intermediate write reply has no metrics and still reaches this guard.
+            guarded_steps += 1;
             sink.extend(events);
             Ok(())
         },
@@ -97,6 +99,7 @@ async fn main() {
     .await
     .unwrap();
     assert!(verified);
+    assert_eq!(guarded_steps, 3);
     assert_eq!(sink.drain().events, [Event::Started, Event::Verified]);
 
     drop(stored);

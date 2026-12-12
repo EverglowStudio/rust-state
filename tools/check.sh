@@ -6,6 +6,7 @@ cargo fmt --manifest-path consumers/autosave/Cargo.toml -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features
 cargo test --locked --offline --manifest-path consumers/autosave/Cargo.toml
+cargo run -q --locked --offline --manifest-path consumers/autosave/Cargo.toml
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cargo run -q --locked -p search-demo --example replay -- record "$dir/qa.json"

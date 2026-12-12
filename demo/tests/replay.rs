@@ -93,15 +93,18 @@ fn first_divergence_is_reported_with_no_raw_payload() {
         let mut data = valid.clone();
         *data.pointer_mut(pointer).unwrap() = replacement;
         let tape: Recording<Search> = serde_json::from_value(data).unwrap();
-        assert_eq!(tape.replay(), Err(error), "{pointer}");
-        let detail = tape.verify().unwrap_err();
+        let detail = tape.replay().unwrap_err();
         assert_eq!(detail.mismatch, error, "{pointer}");
         assert_eq!(detail.path, path, "{pointer}");
+        assert_eq!(tape.replay_prefix().unwrap_err(), detail, "{pointer}");
     }
     let mut missing: Value = valid;
     missing["frames"].as_array_mut().unwrap().pop();
     let tape: Recording<Search> = serde_json::from_value(missing).unwrap();
-    assert_eq!(tape.replay(), Err(Mismatch::Incomplete));
+    let detail = tape.replay().unwrap_err();
+    assert_eq!(detail.mismatch, Mismatch::Incomplete);
+    assert_eq!(detail.path, "end_seq");
+    assert_eq!(tape.replay_prefix().unwrap_err(), detail);
 }
 
 #[test]
@@ -111,7 +114,7 @@ fn capacity_one_keeps_a_pending_checkpoint_and_replays_its_reply() {
     assert_eq!(tape.steps(), 1);
     assert_eq!(tape.transitions().next().unwrap().step.seq, 2);
     assert_eq!(tape.trace().next().unwrap().seq, 2);
-    tape.verify().unwrap();
+    assert!(tape.metrics().map(|(seq, _)| seq).eq([2]));
     let restored: Recording<Search> =
         serde_json::from_slice(&serde_json::to_vec(&tape).unwrap()).unwrap();
     assert_eq!(
@@ -125,8 +128,10 @@ fn capacity_one_keeps_a_pending_checkpoint_and_replays_its_reply() {
     let mut corrupt = serde_json::to_value(tape).unwrap();
     corrupt["checkpoint"]["tasks"]["active"] = json!([2]);
     let bad: Recording<Search> = serde_json::from_value(corrupt).unwrap();
-    assert_eq!(bad.replay(), Err(Mismatch::Checkpoint));
-    assert_eq!(bad.verify().unwrap_err().path, "checkpoint.tasks.active");
+    let detail = bad.replay().unwrap_err();
+    assert_eq!(detail.mismatch, Mismatch::Checkpoint);
+    assert_eq!(detail.path, "checkpoint.tasks.active");
+    assert_eq!(bad.replay_prefix().unwrap_err(), detail);
 }
 
 #[test]
@@ -136,10 +141,20 @@ fn prefix_allows_pending_work_but_ci_requires_a_complete_flow() {
         query: "new".into(),
     }));
     let tape = recorder.finish();
-    assert_eq!(tape.replay(), Err(Mismatch::Unfinished(3)));
-    assert_eq!(tape.verify().unwrap_err().mismatch, Mismatch::Unfinished(3));
+    let detail = tape.replay().unwrap_err();
+    assert_eq!(detail.mismatch, Mismatch::Unfinished(3));
+    assert_eq!(detail.path, "after.tasks.active");
+    assert_eq!(tape.verify().unwrap_err(), detail);
     assert_eq!(
         tape.replay_prefix().unwrap().pending,
         Some((2, Stage::Fetch))
     );
+
+    let mut corrupt = serde_json::to_value(tape).unwrap();
+    corrupt["frames"][0]["transition"]["metrics"] = json!([]);
+    let bad: Recording<Search> = serde_json::from_value(corrupt).unwrap();
+    let detail = bad.replay_prefix().unwrap_err();
+    assert_eq!(detail.mismatch, Mismatch::Metrics(3));
+    assert_eq!(detail.path, "transition.metrics[0]");
+    assert_eq!(bad.replay().unwrap_err(), detail);
 }

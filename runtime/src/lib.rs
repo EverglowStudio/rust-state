@@ -1,7 +1,5 @@
-//! Run a short serial operation or a long-lived UniFFI actor on the caller's executor.
+//! Run a long-lived UniFFI actor on the caller's executor.
 #![forbid(unsafe_code)]
-mod operation;
-pub use operation::{OperationError, run_operation};
 
 use futures_util::{StreamExt, stream};
 use rust_state_core::{
@@ -188,6 +186,51 @@ pub struct Engine<S: RuntimeFeature> {
 }
 
 impl<S: RuntimeFeature> Engine<S> {
+    /// Start a writer inside an active Tokio runtime or the current JS instance.
+    /// Return the driver future promptly and do I/O inside it. [`Self::dispatch`]
+    /// acknowledges reduction. Observe the latest view through [`Self::updates`].
+    ///
+    /// Report expected failures as valid replies. An invalid one-shot reply stops
+    /// the writer and the stream reports one error. [`Self::shutdown`] waits for
+    /// cleanup and ends the stream on normal close. Dropping the engine requests
+    /// cancellation without waiting for cleanup.
+    ///
+    /// Here `Save` starts one task and publishes its `Result` on completion.
+    ///
+    /// ```
+    /// # use rust_state_core::{Context, Feature, Input};
+    /// use futures_util::StreamExt;
+    /// use rust_state_uniffi::Engine;
+    /// # #[derive(Clone, Default)]
+    /// # struct Save(Option<Result<(), &'static str>>);
+    /// # impl Feature for Save {
+    /// #     const SCHEMA: &'static str = "save/v1";
+    /// #     type Intent = ();
+    /// #     type Reply = Result<(), &'static str>;
+    /// #     type Work = ();
+    /// #     type Fact = ();
+    /// #     type Metric = ();
+    /// #     type View = Option<Self::Reply>;
+    /// #     fn view(&self) -> Self::View { self.0 }
+    /// #     fn reduce(&mut self, input: &Input<(), Self::Reply>, cx: &mut Context<(), ()>) {
+    /// #         match input {
+    /// #             Input::Send(()) => { cx.run(()); }
+    /// #             Input::Receive { reply, .. } => self.0 = Some(*reply),
+    /// #         }
+    /// #     }
+    /// # }
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), uniffi::async_runtime::actor::ActorError> {
+    /// let engine = Engine::start(Save::default(), |()| async { Err("offline") })?;
+    /// let mut updates = engine.updates();
+    /// assert_eq!(updates.next().await.unwrap()?.view, None);
+    /// engine.dispatch(()).await?;
+    /// assert_eq!(updates.next().await.unwrap()?.view, Some(Err("offline")));
+    /// engine.shutdown().await?;
+    /// assert!(updates.next().await.is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn start<Fut>(
         initial: S,
         driver: impl FnMut(S::Work) -> Fut + SendOutsideWasm + 'static,

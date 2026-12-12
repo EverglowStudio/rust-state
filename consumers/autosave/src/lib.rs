@@ -67,12 +67,12 @@ mod tests {
     #[test]
     fn only_the_latest_edit_reaches_the_save_boundary() {
         let (mut store, first) = editing();
-        store.advance_ms(120);
+        let edited_at_ms = store.advance_ms(120);
         let latest = store.send(9, |e| {
             e.cancel(first);
             let id = e.run(WaitMs(300));
             e.state.revision = 9;
-            e.state.edited_at_ms = 120;
+            e.state.edited_at_ms = edited_at_ms;
             e.state.pending = Some(id);
             *e.view = 9;
             id
@@ -118,14 +118,14 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "step 2 effects: cancel")]
+    #[should_panic(expected = "step 2 effects[0].id: mismatch")]
     fn cancellation_must_target_the_expected_task() {
         let (mut store, _) = editing();
         store.send(9, |e| e.cancel(TaskId::MAX));
     }
 
     #[test]
-    #[should_panic(expected = "step 2 effects: expected run")]
+    #[should_panic(expected = "step 2 effects[0]: mismatch")]
     fn a_replacement_must_account_for_cancellation_before_the_new_run() {
         let (mut store, _) = editing();
         store.send(9, |e| e.run(WaitMs(300)));

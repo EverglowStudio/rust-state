@@ -1,4 +1,4 @@
-use rust_state_core::{Admission, Effect, Input, Transition};
+use crate::{Admission, Effect, Input, Transition};
 use std::{error::Error, fmt};
 
 /// A driver or guard can abort with its original error. Protocol failures do
@@ -41,22 +41,24 @@ impl<E: Error + 'static> Error for OperationError<E> {
 
 /// Drive a single intent to a terminal `Some(result)` view on the caller's executor.
 ///
-/// Pass `|input| store.dispatch(input)` or the same closure over a QA recorder.
-/// Give this operation its own store with no outstanding work. Each nonterminal
-/// step must start exactly one task. Use [`crate::Engine`] for concurrent work.
+/// Pass `|input| store.dispatch(input)` over a fresh [`Store`](crate::Store) or
+/// [`Recorder`](crate::Recorder). Each nonterminal step must start exactly one task.
 ///
 /// `io` can be owned request data, a mutable reference, or `()`. The driver
 /// returns `Ok((io, reply))`. Only the reply goes to the store. This lets the
 /// driver carry private resources across awaits without cloning or recording them.
-/// The synchronous collector receives each applied step's metrics in order, even
-/// when empty, so it can check the current scope before calling `sink.extend(events)`.
+///
+/// `guard_step` runs synchronously after every applied input, including terminal
+/// steps and steps with no metrics. Check that the operation is still authorized
+/// before collecting events. An error aborts before the next task or the result.
+/// Expected business failures belong in a valid reply and can lead to a result.
 /// Dropping this future drops the active driver future and cannot undo completed I/O.
 pub async fn run_operation<I, R, W, F, T, M, E, D, Fut>(
     intent: I,
     mut dispatch: impl FnMut(Input<I, R>) -> Transition<I, R, W, F, Option<T>, M>,
     mut io: D,
     mut drive: impl FnMut(D, W) -> Fut,
-    mut collect: impl FnMut(Vec<M>) -> Result<(), E>,
+    mut guard_step: impl FnMut(Vec<M>) -> Result<(), E>,
 ) -> Result<(T, D), OperationError<E>>
 where
     Fut: Future<Output = Result<(D, R), E>>,
@@ -67,7 +69,7 @@ where
         if tx.step.admission != Admission::Applied {
             return Err(OperationError::Rejected(tx.step.admission));
         }
-        collect(tx.metrics).map_err(OperationError::Aborted)?;
+        guard_step(tx.metrics).map_err(OperationError::Aborted)?;
         let mut effects = tx.step.effects.into_iter();
         match (tx.view, effects.next(), effects.next()) {
             (Some(result), None, None) => return Ok((result, io)),
