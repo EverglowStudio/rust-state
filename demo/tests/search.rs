@@ -1,4 +1,4 @@
-use rust_state_core::{TaskId, TestStore};
+use rust_state::{TaskId, TestStore};
 use search_demo::{
     Fact, Intent, Latency, Metric, MetricKind::*, Reply, Row, Search, SearchView, Stage, Work,
 };

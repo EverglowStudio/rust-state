@@ -6,18 +6,18 @@
 
 | 设计目标 | 本仓实现 | 选择依据 |
 | --- | --- | --- |
-| `Machine`、命令与 `Published<View>` | [Feature 和 Store](../src/lib.rs)、[Engine 和 Published](../runtime/src/lib.rs) | 保留统一的任务登记和回复校验。纯内核与异步运行时分为两个包，测试、回放和指标共用核心类型 |
+| `Machine`、命令与 `Published<View>` | [Feature 和 Store](../src/lib.rs)、[Engine 和 Published](../src/runtime/mod.rs) | 保留统一的任务登记和回复校验。同一包默认提供纯内核，`runtime` 功能开启执行和订阅，`serde` 可独立开启 |
 | 类 TCA 的 Action | `Input::Send(Intent)` 表示 UI、推送等主动输入，`Input::Receive { id, reply }` 表示执行器结果 | 平台只获得具体的 `Intent`。任务编号由内核分配，平台不能伪造执行结果 |
 | 视图、命令和事实的逐步断言 | `TestStore` 同时断言完整状态、接纳判定、命令顺序、事实、视图和指标 | 丢失候选、错算偏移和重复上报都能定位到出错的那一步 |
 | 录制窗口与检查点 | 容量满时把移出帧的完整步后状态提升为新检查点 | 即使最早保留的输入是回包，也知道此前发出的任务和时间。缺失帧会报错 |
 | 打点与耗时 | 有效请求从意图和 `Run` 识别，结果由 `Fact` 确认。纯映射产出低基数事件 | 重试、加载下一页、获取候选失败和补全失败可以分开统计。仅实时执行器采集 |
-| 薄 UniFFI 门面 | 同一份 `Session` 导出到 Swift、Kotlin、Wasm、Electron N-API、ArkTS | 使用 fork 的 Actor、托管任务、计时器和 Stream 生命周期。各端无需实现第二套搜索协调逻辑 |
+| 薄 UniFFI 门面 | 同一份 `Session` 导出到 Swift、Kotlin、Wasm、Electron N-API、ArkTS | 由 `rust-runtime` 提供 Actor、托管任务和计时器，UniFFI 管理外语流句柄。各端无需实现第二套搜索协调逻辑 |
 
 ## 一步决策经过哪里
 
 ```mermaid
 flowchart LR
-    UI[五端 UI] -->|dispatch Intent| A[UniFFI Actor]
+    UI[五端 UI] -->|dispatch Intent| A[Engine / rust-runtime Actor]
     A -->|Input + time_ms| S[Store]
     S --> T[Transition]
     T -->|Run / Cancel| D[托管任务]
@@ -59,7 +59,7 @@ flowchart LR
 
 ## Actor、取消与关闭
 
-[`Engine<S>`](../runtime/src/lib.rs) 在 fork 的当前执行环境里调用 `actor::start`。原生导出的异步构造器进入共享 Tokio 环境，Wasm 使用当前 JS 实例。Rust 直接调用时需在活跃的运行时内启动。每个会话都有一个容量为 32 的邮箱，不创建额外线程池或每会话 runtime。
+[`Engine<S>`](../src/runtime/mod.rs) 在当前执行环境里调用 [`rust_runtime::actor::start`](../../rust-runtime/src/actor/mod.rs)。原生导出的异步构造器进入共享 Tokio 环境，Wasm 使用当前 JS 实例。Rust 直接调用时需在活跃的运行时内启动。每个会话都有一个容量为 32 的邮箱，不创建额外线程池或每会话 runtime。
 
 - `dispatch` 等待 Actor 确认处理，耗时 I/O 在 `ActorContext::spawn` 中执行。`ManagedContext::send` 把一次性结果重新送回相同的写入者。driver 创建 Future 的过程必须快速，耗时工作放在 Future 中。
 - 单个任务持有 `CancellationToken`。替换查询时丢弃旧 Future，会话关闭同时监听 `managed.cancelled()`。已送入邮箱的迟到结果仍由 `Store` 判断。终态回包违反协议时，运行时让流报错并停止会话，防止永远 pending。预期内的网络或业务失败应返回合法的 `Reply::Failed`。
@@ -72,7 +72,7 @@ flowchart LR
 | --- | --- | --- |
 | 同步决策或已有外部执行器 | `Store::send / receive` | 本次转换已经产生，可读取有序命令、事实和投影 |
 | 单次保存、读取核验等串行工作 | [run_operation](../src/operation.rs) | 所有工作已经回包，最后一个转换给出 `Some(result)` 且不再发工作 |
-| 多人等同一项工作 | [Calls](../runtime/src/in_flight.rs) | 首次完成或最后一人退出时，业务向原来的 Store 提交一次终态 |
+| 多人等同一项工作 | [Calls](../src/runtime/in_flight.rs) | 首次完成或最后一人退出时，业务向原来的 Store 提交一次终态 |
 | 搜索等可以反复操作的会话 | `Engine::dispatch / updates` | dispatch 返回表示意图已处理，结果通过快照流到达 |
 
 [运行单次操作示例](../demo/examples/operation.rs)时，参数依次是发起意图、分派函数、调用内的 I/O 资源、处理工作的异步闭包、每步检查调用是否仍有效并收集指标的闭包。每个接纳步骤都调用一次，包括没有产生指标的步骤。生产分派到 Store，合成 QA 可替换为 Recorder。处理每个工作时将资源连同回复一同交回，框架只把回复分派给内核。可直接传入带所有权的资源或传入可变引用。附件等大对象不必复制或进入可录制的状态。普通业务失败使用 Reply 推进状态机，执行环境已无法继续时才从驱动或每步守卫返回错误。调用者取消等待不会撤销已提交的外部事务。
@@ -81,9 +81,9 @@ flowchart LR
 
 ## 多个调用者等待同一项工作
 
-把 [`Calls<S, T>`](../runtime/src/in_flight.rs) 放到会话或账号已有的锁下。它持有一个状态机、在途表和默认关闭的 64 条指标队列。`S` 定义可回放的状态，`T` 是等待者实际接收的原始结果。以群邀请为例，业务按群和收件人集合判断等价或冲突。接收者可以得到完整的 SDK 错误，回放只记录是否成功。
+把 [`Calls<S, T>`](../src/runtime/in_flight.rs) 放到会话或账号已有的锁下。它持有一个状态机、在途表和默认关闭的 64 条指标队列。`S` 定义可回放的状态，`T` 是等待者实际接收的原始结果。以群邀请为例，业务按群和收件人集合判断等价或冲突。接收者可以得到完整的 SDK 错误，回放只记录是否成功。
 
-[受控保存测试](../runtime/tests/in_flight.rs)用一个任务号作为加入事实。这里的 `save` 是宿主提供的异步操作，`owner` 是本次会话的 `Arc<Mutex<Calls<Saves, Response>>>`。
+[受控保存测试](../tests/in_flight.rs)用一个任务号作为加入事实。这里的 `save` 是宿主提供的异步操作，`owner` 是本次会话的 `Arc<Mutex<Calls<Saves, Response>>>`。
 
 ```rust
 let session = owner.clone();
@@ -111,7 +111,7 @@ let result = wait.await;
 用 `advance_ms(delta)` 推进逻辑时间并取得新的毫秒值。用 `late` 断言已取消或已完成的回复，`unknown_task` 断言从未分配的任务，`invalid_reply` 断言活动任务拒绝了内容不合约的回复。这些断言都检查没有副作用。失败报告指出步骤、类别与输出位置，业务载荷无须实现 Debug。
 
 ```rust
-use rust_state_core::TestStore;
+use rust_state::TestStore;
 use search_demo::{Fact, Intent, Latency, Metric, MetricKind, Reply, Search, SearchView, Stage, Work};
 
 let mut t = TestStore::new(Search::default(), SearchView::default());

@@ -1,5 +1,5 @@
 //! An independent consumer. No knowledge of search, UniFFI, Wasm or the host runtime.
-use rust_state_core::{Context, Feature, Input, TaskId};
+use rust_state::{Context, Feature, Input, TaskId};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Draft {
@@ -50,7 +50,7 @@ impl Feature for Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_state_core::TestStore;
+    use rust_state::TestStore;
 
     fn editing() -> (TestStore<Draft>, TaskId) {
         let mut store = TestStore::new(Draft::default(), 0);

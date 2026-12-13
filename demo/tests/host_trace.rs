@@ -1,5 +1,5 @@
 //! Compare against a separately captured TypeScript consumer, then replay Rust.
-use rust_state_core::{Effect, Input, Metrics, Recorder, Recording};
+use rust_state::{Effect, Input, Metrics, Recorder, Recording};
 use search_demo::{Intent, MetricKind, Reply, Row, Search, Work};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, num::NonZeroUsize};
@@ -53,8 +53,8 @@ fn host_trace_matches_all_19_inputs_and_only_five_outcomes() {
         let tx = recorder.dispatch(input);
         let step = tx.step;
         assert_eq!(frame["seq"], step.seq);
-        if step.admission != rust_state_core::Admission::Applied {
-            assert_eq!(step.admission, rust_state_core::Admission::Stale);
+        if step.admission != rust_state::Admission::Applied {
+            assert_eq!(step.admission, rust_state::Admission::Stale);
             ignored.push(step.seq);
         }
         let commands: Vec<_> = step

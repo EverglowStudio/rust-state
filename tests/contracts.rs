@@ -1,4 +1,4 @@
-use rust_state_core::{Admission, Context, Feature, Input, Metrics, TaskId, TestStore};
+use rust_state::{Admission, Context, Feature, Input, Metrics, TaskId, TestStore};
 use std::num::NonZeroUsize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -157,7 +157,7 @@ fn consent_capacity_loss_and_revocation() {
 
 #[test]
 fn replay_injects_the_recorded_clock_and_rejects_regressions() {
-    use rust_state_core::Recorder;
+    use rust_state::Recorder;
     #[derive(Clone, Default, Debug, PartialEq, Eq)]
     struct Ticks(Vec<u64>);
     impl Feature for Ticks {

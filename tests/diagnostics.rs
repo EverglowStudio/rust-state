@@ -1,4 +1,4 @@
-use rust_state_core::{Context, Expected, Feature, Input, Step, TaskId, TestStore};
+use rust_state::{Context, Expected, Feature, Input, Step, TaskId, TestStore};
 use std::panic::catch_unwind;
 
 // No Debug implementation on any business type, including the state and view.

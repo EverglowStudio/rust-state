@@ -1,26 +1,38 @@
 [workspace]
-members = ["demo", "runtime"]
-default-members = [".", "demo"]
+members = ["demo"]
+default-members = ["."]
 resolver = "3"
 
 [workspace.dependencies]
-uniffi = { git = "https://github.com/EverglowStudio/uniffi-rs.git", rev = "ac09e6a9ba8305eac894f633841f629d62a8c7c4", default-features = false }
+rust-runtime = { path = "../rust-runtime" }
+futures-util = { version = "0.3", default-features = false, features = ["async-await", "std"] }
+tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [package]
-name = "rust-state-core"
+name = "rust-state"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Deterministic state transitions, controlled effects and replay for native and Web apps"
+repository = "https://github.com/EverglowStudio/rust-state"
 publish = false
 include = ["src/**", "README.md", "Cargo.toml"]
 
 [features]
 default = []
+runtime = ["dep:rust-runtime", "dep:futures-util", "dep:tokio", "dep:web-time"]
 serde = ["dep:serde"]
 
 [dependencies]
+rust-runtime = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["macros"], optional = true }
+web-time = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

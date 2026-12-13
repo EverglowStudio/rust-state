@@ -1,8 +1,8 @@
 # 同一份 UniFFI 接口的五端示例
 
-2026-12-12 在 Apple Silicon macOS 上验证。以下命令以仓库根目录为工作目录。生成代码和二进制位于 `target/`、`ui/generated/` 和各应用的构建目录，Git 保存的是业务源码、生成脚本与测试。
+下表记录 2026-12-12 在 Apple Silicon macOS 上完成的宿主验证。以下命令以仓库根目录为工作目录。生成代码和二进制位于 `target/`、`ui/generated/` 和各应用的构建目录，Git 保存的是业务源码、生成脚本与测试。
 
-| 端 | 绑定与读取方式 | 本次验证 |
+| 端 | 绑定与读取方式 | 宿主验证范围 |
 | --- | --- | --- |
 | Apple | [SwiftUI](../ui/apple/SearchPanel.swift) 通过 `for try await` 消费 `UniFfiStream<Snapshot>` | macOS [Swift 6 程序](../ui/apple/Smoke.swift)实跑，iOS 模拟器 SDK 类型检查，iOS ARM64 Rust 目标检查 |
 | Android | [Compose](../ui/android/SearchPanel.kt) 在 `LaunchedEffect` 中 `collect` | [Kotlin/JVM + JNA](../ui/android/Smoke.kt) 实跑，Compose 编译，Android ARM64 Rust 目标检查 |
@@ -14,13 +14,13 @@
 
 ## 生成器为什么单独构建
 
-[根清单](../Cargo.toml)固定 `EverglowStudio/uniffi-rs@ac09e6a9ba8305eac894f633841f629d62a8c7c4`。[build-bindgen.sh](../tools/build-bindgen.sh) 用 `cargo metadata --locked` 找到同一版本的 `uniffi/Cargo.toml`，直接用 fork 自带的 `Cargo.lock` 和 `cli-ohos` 构建 `uniffi-bindgen`。CLI 与业务动态库分两次构建，防止 Cargo 合并 feature 后把 N-API 依赖带进业务库，导致 `_napi_*` 符号无法解析。
+[演示清单](../demo/Cargo.toml)直接使用同级的 `uniffi-rs/uniffi`，与状态库共用同级的 `rust-runtime`。[build-bindgen.sh](../tools/build-bindgen.sh) 先构建 demo，再用同一 checkout 的 [UniFFI 清单](../../uniffi-rs/uniffi/Cargo.toml)、锁文件和 `cli-ohos` 构建 `uniffi-bindgen`。CLI 与业务动态库分两次构建，防止 Cargo 合并 feature 后把 N-API 依赖带进业务库，导致 `_napi_*` 符号无法解析。
 
-[ArkTS 生成器](https://github.com/EverglowStudio/uniffi-rs/blob/ac09e6a9ba8305eac894f633841f629d62a8c7c4/uniffi_js_facade/src/ark.rs)在对象和会话内部通过 `ArkStreamLifecycle` 管理流。业务端保留 `UniFfiStream<Snapshot>` 的类型，清理时无需把快照强转为 `ArkValue`。原生拉取出错时，只有对象关闭引发的取消会被当作流结束，其余异常按 `Error` 重抛，符合 DevEco 的 `arkts-limited-throw` 规则。可在 fork 的[生命周期测试](https://github.com/EverglowStudio/uniffi-rs/blob/ac09e6a9ba8305eac894f633841f629d62a8c7c4/uniffi_bindgen_javascript/tests/ark-lifecycle.cjs)中查看记录解码、取消和清理断言。
+[ArkTS 生成器](../../uniffi-rs/uniffi_js_facade/src/ark.rs)在对象和会话内部通过 `ArkStreamLifecycle` 管理流。业务端保留 `UniFfiStream<Snapshot>` 的类型，清理时无需把快照强转为 `ArkValue`。原生拉取出错时，只有对象关闭引发的取消会被当作流结束，其余异常按 `Error` 重抛，符合 DevEco 的 `arkts-limited-throw` 规则。可在 fork 的[生命周期测试](../../uniffi-rs/uniffi_bindgen_javascript/tests/ark-lifecycle.cjs)中查看记录解码、取消和清理断言。
 
 ## Rust 门面
 
-[完整门面](../demo/src/session.rs)只导出 `Session.open()`、`dispatch(intent)`、`snapshot()`、`updates()`、`enable_metrics(enabled)`、`drain_metrics()` 和 `shutdown()`。编译导出 crate 时启用 `macro-scaffolding`、`async-runtime`、`default-async-runtime-tokio`、`wasm-unstable-single-threaded`。生成的宿主按原 Rust 模块路径引用 DTO，因此 [search 和 session 模块](../demo/src/lib.rs)公开可见。`Reply`、`Work`、`TaskId` 及 QA 文件没有导出到 FFI。
+[完整门面](../demo/src/session.rs)只导出 `Session.open()`、`dispatch(intent)`、`snapshot()`、`updates()`、`enable_metrics(enabled)`、`drain_metrics()` 和 `shutdown()`。编译导出 crate 时启用 `macro-scaffolding`、`default-async-runtime-tokio`、`wasm-unstable-single-threaded`。生成的宿主按原 Rust 模块路径引用 DTO，因此 [search 和 session 模块](../demo/src/lib.rs)公开可见。`Reply`、`Work`、`TaskId` 及 QA 文件没有导出到 FFI。
 
 ```rust
 use futures_util::StreamExt;

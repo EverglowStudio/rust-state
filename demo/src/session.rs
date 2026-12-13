@@ -1,10 +1,9 @@
 use crate::{Intent, Metric, Search, SearchView, catalog};
 use futures_util::StreamExt;
-use rust_state_core::Recording;
-use rust_state_uniffi::{Engine, Published};
+use rust_runtime::{BoxStream, actor::ActorError};
+use rust_state::{Engine, Published, Recording};
 use std::{num::NonZeroUsize, sync::Arc};
 use tokio::sync::oneshot;
-use uniffi::async_runtime::{BoxStream, actor::ActorError};
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum SessionError {

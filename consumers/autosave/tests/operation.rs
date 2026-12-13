@@ -1,5 +1,5 @@
 use autosave_consumer::SaveRequested;
-use rust_state_core::{Context, Feature, Input, Store, run_operation};
+use rust_state::{Context, Feature, Input, Store, run_operation};
 use std::{
     pin::pin,
     task::{Context as PollContext, Poll, Waker},

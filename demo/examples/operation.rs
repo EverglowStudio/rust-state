@@ -1,5 +1,5 @@
 //! One save, one read-back and a replay. The bytes never enter the state machine.
-use rust_state_core::{Context, Feature, Input, Metrics, Recorder, Step, run_operation};
+use rust_state::{Context, Feature, Input, Metrics, Recorder, Step, run_operation};
 use std::{convert::Infallible, num::NonZeroUsize};
 
 #[derive(Clone, Debug, PartialEq)]

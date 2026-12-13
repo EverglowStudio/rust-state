@@ -1,5 +1,5 @@
 use futures_util::FutureExt;
-use rust_state_core::{
+use rust_state::{
     Admission, Batch, Context, Effect, Feature, Input, Metrics, Mismatch, OperationError, Recorder,
     Step, Store, TaskId, TransitionOf, run_operation,
 };

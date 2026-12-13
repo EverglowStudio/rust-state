@@ -1,13 +1,16 @@
-//! Share in-flight work or run a long-lived UniFFI actor on the caller's executor.
-#![forbid(unsafe_code)]
+//! Share in-flight work or run a long-lived actor on the caller's executor.
 
 mod in_flight;
 pub use in_flight::{Calls, Completion};
 
-use futures_util::{StreamExt, stream};
-use rust_state_core::{
+use crate::{
     Admission, Batch, Effect, Feature, Input, Metrics, Recorder, Recording, Store, TaskId,
     TransitionOf,
+};
+use futures_util::{StreamExt, stream};
+use rust_runtime::{
+    BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SyncOutsideWasm,
+    actor::{self, Actor, ActorContext, ActorError, ActorOwner, ActorRef, Handler, Message},
 };
 use std::{
     collections::BTreeMap,
@@ -15,10 +18,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::{oneshot, watch};
-use uniffi::async_runtime::{
-    BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SyncOutsideWasm,
-    actor::{self, Actor, ActorContext, ActorError, ActorOwner, ActorRef, Handler, Message},
-};
 use web_time::Instant;
 
 /// The state and QA tape can move between native threads. Only views are shared.
@@ -37,7 +36,7 @@ pub trait RuntimeFeature:
 {
 }
 
-// A product can put its pure feature and its UniFFI facade in different crates.
+// A product can put its pure feature and its host interface in different crates.
 // Neither needs a wrapper type or an explicit marker implementation.
 impl<S> RuntimeFeature for S
 where
@@ -212,9 +211,9 @@ impl<S: RuntimeFeature> Engine<S> {
     /// Here `Save` starts one task and publishes its `Result` on completion.
     ///
     /// ```
-    /// # use rust_state_core::{Context, Feature, Input};
+    /// # use rust_state::{Context, Feature, Input};
     /// use futures_util::StreamExt;
-    /// use rust_state_uniffi::Engine;
+    /// use rust_state::Engine;
     /// # #[derive(Clone, Default)]
     /// # struct Save(Option<Result<(), &'static str>>);
     /// # impl Feature for Save {
@@ -234,7 +233,7 @@ impl<S: RuntimeFeature> Engine<S> {
     /// #     }
     /// # }
     /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> Result<(), uniffi::async_runtime::actor::ActorError> {
+    /// # async fn main() -> Result<(), rust_runtime::actor::ActorError> {
     /// let engine = Engine::start(Save::default(), |()| async { Err("offline") })?;
     /// let mut updates = engine.updates();
     /// assert_eq!(updates.next().await.unwrap()?.view, None);

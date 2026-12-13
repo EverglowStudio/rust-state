@@ -1,13 +1,11 @@
 use super::{Mode, RuntimeFeature};
+use crate::{Admission, Effect, Input, Metrics, Recorder, Recording, Step, Store, TaskId};
 use futures_util::{
     FutureExt,
     future::{Shared, WeakShared},
 };
-use rust_state_core::{
-    Admission, Effect, Input, Metrics, Recorder, Recording, Step, Store, TaskId,
-};
+use rust_runtime::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
 use std::{collections::BTreeMap, num::NonZeroUsize};
-use uniffi::async_runtime::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
 
 struct Job<T> {
     work: WeakShared<BoxFuture<'static, T>>,

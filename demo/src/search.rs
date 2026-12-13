@@ -1,4 +1,4 @@
-use rust_state_core::{Context, Feature, Input, Step, TaskId};
+use rust_state::{Context, Feature, Input, Step, TaskId};
 use serde::{Deserialize, Serialize};
 
 const PAGE: usize = 20;
@@ -199,7 +199,7 @@ impl Feature for Search {
             if !step
                 .effects
                 .iter()
-                .any(|e| matches!(e, rust_state_core::Effect::Run { .. }))
+                .any(|e| matches!(e, rust_state::Effect::Run { .. }))
             {
                 return vec![];
             }

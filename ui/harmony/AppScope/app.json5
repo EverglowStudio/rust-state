@@ -1,6 +1,6 @@
 {
   "app": {
-    "bundleName": "app.ruststate.searchdemo", "vendor": "Rust State Core",
+    "bundleName": "app.ruststate.searchdemo", "vendor": "Rust State",
     "versionCode": 1, "versionName": "0.1.0",
     "icon": "$media:app_icon", "label": "$string:app_name"
   }

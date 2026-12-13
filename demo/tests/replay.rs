@@ -1,4 +1,4 @@
-use rust_state_core::{Input, Mismatch, Recorder, Recording};
+use rust_state::{Input, Mismatch, Recorder, Recording};
 use search_demo::{Intent, Reply, Search, Stage};
 use serde_json::{Value, json};
 use std::num::NonZeroUsize;

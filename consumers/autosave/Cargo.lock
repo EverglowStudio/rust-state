@@ -6,9 +6,9 @@ version = 4
 name = "autosave-consumer"
 version = "0.1.0"
 dependencies = [
- "rust-state-core",
+ "rust-state",
 ]
 
 [[package]]
-name = "rust-state-core"
+name = "rust-state"
 version = "0.1.0"

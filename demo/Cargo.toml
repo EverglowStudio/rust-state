@@ -8,14 +8,14 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rust-state-core = { path = "..", features = ["serde"] }
-rust-state-uniffi = { path = "../runtime" }
+rust-state = { path = "..", features = ["runtime", "serde"] }
+rust-runtime.workspace = true
 serde = { version = "1", features = ["derive"] }
-uniffi = { workspace = true, features = ["macro-scaffolding", "async-runtime", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
-futures-util = { version = "0.3", default-features = false, features = ["async-await"] }
-tokio = { version = "1", default-features = false, features = ["sync"] }
+uniffi = { path = "../../uniffi-rs/uniffi", default-features = false, features = ["macro-scaffolding", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
+futures-util.workspace = true
+tokio.workspace = true
 thiserror = "2"
 
 [dev-dependencies]
 serde_json = "1"
-tokio = { version = "1", features = ["time", "macros", "rt"] }
+tokio = { workspace = true, features = ["time", "macros", "rt"] }

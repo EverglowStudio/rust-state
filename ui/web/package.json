@@ -1,5 +1,5 @@
 {
-  "name": "state-core-search-ui",
+  "name": "rust-state-search-ui",
   "private": true,
   "type": "module",
   "scripts": {

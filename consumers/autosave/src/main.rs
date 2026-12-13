@@ -1,6 +1,6 @@
 //! A host with a manual clock. A real timer would deliver the same task ID at expiry.
 use autosave_consumer::{Draft, SaveRequested, WaitMs};
-use rust_state_core::{Effect, Input, Store};
+use rust_state::{Effect, Input, Store};
 
 fn main() {
     let mut store = Store::new(Draft::default());

@@ -1,6 +1,6 @@
 //! Use the same actor as the five UIs, then verify a trusted synthetic QA tape.
 use futures_util::StreamExt;
-use rust_state_core::{Divergence, Recording};
+use rust_state::{Divergence, Recording};
 use search_demo::{Intent, Search, Session};
 use std::{error::Error, fs, num::NonZeroUsize};
 

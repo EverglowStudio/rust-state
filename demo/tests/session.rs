@@ -125,7 +125,7 @@ async fn production_metrics_require_consent_and_can_be_revoked() {
 
 #[tokio::test]
 async fn malformed_terminal_reply_ends_the_stream_with_an_error() {
-    use rust_state_uniffi::Engine;
+    use rust_state::Engine;
     use search_demo::{Reply, Search};
     let engine = Engine::start(Search::default(), |_| async { Reply::Rows(vec![]) }).unwrap();
     let mut stream = engine.updates();
@@ -150,7 +150,7 @@ async fn malformed_terminal_reply_ends_the_stream_with_an_error() {
 
 #[tokio::test]
 async fn superseding_an_in_flight_effect_drops_its_future_and_never_counts_a_result() {
-    use rust_state_uniffi::Engine;
+    use rust_state::Engine;
     use search_demo::{Reply, Search};
     use tokio::sync::oneshot;
     let (started, active) = oneshot::channel();

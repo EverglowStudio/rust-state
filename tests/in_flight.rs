@@ -1,6 +1,8 @@
+#![cfg(feature = "runtime")]
+
 use futures_util::FutureExt;
-use rust_state_core::{Context, Feature, Input, Step, TaskId};
-use rust_state_uniffi::{Calls, Completion};
+use rust_runtime::{BoxFuture, SendOutsideWasm};
+use rust_state::{Calls, Completion, Context, Feature, Input, Step, TaskId};
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -9,7 +11,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::oneshot;
-use uniffi::async_runtime::BoxFuture;
 
 type Response = Result<String, String>;
 type Registry = Arc<Mutex<Calls<Saves, Response>>>;
@@ -80,7 +81,7 @@ fn settle(owner: &Registry, end: Completion<'_, Response>) {
 fn save(
     owner: &Registry,
     key: u8,
-    work: impl Future<Output = Response> + Send + 'static,
+    work: impl Future<Output = Response> + SendOutsideWasm + 'static,
 ) -> BoxFuture<'static, Response> {
     let registry = owner.clone();
     // A prebuilt dependency may reenter this owner on drop. If we join

@@ -1,16 +1,23 @@
 //! Use [`Store`] to handle each transition yourself, or [`run_operation`] to drive
 //! one serial request on your executor. The host supplies all I/O and time.
+//!
+//! Enable `runtime` for shared in-flight calls and actor-backed subscriptions.
+//! Enable `serde` independently for serializable transitions and QA recordings.
 #![forbid(unsafe_code)]
 
 mod metrics;
 mod operation;
 mod replay;
+#[cfg(feature = "runtime")]
+mod runtime;
 mod testing;
 use std::collections::BTreeSet;
 
 pub use metrics::{Batch, Metrics};
 pub use operation::{OperationError, run_operation};
 pub use replay::{Divergence, InputKind, Mismatch, Recorder, Recording, Tape, TraceStep};
+#[cfg(feature = "runtime")]
+pub use runtime::{Calls, Completion, Engine, Published, RuntimeFeature};
 pub use testing::{Expected, TestStore};
 
 /// Unique within a store. Never route a reply to another session.
