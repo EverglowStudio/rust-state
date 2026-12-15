@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 rust-state = { path = "..", features = ["runtime", "serde"] }
 rust-runtime = { git = "https://github.com/EverglowStudio/rust-runtime.git", rev = "f94664dccad0039ed749247b9ea4b13aa11d3cae" }
 serde = { version = "1", features = ["derive"] }
-uniffi = { git = "https://github.com/EverglowStudio/uniffi-rs.git", rev = "ce81793418cfb821bfd7b8438d5b59200e83c056", default-features = false, features = ["macro-scaffolding", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
+uniffi = { git = "https://github.com/EverglowStudio/uniffi-rs.git", rev = "1de7e301b25c492c931d84906698a01d3267d0f6", default-features = false, features = ["macro-scaffolding", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
 futures-util = { version = "0.3", default-features = false, features = ["async-await", "std"] }
 thiserror = "2"
 

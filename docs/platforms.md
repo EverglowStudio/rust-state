@@ -16,7 +16,7 @@
 
 [演示清单](../demo/Cargo.toml)用完整 Git 提交号固定 UniFFI 和 rust-runtime。[独立锁文件](../demo/Cargo.lock)记录实际解析结果。[build-bindgen.sh](../tools/build-bindgen.sh) 先构建 demo，再从 `cargo metadata --locked` 取得它直接依赖的 UniFFI 清单。生成器使用这次检出中的锁文件和 `cli-ohos` 功能构建。CLI 与业务动态库分两次构建，防止 Cargo 合并 feature 后把 N-API 依赖带进业务库，导致 `_napi_*` 符号无法解析。
 
-[ArkTS 生成器](https://github.com/EverglowStudio/uniffi-rs/blob/ce81793418cfb821bfd7b8438d5b59200e83c056/uniffi_js_facade/src/ark.rs)在对象和会话内部通过 `ArkStreamLifecycle` 管理流。业务端保留 `UniFfiStream<Snapshot>` 的类型，清理时无需把快照强转为 `ArkValue`。原生拉取出错时，只有对象关闭引发的取消会被当作流结束，其余异常按 `Error` 重抛，符合 DevEco 的 `arkts-limited-throw` 规则。示例见 [ArkUI 页面](../ui/harmony/entry/src/main/ets/pages/SearchPanel.ets)。
+[ArkTS 生成器](https://github.com/EverglowStudio/uniffi-rs/blob/1de7e301b25c492c931d84906698a01d3267d0f6/uniffi_js_facade/src/ark.rs)在对象和会话内部通过 `ArkStreamLifecycle` 管理流。业务端保留 `UniFfiStream<Snapshot>` 的类型，清理时无需把快照强转为 `ArkValue`。原生拉取出错时，只有对象关闭引发的取消会被当作流结束，其余异常按 `Error` 重抛，符合 DevEco 的 `arkts-limited-throw` 规则。示例见 [ArkUI 页面](../ui/harmony/entry/src/main/ets/pages/SearchPanel.ets)。
 
 ## Rust 门面
 
