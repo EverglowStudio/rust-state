@@ -311,6 +311,7 @@ dependencies = [
 name = "rust-runtime"
 version = "0.1.0"
 dependencies = [
+ "async-compat",
  "futures-channel",
  "futures-core",
  "futures-util",

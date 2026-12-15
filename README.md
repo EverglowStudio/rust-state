@@ -45,7 +45,7 @@ cargo test --locked -p rust-state --features runtime --test in_flight
 
 ## 运行完整的异步搜索和回放示例
 
-本仓使用 Rust 1.98.0。运行仓库内的工作区命令前，把 `EverglowStudio/rust-state`、`EverglowStudio/rust-runtime` 和 `EverglowStudio/uniffi-rs` 放在同一目录下，保持仓库原名。Cargo 解析工作区时会读取 [demo 清单](demo/Cargo.toml)，只有 demo 引入 UniFFI。以下命令在 `rust-state` 根目录执行。
+本仓使用 Rust 1.98.0。运行仓库内的工作区命令前，把 `EverglowStudio/rust-state`、`EverglowStudio/rust-runtime` 和 `EverglowStudio/uniffi-rs` 放在同一目录下，保持仓库原名。两个库使用 `main`，UniFFI 使用 `frain/dev`。Cargo 解析工作区时会读取 [demo 清单](demo/Cargo.toml)，只有 demo 引入 UniFFI。以下命令在 `rust-state` 根目录执行。
 
 ```sh
 cargo run --locked -p search-demo --example session
