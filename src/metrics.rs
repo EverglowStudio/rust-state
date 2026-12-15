@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// A bounded, opt-in buffer for a product's allowlisted metric enum.
 pub struct Metrics<M> {
@@ -13,6 +14,13 @@ pub struct Metrics<M> {
 pub struct Batch<M> {
     pub events: Vec<M>,
     pub dropped: u64,
+}
+
+/// A new buffer starts disabled. By default it keeps the latest 64 events.
+impl<M> Default for Metrics<M> {
+    fn default() -> Self {
+        Self::new(NonZeroUsize::new(64).unwrap())
+    }
 }
 
 impl<M> Metrics<M> {
@@ -36,14 +44,21 @@ impl<M> Metrics<M> {
 
     /// Call once in the live executor, before fan-out to views.
     pub fn record(&mut self, metric: M) {
+        self.push(metric);
+    }
+
+    fn push(&mut self, metric: M) -> Option<M> {
         if !self.enabled {
-            return;
+            return Some(metric);
         }
-        if self.queue.len() == self.limit.get() {
-            self.queue.pop_front();
+        let removed = if self.queue.len() == self.limit.get() {
             self.dropped = self.dropped.saturating_add(1);
-        }
+            self.queue.pop_front()
+        } else {
+            None
+        };
         self.queue.push_back(metric);
+        removed
     }
 
     /// Destructive read for a single designated exporter.
@@ -59,15 +74,136 @@ impl<M> Metrics<M> {
 /// as individual events. The sink never needs the raw input or state.
 impl<M> Extend<M> for Metrics<M> {
     fn extend<T: IntoIterator<Item = M>>(&mut self, events: T) {
+        if !self.enabled {
+            return;
+        }
         for event in events {
             self.record(event);
         }
     }
 }
 
+/// Share one opt-in buffer between a serial writer and a designated exporter.
+/// Each clone refers to the same consent setting, events and drop count.
+/// When the owner already provides exclusive access, use [`Metrics`] directly.
+///
+/// ```
+/// use rust_state::SharedMetrics;
+/// let exporter = SharedMetrics::default();
+/// let writer = exporter.clone();
+/// exporter.set_enabled(true);
+/// writer.record_all(vec!["saved"]);
+/// assert_eq!(exporter.drain().events, ["saved"]);
+/// assert!(exporter.drain().events.is_empty());
+/// ```
+pub struct SharedMetrics<M>(Arc<Mutex<Metrics<M>>>);
+
+impl<M> Clone for SharedMetrics<M> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<M> Default for SharedMetrics<M> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<M> SharedMetrics<M> {
+    pub fn new(limit: NonZeroUsize) -> Self {
+        Self(Arc::new(Mutex::new(Metrics::new(limit))))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Metrics<M>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Revocation clears unsent events and their loss count in the same operation.
+    pub fn set_enabled(&self, enabled: bool) {
+        let mut buffer = self.lock();
+        buffer.enabled = enabled;
+        if !enabled {
+            buffer.dropped = 0;
+            let discarded = std::mem::take(&mut buffer.queue);
+            drop(buffer);
+            drop(discarded);
+        }
+    }
+
+    /// Move one transition's allowlisted metrics into the live buffer. No lock
+    /// for empty steps. Event destructors run only after the lock is released.
+    pub fn record_all(&self, events: Vec<M>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut discarded = Vec::new();
+        let mut buffer = self.lock();
+        if buffer.enabled {
+            for event in events {
+                if let Some(old) = buffer.push(event) {
+                    discarded.push(old);
+                }
+            }
+        }
+    }
+
+    /// Consume the current batch once. Call on one designated exporter only.
+    pub fn drain(&self) -> Batch<M> {
+        self.lock().drain()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_buffers_skip_lazy_inputs() {
+        let mut buffer = Metrics::<u8>::default();
+        buffer.extend(std::iter::from_fn(|| panic!("disabled metrics evaluated")));
+        assert!(buffer.drain().events.is_empty());
+    }
+
+    #[test]
+    fn clones_share_consent_capacity_and_destructive_drain() {
+        let exporter = SharedMetrics::default();
+        let writer = exporter.clone();
+        writer.record_all(vec![77]);
+        exporter.set_enabled(true);
+        writer.record_all((0..67).collect());
+        let batch = exporter.drain();
+        assert_eq!(batch.events, (3..67).collect::<Vec<_>>());
+        assert_eq!(batch.dropped, 3);
+        assert!(writer.drain().events.is_empty());
+        writer.record_all((0..67).collect());
+        exporter.set_enabled(false);
+        writer.record_all(vec![99]);
+        exporter.set_enabled(true);
+        assert_eq!(
+            exporter.drain(),
+            Batch {
+                events: vec![],
+                dropped: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_non_clone_event_is_always_released_outside_the_shared_lock() {
+        struct Event(std::sync::Weak<Mutex<Metrics<Event>>>);
+        impl Drop for Event {
+            fn drop(&mut self) {
+                assert!(self.0.upgrade().unwrap().try_lock().is_ok());
+            }
+        }
+        let sink = SharedMetrics::new(NonZeroUsize::MIN);
+        let event = || Event(Arc::downgrade(&sink.0));
+        sink.clone().record_all(vec![event()]);
+        sink.set_enabled(true);
+        sink.record_all(vec![event(), event()]);
+        sink.set_enabled(false);
+    }
 
     #[test]
     fn per_transition_collection_preserves_order_consent_and_eviction_count() {

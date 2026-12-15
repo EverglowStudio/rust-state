@@ -59,7 +59,7 @@ flowchart LR
 
 ## Actor、取消与关闭
 
-[`Engine<S>`](../src/runtime/mod.rs) 调用 [rust-runtime](https://github.com/EverglowStudio/rust-runtime/blob/f94664dccad0039ed749247b9ea4b13aa11d3cae/src/actor/mod.rs) 的 `actor::start`。原生线程可直接启动，无需先进入 Tokio。调用方仍需轮询 Future，驱动使用特定执行器时需满足其运行条件。参见[普通线程测试](../tests/lookup.rs)。Wasm 使用当前 JS 实例。每个会话有一个容量为 32 的邮箱，没有独立的线程池。
+[`Engine<S>`](../src/runtime/mod.rs) 调用 [rust-runtime](https://github.com/EverglowStudio/rust-runtime/blob/31e9f0257f2aa9d0b4ebe5ef961ffa2a42134238/src/actor/mod.rs) 的 `actor::start`。原生线程可直接启动，无需先进入 Tokio。调用方仍需轮询 Future，驱动使用特定执行器时需满足其运行条件。参见[普通线程测试](../tests/lookup.rs)。Wasm 使用当前 JS 实例。每个会话有一个容量为 32 的邮箱，没有独立的线程池。
 
 - `dispatch` 等待 Actor 确认处理，耗时 I/O 在 `ActorContext::spawn` 中执行。`ManagedContext::send` 把一次性结果重新送回相同的写入者。driver 在写入者内同步创建 Future，耗时工作必须放在 Future 中。
 - 单个任务持有 `CancellationToken`。替换查询时丢弃旧 Future，会话关闭同时监听 `managed.cancelled()`。已送入邮箱的迟到结果仍由 `Store` 判断。直接驱动 `Store` 时，`accepts` 拒绝的回复不会结束任务。Engine 的工作只返回一次，若违反协议，写入者会停止，流报告 `ActorError::ExecutorStopped`。预期内的网络或业务失败应返回合法的 `Reply::Failed`。

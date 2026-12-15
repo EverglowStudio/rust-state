@@ -32,7 +32,7 @@ impl<S: RuntimeFeature, T> Calls<S, T> {
         Self {
             mode: Mode::Live(Store::new(initial)),
             jobs: BTreeMap::new(),
-            metrics: Metrics::new(NonZeroUsize::new(64).unwrap()),
+            metrics: Metrics::default(),
         }
     }
 

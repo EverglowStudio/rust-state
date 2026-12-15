@@ -42,6 +42,14 @@ the clock and replies. The live test starts two loads, cancels one, observes the
 other from two subscriptions and drains one metric. Replay runs without a driver.
 The example records synthetic inputs only.
 
+Metrics start **disabled**. Call `set_enabled(true)` on your `Metrics` buffer
+after consent. Choose `SharedMetrics::default()` for a writer and a separate
+exporter. Move `tx.metrics` to `record_all` once in the live writer, before
+notifying views. One exporter calls `drain()`. Both defaults keep the latest
+64 events and count evictions. `set_enabled(false)` clears both. No replay
+writes to this buffer. Recording limits count steps, not bytes. Each recorded
+step includes a full state checkpoint. Keep traces small and synthetic.
+
 ```sh
 cargo test --locked --test parallel --features runtime
 ```

@@ -13,7 +13,7 @@ mod runtime;
 mod testing;
 use std::collections::BTreeSet;
 
-pub use metrics::{Batch, Metrics};
+pub use metrics::{Batch, Metrics, SharedMetrics};
 pub use operation::{OperationError, run_operation};
 pub use replay::{Divergence, InputKind, Mismatch, Recorder, Recording, Tape, TraceStep};
 #[cfg(feature = "runtime")]

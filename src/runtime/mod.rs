@@ -4,7 +4,7 @@ mod in_flight;
 pub use in_flight::{Calls, Completion};
 
 use crate::{
-    Admission, Batch, Effect, Feature, Input, Metrics, Recorder, Recording, Store, TaskId,
+    Admission, Batch, Effect, Feature, Input, Recorder, Recording, SharedMetrics, Store, TaskId,
     TransitionOf,
 };
 use futures_util::{StreamExt, stream};
@@ -71,7 +71,6 @@ pub struct Published<V> {
     pub view: V,
 }
 
-type Sink<M> = Arc<Mutex<Metrics<M>>>;
 type RecordingSlot<S> = Arc<Mutex<Option<Recording<S>>>>;
 enum Mode<S: RuntimeFeature, R = RecordingSlot<S>> {
     Live(Store<S>),
@@ -93,7 +92,7 @@ struct Writer<S: RuntimeFeature> {
     jobs: BTreeMap<TaskId, CancellationToken>,
     started: Instant,
     views: watch::Sender<Option<Published<S::View>>>,
-    metrics: Sink<S::Metric>,
+    metrics: SharedMetrics<S::Metric>,
 }
 
 impl<S: RuntimeFeature> Drop for Writer<S> {
@@ -142,9 +141,7 @@ impl<S: RuntimeFeature> Writer<S> {
                 return Err(ActorError::ExecutorStopped);
             }
         }
-        if !tx.metrics.is_empty() {
-            self.metrics.lock().unwrap().extend(tx.metrics);
-        }
+        self.metrics.record_all(tx.metrics);
         self.views.send_if_modified(|current| {
             let current = current.as_mut().unwrap();
             if current.view == tx.view {
@@ -204,7 +201,7 @@ pub struct Engine<S: RuntimeFeature> {
     owner: ActorOwner,
     address: ActorRef<Writer<S>>,
     views: watch::Receiver<Option<Published<S::View>>>,
-    metrics: Sink<S::Metric>,
+    metrics: SharedMetrics<S::Metric>,
     recording: Option<RecordingSlot<S>>,
 }
 
@@ -286,7 +283,7 @@ impl<S: RuntimeFeature> Engine<S> {
 
     fn spawn(mode: Mode<S>, view: S::View, driver: Box<dyn Driver<S>>) -> Result<Self, ActorError> {
         let (tx, views) = watch::channel(Some(Published { revision: 0, view }));
-        let metrics = Arc::new(Mutex::new(Metrics::new(NonZeroUsize::new(64).unwrap())));
+        let metrics = SharedMetrics::default();
         let recording = match &mode {
             Mode::Live(_) => None,
             Mode::Qa(_, slot) => Some(slot.clone()),
@@ -347,10 +344,10 @@ impl<S: RuntimeFeature> Engine<S> {
     }
 
     pub fn enable_metrics(&self, enabled: bool) {
-        self.metrics.lock().unwrap().set_enabled(enabled);
+        self.metrics.set_enabled(enabled);
     }
     pub fn drain_metrics(&self) -> Batch<S::Metric> {
-        self.metrics.lock().unwrap().drain()
+        self.metrics.drain()
     }
 
     /// Close a recorded session and take its recording once. Returns `None` if
