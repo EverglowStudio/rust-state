@@ -64,6 +64,13 @@ cargo add rust-state --git "$url" --rev "$rev"
 
 使用 `Engine` 或 `Calls` 的业务代码可以从 `rust_state` 导入签名所需的 `ActorError`、`BoxStream`、`BoxFuture`、`SendOutsideWasm` 和 `SyncOutsideWasm`。只有直接使用运行时计时器等其他能力时才需要额外声明 `rust-runtime`，请沿用[根清单](../Cargo.toml)中的 Git 地址和提交号。在最终应用中用 `cargo tree --locked -e normal -i rust-runtime` 确认调用方、状态层与 UniFFI 共享一份运行时。
 
+## 等待结果和退出
+
+- `dispatch().await` 表示规则已经处理这次输入。驱动的结果稍后作为 `Input::Receive` 进入同一条规则。网络失败、无权限或数据为空都是正常的业务回复，用 `Result` 或业务枚举表示。
+- `accepts` 只检查任务与回复是否匹配。一般保留默认实现。手动驱动的 `Store` 遇到不匹配的回复会保留任务。`Engine` 的驱动只回复一次，违反此契约会终止写入并报告 `ExecutorStopped`。
+- `updates()` 在第一次取值时返回最新视图。慢读者可能跳过“正在加载”。等待可持续观察的结果，例如当前目录的目标页已经出现。一次性确认要保存在状态或业务回执中，勿依赖收到指定数量的帧。指标在实时转换中生成。
+- 退出时直接等待 `shutdown()`。录制会话用 `finish_recording()` 一次完成关闭与领取。若已决定退出，不必等待未完成的请求或先等流结束。参见[关闭时仍有工作](../tests/lookup.rs)。
+
 ## 运行异步搜索和回放
 
 [搜索示例](../demo/Cargo.toml)有独立的工作区与锁文件，使用同一仓库内的状态库。第一次构建需要联网获取依赖。在仓库根目录执行以下命令。
