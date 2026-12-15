@@ -55,11 +55,9 @@ mod tests {
     fn editing() -> (TestStore<Draft>, TaskId) {
         let mut store = TestStore::new(Draft::default(), 0);
         let first = store.send(8, |e| {
-            let id = e.run(WaitMs(300));
             e.state.revision = 8;
-            e.state.pending = Some(id);
             *e.view = 8;
-            id
+            e.run_latest(|s| &mut s.pending, WaitMs(300))
         });
         (store, first)
     }
@@ -81,15 +79,12 @@ mod tests {
     #[test]
     fn only_the_latest_edit_reaches_the_save_boundary() {
         let (mut store, first) = editing();
-        let edited_at_ms = store.advance_ms(120);
+        store.advance_ms(120);
         let latest = store.send(9, |e| {
-            e.cancel(first);
-            let id = e.run(WaitMs(300));
             e.state.revision = 9;
-            e.state.edited_at_ms = edited_at_ms;
-            e.state.pending = Some(id);
+            e.state.edited_at_ms = e.now_ms();
             *e.view = 9;
-            id
+            e.run_latest(|s| &mut s.pending, WaitMs(300))
         });
         store.advance_ms(180);
         store.late(first, ());
@@ -109,12 +104,9 @@ mod tests {
         let (mut left, first) = editing();
         let (mut right, other) = editing();
         let latest = left.send(10, |e| {
-            e.cancel(first);
-            let id = e.run(WaitMs(300));
             e.state.revision = 10;
-            e.state.pending = Some(id);
             *e.view = 10;
-            id
+            e.run_latest(|s| &mut s.pending, WaitMs(300))
         });
         for (store, id, revision) in [(&mut left, latest, 10), (&mut right, other, 8)] {
             store.advance_ms(300);

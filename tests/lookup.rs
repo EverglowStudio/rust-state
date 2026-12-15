@@ -37,14 +37,11 @@ impl Feature for Lookup {
 fn clearing_the_query_cancels_once_and_ignores_a_late_reply() {
     let mut store = TestStore::new(Lookup::default(), false);
     let id = store.send("rust", |e| {
-        let id = e.run("rust");
-        e.state.pending = Some(id);
         *e.view = true;
-        id
+        e.run_latest(|s| &mut s.pending, "rust")
     });
     store.send("", |e| {
-        e.cancel(id);
-        e.state.pending = None;
+        e.cancel_slot(|s| &mut s.pending);
         *e.view = false;
     });
     store.send("", |_| {});

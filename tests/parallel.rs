@@ -1,0 +1,129 @@
+//! Drive two independent panes from one mailbox. Reply order is deliberately reversed.
+use rust_state::{Context, Feature, Input, TaskId, TestStore};
+use std::num::NonZeroUsize;
+
+#[derive(Clone, Default, PartialEq)]
+struct Panes {
+    tasks: [Option<TaskId>; 2],
+    values: [u32; 2],
+}
+
+#[derive(Clone, Copy)]
+enum Edit {
+    Load(usize),
+    Cancel(usize),
+}
+
+// The driver might need non-cloneable commands. Only inputs need to be cloned for replay.
+#[derive(PartialEq)]
+struct Fetch(usize);
+
+impl Feature for Panes {
+    const SCHEMA: &'static str = "panes/v1";
+    type Intent = Edit;
+    type Reply = (usize, u32);
+    type Work = Fetch;
+    type View = [u32; 2];
+    type Fact = u64;
+    type Metric = usize;
+
+    fn view(&self) -> Self::View {
+        self.values
+    }
+
+    fn accepts(&self, id: TaskId, &(pane, _): &Self::Reply) -> bool {
+        self.tasks.get(pane) == Some(&Some(id))
+    }
+
+    fn reduce(&mut self, input: &Input<Edit, Self::Reply>, cx: &mut Context<Fetch, u64>) {
+        match *input {
+            Input::Send(Edit::Load(pane)) => {
+                cx.run_latest(&mut self.tasks[pane], Fetch(pane));
+            }
+            Input::Send(Edit::Cancel(pane)) => cx.cancel_slot(&mut self.tasks[pane]),
+            Input::Receive {
+                reply: (pane, value),
+                ..
+            } => {
+                self.tasks[pane] = None;
+                self.values[pane] = value;
+                cx.fact(cx.now_ms());
+            }
+        }
+    }
+
+    fn metrics(
+        &self,
+        input: &Input<Edit, Self::Reply>,
+        _: &rust_state::Step<Fetch, u64>,
+    ) -> Vec<usize> {
+        match input {
+            Input::Receive {
+                reply: (pane, _), ..
+            } => vec![*pane],
+            _ => vec![],
+        }
+    }
+}
+
+#[test]
+fn replacing_one_pane_never_retires_a_sibling_or_accepts_its_reply() {
+    let recording = TestStore::record(
+        Panes::default(),
+        [0, 0],
+        NonZeroUsize::new(6).unwrap(),
+        |s| {
+            let old = s.send(Edit::Load(0), |e| {
+                e.run_latest(|p| &mut p.tasks[0], Fetch(0))
+            });
+            let left = s.send(Edit::Load(0), |e| {
+                e.run_latest(|p| &mut p.tasks[0], Fetch(0))
+            });
+            let right = s.send(Edit::Load(1), |e| {
+                e.run_latest(|p| &mut p.tasks[1], Fetch(1))
+            });
+            s.late(old, (0, 8));
+            s.invalid_reply(left, (1, 9));
+            s.advance_ms(60);
+            s.receive(right, (1, 23), |e| {
+                e.state.tasks[1] = None;
+                e.state.values[1] = 23;
+                e.view[1] = 23;
+                assert_eq!(e.now_ms(), 60);
+                e.fact(60);
+                e.metric(1);
+            });
+            s.send(Edit::Cancel(0), |e| e.cancel_slot(|p| &mut p.tasks[0]));
+            s.send(Edit::Cancel(0), |e| e.cancel_slot(|p| &mut p.tasks[0]));
+            s.late(left, (0, 37));
+        },
+    );
+    assert_eq!(recording.checkpoint_seq(), 3);
+    assert_eq!(recording.steps(), 6);
+    assert_eq!(recording.metrics().collect::<Vec<_>>(), [(6, &1)]);
+    assert_eq!(recording.replay().unwrap().values, [0, 23]);
+}
+
+#[test]
+#[should_panic(expected = "tasks.active: unfinished tasks (1)")]
+fn recording_cannot_bypass_exhaustive_completion() {
+    TestStore::record(Panes::default(), [0, 0], NonZeroUsize::MIN, |s| {
+        s.send(Edit::Load(1), |e| {
+            e.run_latest(|p| &mut p.tasks[1], Fetch(1))
+        });
+    });
+}
+
+#[test]
+#[should_panic(expected = "step 2 metrics[0]: unexpected")]
+fn recording_never_fills_in_an_omitted_expectation() {
+    TestStore::record(Panes::default(), [0, 0], NonZeroUsize::MIN, |s| {
+        let id = s.send(Edit::Load(0), |e| {
+            e.run_latest(|p| &mut p.tasks[0], Fetch(0))
+        });
+        s.receive(id, (0, 0), |e| {
+            e.state.tasks[0] = None;
+            e.fact(0);
+        });
+    });
+}

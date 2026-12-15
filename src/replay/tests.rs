@@ -43,14 +43,12 @@ impl Feature for Probe {
 
 fn sample() -> Recording<Probe> {
     let mut recorder = Recorder::new(Probe, NonZeroUsize::new(2).unwrap());
-    let sent = recorder.dispatch(Input::Send("private-key".into()));
+    let sent = recorder.send("private-key".into());
     let Some(Effect::Run { id, .. }) = sent.step.effects.last() else {
         panic!()
     };
-    let _ = recorder.dispatch(Input::Receive {
-        id: *id,
-        reply: "private-reply".into(),
-    });
+    let done = recorder.receive(*id, "private-reply".into());
+    assert_eq!(done.step.admission, Admission::Applied);
     recorder.finish()
 }
 

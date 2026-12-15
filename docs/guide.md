@@ -25,11 +25,9 @@ use rust_state::TestStore;
 fn save_after_idle() {
     let mut store = TestStore::new(Draft::default(), 0);
     let id = store.send(8, |e| {
-        let id = e.run(WaitMs(300));
         e.state.revision = 8;
-        e.state.pending = Some(id);
         *e.view = 8;
-        id
+        e.run_latest(|s| &mut s.pending, WaitMs(300))
     });
     store.advance_ms(300);
     store.receive(id, (), |e| {
@@ -41,6 +39,35 @@ fn save_after_idle() {
 ```
 
 [完整测试](../consumers/autosave/src/lib.rs)还会在第 120 毫秒再次编辑、注入旧回复，再在第 420 毫秒检查新修订。两个草稿的任务编号可以相同，回复只能送回发出工作的 Store。
+
+`e.run_latest` 按预期状态里的槽位断言旧任务取消和新任务启动，返回新编号。`e.cancel_slot` 在槽位为空时要求没有取消输出。正常回包仍须显式清空槽位。`e.now_ms()` 读取由测试推进的时间。
+
+需要同时验证回放时，用 `TestStore::record` 包住同样的断言。闭包结束时自动检查未完成任务。下面的合成场景保留最后两步，第一步进入检查点。只给录制使用可公开的测试数据。
+
+```rust
+use autosave_consumer::{Draft, SaveRequested, WaitMs};
+use rust_state::TestStore;
+use std::num::NonZeroUsize;
+
+let tape = TestStore::record(Draft::default(), 0, NonZeroUsize::new(2).unwrap(), |s| {
+    let mut edit = |revision| s.send(revision, |e| {
+        e.state.revision = revision;
+        *e.view = revision;
+        e.run_latest(|s| &mut s.pending, WaitMs(300))
+    });
+    edit(7);
+    let latest = edit(8);
+    s.advance_ms(300);
+    s.receive(latest, (), |e| {
+        e.state.pending = None;
+        e.fact(SaveRequested { revision: 8, idle_ms: 300 });
+    });
+});
+assert_eq!(tape.checkpoint_seq(), 1);
+assert_eq!(tape.replay().unwrap().revision, 8);
+```
+
+[双通道测试](../tests/parallel.rs)在同一状态中管理两个任务。将回复错投给另一个通道时，`accepts` 拒绝它，原任务继续等待。手动控制执行时，`Recorder` 也支持 `send` 和 `receive`。
 
 ## 接入自己的 Cargo 项目
 

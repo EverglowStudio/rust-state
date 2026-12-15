@@ -1,4 +1,5 @@
-use super::{Admission, Effect, Feature, Input, Store, TaskId};
+use super::{Admission, Effect, Feature, Input, Recording, Store, TaskId};
+use std::num::NonZeroUsize;
 
 struct Outputs<'a, T> {
     seq: u64,
@@ -53,11 +54,35 @@ impl<'a, T> Outputs<'a, T> {
     }
 }
 
+impl<W: PartialEq> Outputs<'_, Effect<W>> {
+    #[track_caller]
+    fn run(&mut self, work: W) -> TaskId {
+        let (i, effect) = self.take();
+        let seq = self.seq;
+        let Effect::Run { id, work: actual } = effect else {
+            panic!("step {seq} effects[{i}]: expected Run, got Cancel");
+        };
+        assert!(*actual == work, "step {seq} effects[{i}].work: mismatch");
+        *id
+    }
+
+    #[track_caller]
+    fn cancel(&mut self, id: TaskId) {
+        let (i, effect) = self.take();
+        let seq = self.seq;
+        let Effect::Cancel { id: actual } = effect else {
+            panic!("step {seq} effects[{i}]: expected Cancel, got Run");
+        };
+        assert!(*actual == id, "step {seq} effects[{i}].id: mismatch");
+    }
+}
+
 /// Edit the previous expected state and view, and account for each output in order.
 /// The expectations start from the values supplied to [`TestStore::new`].
 pub struct Expected<'a, S: Feature> {
     pub state: &'a mut S,
     pub view: &'a mut S::View,
+    now_ms: u64,
     effects: Outputs<'a, Effect<S::Work>>,
     facts: Outputs<'a, S::Fact>,
     metrics: Outputs<'a, S::Metric>,
@@ -70,26 +95,45 @@ where
     S::Fact: PartialEq,
     S::Metric: PartialEq,
 {
+    /// Current logical time in the test. No system clock is read.
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
     /// Check the next command and capture its ID for a state assertion or a later reply.
     #[track_caller]
     pub fn run(&mut self, work: S::Work) -> TaskId {
-        let (i, effect) = self.effects.take();
-        let seq = self.effects.seq;
-        let Effect::Run { id, work: actual } = effect else {
-            panic!("step {seq} effects[{i}]: expected Run, got Cancel");
-        };
-        assert!(*actual == work, "step {seq} effects[{i}].work: mismatch");
-        *id
+        self.effects.run(work)
     }
 
     #[track_caller]
     pub fn cancel(&mut self, id: TaskId) {
-        let (i, effect) = self.effects.take();
-        let seq = self.effects.seq;
-        let Effect::Cancel { id: actual } = effect else {
-            panic!("step {seq} effects[{i}]: expected Cancel, got Run");
-        };
-        assert!(*actual == id, "step {seq} effects[{i}].id: mismatch");
+        self.effects.cancel(id);
+    }
+
+    /// Expect a cancellation for an occupied slot, then a run. Update only
+    /// the expected slot. Clear it explicitly when asserting a completion.
+    #[track_caller]
+    pub fn run_latest(
+        &mut self,
+        slot: impl FnOnce(&mut S) -> &mut Option<TaskId>,
+        work: S::Work,
+    ) -> TaskId {
+        let slot = slot(self.state);
+        if let Some(previous) = *slot {
+            self.effects.cancel(previous);
+        }
+        let id = self.effects.run(work);
+        *slot = Some(id);
+        id
+    }
+
+    /// Expect one cancellation if the expected slot is occupied, then clear it.
+    #[track_caller]
+    pub fn cancel_slot(&mut self, slot: impl FnOnce(&mut S) -> &mut Option<TaskId>) {
+        if let Some(id) = slot(self.state).take() {
+            self.cancel(id);
+        }
     }
 
     #[track_caller]
@@ -112,6 +156,7 @@ pub struct TestStore<S: Feature> {
     store: Store<S>,
     expected_state: S,
     expected_view: S::View,
+    recording: Option<(NonZeroUsize, Box<Recording<S>>)>,
     finished: bool,
     now_ms: u64,
 }
@@ -132,9 +177,28 @@ where
             store: Store::new(state.clone()),
             expected_state: state,
             expected_view,
+            recording: None,
             finished: false,
             now_ms: 0,
         }
+    }
+
+    /// Run an exhaustive test and return its bounded recording. The closure
+    /// supplies the same assertions as [`Self::new`]. Completion is checked
+    /// automatically. Only use synthetic data: the tape retains inputs and state.
+    #[track_caller]
+    pub fn record(
+        state: S,
+        expected_view: S::View,
+        limit: NonZeroUsize,
+        script: impl FnOnce(&mut Self),
+    ) -> Recording<S> {
+        let mut test = Self::new(state, expected_view);
+        test.recording = Some((limit, Box::new(Recording::start(&test.store))));
+        script(&mut test);
+        let (_, tape) = test.recording.take().unwrap();
+        test.finish();
+        *tape
     }
 
     /// Advance the logical clock and return its new value in milliseconds.
@@ -209,6 +273,7 @@ where
         let mut expected = Expected {
             state: &mut self.expected_state,
             view: &mut self.expected_view,
+            now_ms: self.now_ms,
             effects: Outputs::new(seq, "effects", &tx.step.effects),
             facts: Outputs::new(seq, "facts", &tx.step.facts),
             metrics: Outputs::new(seq, "metrics", &tx.metrics),
@@ -222,6 +287,9 @@ where
             "step {seq} state: mismatch"
         );
         assert!(tx.view == *expected.view, "step {seq} view: mismatch");
+        if let Some((limit, tape)) = &mut self.recording {
+            tape.append(&self.store, *limit, tx);
+        }
         result
     }
 

@@ -128,6 +128,34 @@ pub struct Recorder<S: Feature> {
     tape: Recording<S>,
 }
 
+impl<S: Feature + Clone> Recording<S> {
+    pub(crate) fn start(store: &Store<S>) -> Self {
+        Self {
+            format: FORMAT,
+            schema: S::SCHEMA.to_owned(),
+            checkpoint: store.clone(),
+            end_seq: store.seq,
+            frames: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        store: &Store<S>,
+        limit: NonZeroUsize,
+        transition: TransitionOf<S>,
+    ) {
+        if self.frames.len() == limit.get() {
+            self.checkpoint = self.frames.pop_front().unwrap().after;
+        }
+        self.end_seq = transition.step.seq;
+        self.frames.push_back(Frame {
+            transition,
+            after: store.clone(),
+        });
+    }
+}
+
 impl<S> Recorder<S>
 where
     S: Feature + Clone,
@@ -140,13 +168,7 @@ where
     /// Begin recording from an existing store, preserving its logical clock and tasks.
     pub fn from_store(store: Store<S>, limit: NonZeroUsize) -> Self {
         Self {
-            tape: Tape {
-                format: FORMAT,
-                schema: S::SCHEMA.to_owned(),
-                checkpoint: store.clone(),
-                end_seq: store.seq,
-                frames: VecDeque::new(),
-            },
+            tape: Recording::start(&store),
             store,
             limit,
         }
@@ -160,6 +182,16 @@ where
         self.store.state()
     }
 
+    /// Record an intent at the current logical time, as in [`Store::send`].
+    pub fn send(&mut self, intent: S::Intent) -> TransitionOf<S> {
+        self.dispatch(Input::Send(intent))
+    }
+
+    /// Record a task completion at the current logical time.
+    pub fn receive(&mut self, id: super::TaskId, reply: S::Reply) -> TransitionOf<S> {
+        self.dispatch(Input::Receive { id, reply })
+    }
+
     pub fn dispatch(&mut self, input: Input<S::Intent, S::Reply>) -> TransitionOf<S> {
         self.dispatch_at(self.store.time_ms, input)
     }
@@ -170,14 +202,7 @@ where
         input: Input<S::Intent, S::Reply>,
     ) -> TransitionOf<S> {
         let tx = self.store.dispatch_at(time_ms, input);
-        if self.tape.frames.len() == self.limit.get() {
-            self.tape.checkpoint = self.tape.frames.pop_front().unwrap().after;
-        }
-        self.tape.end_seq = tx.step.seq;
-        self.tape.frames.push_back(Frame {
-            transition: tx.clone(),
-            after: self.store.clone(),
-        });
+        self.tape.append(&self.store, self.limit, tx.clone());
         tx
     }
 
