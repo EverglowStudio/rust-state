@@ -163,10 +163,10 @@ impl<S: RuntimeFeature> Writer<S> {
                 }
                 Effect::Run { id, work } => {
                     let token = CancellationToken::new();
-                    self.jobs.insert(id, token.clone());
+                    let cancel = token.clone();
                     let address = msg.address.clone();
                     let future = self.driver.run(work);
-                    ctx.spawn(move |managed| async move {
+                    match ctx.spawn(move |managed| async move {
                         let reply = tokio::select! {
                             biased;
                             _ = managed.cancelled() => return Ok(()),
@@ -183,7 +183,15 @@ impl<S: RuntimeFeature> Writer<S> {
                                 },
                             )
                             .await
-                    })?;
+                    }) {
+                        Ok(()) => {
+                            self.jobs.insert(id, cancel);
+                        }
+                        // A reader can close after publication but before registration.
+                        // The actor already cancels this dispatch and drains prior jobs.
+                        Err(ActorError::Closed) => break,
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         }
