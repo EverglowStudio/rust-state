@@ -52,7 +52,7 @@ for replacing work with `run_latest` and clearing it with `cancel_slot`.
 
 | Need | Start here |
 | --- | --- |
-| Two independent tasks, late replies and replay | [TestStore::record](tests/parallel.rs) checks every output and returns a bounded recording. Use synthetic data only. |
+| Two independent tasks, late replies and replay | [TestStore::record](tests/parallel.rs) checks every output and returns every step. The test fails if it exceeds the limit. Use synthetic data only. |
 | A serial operation on your own executor | [run_operation](consumers/autosave/tests/operation.rs) |
 | Serializable transitions and recordings | Enable `serde`. [Verify a replay](demo/examples/replay.rs) using synthetic inputs only. |
 | Shared requests or subscriptions | Enable `runtime` for [Calls](tests/in_flight.rs) and [Engine](src/runtime/mod.rs). |

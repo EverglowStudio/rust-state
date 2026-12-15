@@ -71,7 +71,7 @@ fn replacing_one_pane_never_retires_a_sibling_or_accepts_its_reply() {
     let recording = TestStore::record(
         Panes::default(),
         [0, 0],
-        NonZeroUsize::new(6).unwrap(),
+        NonZeroUsize::new(9).unwrap(),
         |s| {
             let old = s.send(Edit::Load(0), |e| {
                 e.run_latest(|p| &mut p.tasks[0], Fetch(0))
@@ -94,12 +94,12 @@ fn replacing_one_pane_never_retires_a_sibling_or_accepts_its_reply() {
                 e.metric(1);
             });
             s.send(Edit::Cancel(0), |e| e.cancel_slot(|p| &mut p.tasks[0]));
-            s.send(Edit::Cancel(0), |e| e.cancel_slot(|p| &mut p.tasks[0]));
+            s.send(Edit::Cancel(0), |_| {});
             s.late(left, (0, 37));
         },
     );
-    assert_eq!(recording.checkpoint_seq(), 3);
-    assert_eq!(recording.steps(), 6);
+    assert_eq!(recording.checkpoint_seq(), 0);
+    assert_eq!(recording.steps(), 9);
     assert_eq!(recording.metrics().collect::<Vec<_>>(), [(6, &1)]);
     assert_eq!(recording.replay().unwrap().values, [0, 23]);
 }
@@ -125,5 +125,22 @@ fn recording_never_fills_in_an_omitted_expectation() {
             e.state.tasks[0] = None;
             e.fact(0);
         });
+    });
+}
+
+#[test]
+#[should_panic(expected = "step 1 cancel_slot: expected an occupied slot")]
+fn expecting_cancellation_cannot_pass_as_a_noop() {
+    let mut test = TestStore::new(Panes::default(), [0, 0]);
+    test.send(Edit::Cancel(0), |e| e.cancel_slot(|p| &mut p.tasks[0]));
+    test.finish();
+}
+
+#[test]
+#[should_panic(expected = "step 2 recording limit exceeded")]
+fn a_recorded_test_must_retain_every_step() {
+    TestStore::record(Panes::default(), [0, 0], NonZeroUsize::MIN, |s| {
+        s.send(Edit::Cancel(0), |_| {});
+        s.send(Edit::Cancel(1), |_| {});
     });
 }

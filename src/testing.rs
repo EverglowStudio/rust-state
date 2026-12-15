@@ -128,12 +128,17 @@ where
         id
     }
 
-    /// Expect one cancellation if the expected slot is occupied, then clear it.
+    /// Require an occupied slot, assert its cancellation and clear it.
+    /// To assert that a repeated cancellation is a no-op, use `|_| {}`.
     #[track_caller]
     pub fn cancel_slot(&mut self, slot: impl FnOnce(&mut S) -> &mut Option<TaskId>) {
-        if let Some(id) = slot(self.state).take() {
-            self.cancel(id);
-        }
+        let Some(id) = slot(self.state).take() else {
+            panic!(
+                "step {} cancel_slot: expected an occupied slot",
+                self.effects.seq
+            );
+        };
+        self.cancel(id);
     }
 
     #[track_caller]
@@ -185,7 +190,9 @@ where
 
     /// Run an exhaustive test and return its bounded recording. The closure
     /// supplies the same assertions as [`Self::new`]. Completion is checked
-    /// automatically. Only use synthetic data: the tape retains inputs and state.
+    /// automatically. Exceeding `limit` fails the test at the first extra step.
+    /// For a rolling window, use [`crate::Recorder`] instead. Record only
+    /// synthetic data because the tape retains inputs and state.
     #[track_caller]
     pub fn record(
         state: S,
@@ -288,6 +295,10 @@ where
         );
         assert!(tx.view == *expected.view, "step {seq} view: mismatch");
         if let Some((limit, tape)) = &mut self.recording {
+            assert!(
+                tape.steps() < limit.get(),
+                "step {seq} recording limit exceeded"
+            );
             tape.append(&self.store, *limit, tx);
         }
         result
