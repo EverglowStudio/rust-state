@@ -17,7 +17,7 @@ use std::{
     num::NonZeroUsize,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use web_time::Instant;
 
 /// The state and QA tape can move between native threads. Only views are shared.
@@ -72,7 +72,8 @@ pub struct Published<V> {
 }
 
 type Sink<M> = Arc<Mutex<Metrics<M>>>;
-enum Mode<S: RuntimeFeature, R = oneshot::Sender<Recording<S>>> {
+type RecordingSlot<S> = Arc<Mutex<Option<Recording<S>>>>;
+enum Mode<S: RuntimeFeature, R = RecordingSlot<S>> {
     Live(Store<S>),
     Qa(Box<Recorder<S>>, R),
 }
@@ -98,8 +99,8 @@ struct Writer<S: RuntimeFeature> {
 impl<S: RuntimeFeature> Drop for Writer<S> {
     fn drop(&mut self) {
         self.views.send_replace(None);
-        if let Some(Mode::Qa(recorder, sender)) = self.mode.take() {
-            let _ = sender.send(recorder.finish());
+        if let Some(Mode::Qa(recorder, slot)) = self.mode.take() {
+            *slot.lock().unwrap() = Some(recorder.finish());
         }
     }
 }
@@ -196,11 +197,16 @@ pub struct Engine<S: RuntimeFeature> {
     address: ActorRef<Writer<S>>,
     views: watch::Receiver<Option<Published<S::View>>>,
     metrics: Sink<S::Metric>,
+    recording: Option<RecordingSlot<S>>,
 }
 
 impl<S: RuntimeFeature> Engine<S> {
-    /// Start a writer inside an active Tokio runtime or the current JS instance.
-    /// Return the driver future promptly and do I/O inside it. [`Self::dispatch`]
+    /// Start a writer on a native thread (with or without a current Tokio
+    /// runtime) or in the current JS instance. Poll the returned futures on
+    /// your executor and meet any additional requirements of the driver.
+    /// The driver constructs its future on the actor. Return promptly and do I/O
+    /// inside the future. Cancellation drops that future. Any independent tasks
+    /// it starts need their own cancellation and cleanup. [`Self::dispatch`]
     /// acknowledges reduction. Observe the latest view through [`Self::updates`].
     ///
     /// Report expected failures as valid replies. An invalid one-shot reply stops
@@ -233,7 +239,7 @@ impl<S: RuntimeFeature> Engine<S> {
     /// #     }
     /// # }
     /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> Result<(), rust_runtime::actor::ActorError> {
+    /// # async fn main() -> Result<(), rust_state::ActorError> {
     /// let engine = Engine::start(Save::default(), |()| async { Err("offline") })?;
     /// let mut updates = engine.updates();
     /// assert_eq!(updates.next().await.unwrap()?.view, None);
@@ -255,24 +261,28 @@ impl<S: RuntimeFeature> Engine<S> {
         Self::spawn(Mode::Live(Store::new(initial)), view, Box::new(driver))
     }
 
-    /// Rust-only QA. Ownership of the tape transfers after the writer stops.
+    /// Record a bounded session for trusted, synthetic QA data. Recordings retain
+    /// raw inputs and state. Call [`Self::finish_recording`] to close and collect it.
     pub fn record<Fut>(
         initial: S,
         driver: impl FnMut(S::Work) -> Fut + SendOutsideWasm + 'static,
         limit: NonZeroUsize,
-    ) -> Result<(Self, oneshot::Receiver<Recording<S>>), ActorError>
+    ) -> Result<Self, ActorError>
     where
         Fut: Future<Output = S::Reply> + SendOutsideWasm + 'static,
     {
-        let (tx, rx) = oneshot::channel();
         let view = initial.view();
-        let mode = Mode::Qa(Box::new(Recorder::new(initial, limit)), tx);
-        Ok((Self::spawn(mode, view, Box::new(driver))?, rx))
+        let mode = Mode::Qa(Box::new(Recorder::new(initial, limit)), Arc::default());
+        Self::spawn(mode, view, Box::new(driver))
     }
 
     fn spawn(mode: Mode<S>, view: S::View, driver: Box<dyn Driver<S>>) -> Result<Self, ActorError> {
         let (tx, views) = watch::channel(Some(Published { revision: 0, view }));
         let metrics = Arc::new(Mutex::new(Metrics::new(NonZeroUsize::new(64).unwrap())));
+        let recording = match &mode {
+            Mode::Live(_) => None,
+            Mode::Qa(_, slot) => Some(slot.clone()),
+        };
         let writer = Writer {
             mode: Some(mode),
             driver,
@@ -287,6 +297,7 @@ impl<S: RuntimeFeature> Engine<S> {
             address,
             views,
             metrics,
+            recording,
         })
     }
 
@@ -305,6 +316,8 @@ impl<S: RuntimeFeature> Engine<S> {
     }
 
     /// Each stream owns its cursor. Its first poll observes the latest value.
+    /// Slow readers may skip intermediate views. Dropping one subscription
+    /// does not cancel the session or other readers.
     /// Normal close ends the stream. Writer failures surface once, after cleanup.
     pub fn updates(&self) -> BoxStream<'static, Result<Published<S::View>, ActorError>> {
         let mut rx = self.views.clone();
@@ -331,6 +344,24 @@ impl<S: RuntimeFeature> Engine<S> {
     pub fn drain_metrics(&self) -> Batch<S::Metric> {
         self.metrics.lock().unwrap().drain()
     }
+
+    /// Close a recorded session and take its recording once. Returns `None` if
+    /// another caller took it or this is a live session (which stays open).
+    /// Cancelling the wait does not consume the recording. A writer failure is
+    /// returned as an error and its partial state is not available for replay.
+    ///
+    /// Wait for the desired view before closing. Stopping with work in flight
+    /// yields an unfinished recording, verifiable only with [`crate::Tape::replay_prefix`].
+    pub async fn finish_recording(&self) -> Result<Option<Recording<S>>, ActorError> {
+        let Some(slot) = &self.recording else {
+            return Ok(None);
+        };
+        self.shutdown().await?;
+        Ok(slot.lock().unwrap().take())
+    }
+
+    /// Cancel outstanding work and wait for managed cleanup. This does not
+    /// wait for business replies. Dropping the engine only requests cancellation.
     pub async fn shutdown(&self) -> Result<(), ActorError> {
         self.owner.close().await
     }

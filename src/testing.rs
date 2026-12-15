@@ -76,7 +76,7 @@ where
         let (i, effect) = self.effects.take();
         let seq = self.effects.seq;
         let Effect::Run { id, work: actual } = effect else {
-            panic!("step {seq} effects[{i}]: mismatch");
+            panic!("step {seq} effects[{i}]: expected Run, got Cancel");
         };
         assert!(*actual == work, "step {seq} effects[{i}].work: mismatch");
         *id
@@ -87,7 +87,7 @@ where
         let (i, effect) = self.effects.take();
         let seq = self.effects.seq;
         let Effect::Cancel { id: actual } = effect else {
-            panic!("step {seq} effects[{i}]: mismatch");
+            panic!("step {seq} effects[{i}]: expected Cancel, got Run");
         };
         assert!(*actual == id, "step {seq} effects[{i}].id: mismatch");
     }
@@ -203,7 +203,8 @@ where
         let seq = tx.step.seq;
         assert!(
             tx.step.admission == admission,
-            "step {seq} admission: mismatch"
+            "step {seq} admission: expected {admission:?}, got {:?}",
+            tx.step.admission
         );
         let mut expected = Expected {
             state: &mut self.expected_state,

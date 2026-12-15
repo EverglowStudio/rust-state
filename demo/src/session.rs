@@ -1,9 +1,7 @@
 use crate::{Intent, Metric, Search, SearchView, catalog};
 use futures_util::StreamExt;
-use rust_runtime::{BoxStream, actor::ActorError};
-use rust_state::{Engine, Published, Recording};
+use rust_state::{ActorError, BoxStream, Engine, Published, Recording};
 use std::{num::NonZeroUsize, sync::Arc};
-use tokio::sync::oneshot;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum SessionError {
@@ -97,10 +95,12 @@ impl Session {
 
 impl Session {
     /// Intentionally absent from generated bindings.
-    pub fn record_for_qa(
-        limit: NonZeroUsize,
-    ) -> Result<(Arc<Self>, oneshot::Receiver<Recording<Search>>), SessionError> {
-        let (engine, tape) = Engine::record(Search::default(), catalog::execute, limit)?;
-        Ok((Arc::new(Self { engine }), tape))
+    pub fn record_for_qa(limit: NonZeroUsize) -> Result<Arc<Self>, SessionError> {
+        let engine = Engine::record(Search::default(), catalog::execute, limit)?;
+        Ok(Arc::new(Self { engine }))
+    }
+
+    pub async fn finish_recording(&self) -> Result<Option<Recording<Search>>, SessionError> {
+        Ok(self.engine.finish_recording().await?)
     }
 }

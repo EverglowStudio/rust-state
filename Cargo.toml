@@ -1,10 +1,7 @@
 [workspace]
-members = ["demo"]
-default-members = ["."]
 resolver = "3"
 
 [workspace.dependencies]
-rust-runtime = { path = "../rust-runtime" }
 futures-util = { version = "0.3", default-features = false, features = ["async-await", "std"] }
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
@@ -15,8 +12,9 @@ edition = "2024"
 rust-version = "1.85"
 description = "Deterministic state transitions, controlled effects and replay for native and Web apps"
 repository = "https://github.com/EverglowStudio/rust-state"
+license = "MPL-2.0"
 publish = false
-include = ["src/**", "README.md", "Cargo.toml"]
+include = ["src/**", "README.md", "LICENSE", "Cargo.toml"]
 
 [features]
 default = []
@@ -24,13 +22,14 @@ runtime = ["dep:rust-runtime", "dep:futures-util", "dep:tokio", "dep:web-time"]
 serde = ["dep:serde"]
 
 [dependencies]
-rust-runtime = { workspace = true, optional = true }
+rust-runtime = { git = "https://github.com/EverglowStudio/rust-runtime.git", rev = "c126e7beb5703ac307e087b0f3cb75b9c0ac92f0", optional = true }
 futures-util = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros"], optional = true }
 web-time = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]
+futures-executor = "0.3"
 futures-util.workspace = true
 tokio.workspace = true
 

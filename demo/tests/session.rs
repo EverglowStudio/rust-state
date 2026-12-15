@@ -75,7 +75,7 @@ async fn dropping_the_last_owner_wakes_a_waiting_reader() {
 #[tokio::test]
 async fn live_and_replay_share_a_transition_but_only_live_records() {
     timeout(Duration::from_secs(3), async {
-        let (session, recording) = Session::record_for_qa(NonZeroUsize::new(10).unwrap()).unwrap();
+        let session = Session::record_for_qa(NonZeroUsize::new(10).unwrap()).unwrap();
         let mut stream = session.updates();
         session.enable_metrics(true);
         session.dispatch(start("rust 45")).await.unwrap();
@@ -85,7 +85,7 @@ async fn live_and_replay_share_a_transition_but_only_live_records() {
                 break view;
             }
         };
-        session.shutdown().await.unwrap();
+        let tape = session.finish_recording().await.unwrap().unwrap();
         let events = session.drain_metrics().events;
         assert_eq!(
             events.iter().map(|m| m.kind).collect::<Vec<_>>(),
@@ -93,7 +93,6 @@ async fn live_and_replay_share_a_transition_but_only_live_records() {
         );
         let json = serde_json::to_string(&events).unwrap();
         assert!(!json.contains("rust") && !json.contains("45") && !json.contains("query"));
-        let tape = recording.await.unwrap();
         assert_eq!(tape.steps(), 3);
         assert!(tape.transitions().last().unwrap().step.time_ms > 0);
         assert_eq!(
@@ -156,7 +155,7 @@ async fn superseding_an_in_flight_effect_drops_its_future_and_never_counts_a_res
     let (started, active) = oneshot::channel();
     let (held, dropped) = oneshot::channel::<()>();
     let mut signals = Some((started, held));
-    let (engine, tape) = Engine::record(
+    let engine = Engine::record(
         Search::default(),
         move |_| {
             let signals = signals.take();
@@ -179,7 +178,7 @@ async fn superseding_an_in_flight_effect_drops_its_future_and_never_counts_a_res
         assert!(dropped.await.is_err());
         let mut stream = engine.updates();
         while stream.next().await.unwrap().unwrap().view.pending {}
-        engine.shutdown().await.unwrap();
+        let tape = engine.finish_recording().await.unwrap().unwrap();
         assert_eq!(
             engine
                 .drain_metrics()
@@ -189,7 +188,7 @@ async fn superseding_an_in_flight_effect_drops_its_future_and_never_counts_a_res
                 .collect::<Vec<_>>(),
             [SearchStarted, SearchStarted, NoCandidates]
         );
-        assert_eq!(tape.await.unwrap().replay().unwrap().query, "new");
+        assert_eq!(tape.replay().unwrap().query, "new");
     })
     .await
     .unwrap();

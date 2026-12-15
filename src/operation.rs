@@ -43,6 +43,8 @@ impl<E: Error + 'static> Error for OperationError<E> {
 ///
 /// Pass `|input| store.dispatch(input)` over a fresh [`Store`](crate::Store) or
 /// [`Recorder`](crate::Recorder). Each nonterminal step must start exactly one task.
+/// A terminal step has no effects. Cancellation, parallel work and any effect
+/// alongside a result return [`OperationError::InvalidEffects`].
 ///
 /// `io` can be owned request data, a mutable reference, or `()`. The driver
 /// returns `Ok((io, reply))`. Only the reply goes to the store. This lets the

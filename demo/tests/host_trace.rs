@@ -1,4 +1,4 @@
-//! Compare against a separately captured TypeScript consumer, then replay Rust.
+//! Check a synthetic search session against the expected host commands and views.
 use rust_state::{Effect, Input, Metrics, Recorder, Recording};
 use search_demo::{Intent, MetricKind, Reply, Row, Search, Work};
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ fn host_trace_matches_all_19_inputs_and_only_five_outcomes() {
             "start" => Input::Send(Intent::Start {
                 query: "synthetic".to_owned(),
             }),
-            // The historical host had one button for retry and pagination.
+            // One button retries a failed page or requests the next one.
             "more" if recorder.state().failed => Input::Send(Intent::Retry),
             "more" => Input::Send(Intent::More),
             "account_changed" => Input::Send(Intent::Reset),

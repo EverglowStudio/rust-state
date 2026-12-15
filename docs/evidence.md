@@ -1,6 +1,6 @@
 # 设计依据和复查入口
 
-下表直接链接到本次本地检出的源码修订。架构选择是本仓的判断，根库不依赖这些项目。
+下表链接到各项目的公开源码修订。架构选择是本仓的判断，根库不依赖这些项目。
 
 | 参考实现 | 对本仓的影响 |
 | --- | --- |
@@ -9,7 +9,7 @@
 | [Cove](https://github.com/bitcoinppl/cove/blob/1ab9d4ac648c292037170e9b116dffdf7e9cc649/rust/src/manager/cloud_backup_manager/screen/delta.rs#L10) | 快照带修订号，只有大列表确有成本时才引入 Rust 共享的增量合并逻辑 |
 | [Crux](https://github.com/redbadger/crux/blob/4ef6635082e973e36ae139380f0c0e5a29f48da4/examples/counter-http/shared/src/app.rs#L67) | 纯更新和数据化命令。执行网络和存储的职责留在产品 Rust 层 |
 | [Swift TCA](https://github.com/pointfreeco/swift-composable-architecture/blob/bf66bd83f3165fe4f5fdb9a6c99249276505723e/Sources/ComposableArchitecture/TestStore.swift#L570) | 沿用 send、receive、finish 的穷尽检查。此处显式注入回包，测试不启动异步任务 |
-| [Rust Composable Architecture](https://github.com/jacobcxdev/rust-composable-architecture/blob/d7e125baef2547de458c04e64a9bb85cd36c3a90/Cargo.toml#L24) | 该修订要求 Rust 1.100.1，超过当前工具链的 1.98.0。借鉴测试语义，保留轻量核心 |
+| [Rust Composable Architecture](https://github.com/jacobcxdev/rust-composable-architecture/blob/d7e125baef2547de458c04e64a9bb85cd36c3a90/Cargo.toml#L24) | 比较状态管理、测试和异步依赖的边界，保留轻量核心 |
 | [Mina 录制](https://github.com/o1-labs/mina-rust/blob/82480cd468f1963b73dc0b700161036411449e4c/crates/node/src/recorder/recorder.rs#L71) · [回放](https://github.com/o1-labs/mina-rust/blob/82480cd468f1963b73dc0b700161036411449e4c/crates/node/native/src/replay.rs#L10) | 区分根输入和可重算结果。验证时从初态重算，保留每步完整结果作为比对依据 |
 | [Glean](https://github.com/mozilla/glean/blob/abfa214052dc08ae840544dc5bd9fd936e6aec94/glean-core/src/metrics/event.rs#L102) | 约束可记录字段。搜索示例只允许三种请求事件、五种确认结果和固定耗时桶 |
 | [Mozilla application-services](https://github.com/mozilla/application-services/blob/9d84c70d326e457995981320ece6dd15dab95f50/components/fxa-client/src/state_machine/transitions.rs#L15) | 校验状态与事件搭配，区分协议不匹配和预期业务失败 |
@@ -20,14 +20,14 @@
 
 ## 调研结论如何落到实现
 
-
 | 讨论项 | 采用方式 |
 | --- | --- |
-| 通用异步执行器 | [rust-runtime 的 Actor](../../rust-runtime/src/actor/mod.rs) 串行处理输入，[托管任务](../../rust-runtime/src/actor/managed.rs)执行可取消工作 |
+| crate 和功能开关 | `rust-state` 默认包含内核、TCA 式测试、回放与指标，`runtime` 功能开启异步会话，业务包定义具体 DTO |
+| 通用异步执行器 | [Engine](../src/runtime/mod.rs) 通过 rust-runtime 的 Actor 串行处理输入，在托管任务中执行可取消工作 |
 | 回放容量 | [录制器](../src/replay.rs)把移出帧的步后状态、时间和任务表作为检查点。[容量为 1 的测试](../demo/tests/replay.rs)从在途任务恢复 |
 | 打点管线 | [纯指标映射](../demo/src/search.rs)与[授权缓冲](../src/metrics.rs)分开，回放校验映射但不采集 |
-| 多端绑定 | [rust-runtime](../../rust-runtime/src/lib.rs) 提供 `BoxStream`。[UniFFI CLI](../../uniffi-rs/uniffi/src/cli/javascript.rs) 生成 Wasm 和 N-API，[ArkTS 生成器](../../uniffi-rs/uniffi_js_facade/src/ark.rs)生成带类型的快照流 |
+| 多端绑定 | [会话接口](../demo/src/session.rs) 提供 `BoxStream`。[生成脚本](../tools/build-bindgen.sh)构建与演示版本相同的 UniFFI CLI，生成各端绑定 |
 
-## 对照样本来源
+## 合成测试数据
 
-[host.json](../demo/tests/fixtures/host.json) 记录了 19 步合成的搜索事件。原始输入只含临时编号、候选总数和每页保留数量。它没有真实聊天内容。测试用连续合成 ID 构造逐行回包，逐步核对命令、偏移、数量和 UI 标志。它不能证明真实消息身份归一化、后端顺序或页面绘制完全一致。
+[host.json](../demo/tests/fixtures/host.json) 记录了 19 步合成的搜索事件。输入只含动作、临时编号、候选总数和每页保留数量。[测试](../demo/tests/host_trace.rs)用连续编号构造回包，逐步核对命令、偏移、数量和 UI 标志。真实后端顺序和页面绘制需要另行验证。

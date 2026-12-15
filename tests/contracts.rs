@@ -92,7 +92,7 @@ fn work_arguments_must_match_in_order() {
 }
 
 #[test]
-#[should_panic(expected = "step 2 admission: mismatch")]
+#[should_panic(expected = "step 2 admission: expected Applied, got UnknownTask")]
 fn receiving_an_unknown_task_is_not_an_applied_step() {
     let mut s = TestStore::new(Probe::default(), ());
     s.send(vec![1], |e| e.run(1));

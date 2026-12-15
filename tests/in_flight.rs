@@ -1,8 +1,9 @@
 #![cfg(feature = "runtime")]
 
 use futures_util::FutureExt;
-use rust_runtime::{BoxFuture, SendOutsideWasm};
-use rust_state::{Calls, Completion, Context, Feature, Input, Step, TaskId};
+use rust_state::{
+    BoxFuture, Calls, Completion, Context, Feature, Input, SendOutsideWasm, Step, TaskId,
+};
 use std::{
     cell::Cell,
     collections::BTreeMap,

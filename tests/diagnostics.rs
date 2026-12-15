@@ -71,6 +71,9 @@ fn diagnostic(expected: &str, check: fn(&mut Expected<'_, Private>)) {
 
 #[test]
 fn diagnostics_locate_the_output_without_printing_values_or_task_ids() {
+    diagnostic("step 1 effects[0]: expected Cancel, got Run", |e| {
+        e.cancel(TaskId::MAX);
+    });
     diagnostic("step 1 effects[0].work: mismatch", |e| {
         e.run(BEFORE);
     });

@@ -1,7 +1,10 @@
+[workspace]
+
 [package]
 name = "search-demo"
 version = "0.1.0"
 edition = "2024"
+license = "MPL-2.0"
 publish = false
 
 [lib]
@@ -9,13 +12,12 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rust-state = { path = "..", features = ["runtime", "serde"] }
-rust-runtime.workspace = true
+rust-runtime = { git = "https://github.com/EverglowStudio/rust-runtime.git", rev = "c126e7beb5703ac307e087b0f3cb75b9c0ac92f0" }
 serde = { version = "1", features = ["derive"] }
-uniffi = { path = "../../uniffi-rs/uniffi", default-features = false, features = ["macro-scaffolding", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
-futures-util.workspace = true
-tokio.workspace = true
+uniffi = { git = "https://github.com/EverglowStudio/uniffi-rs.git", rev = "84e5cee471c2e2fa221b995c070d4f747640e47e", default-features = false, features = ["macro-scaffolding", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
+futures-util = { version = "0.3", default-features = false, features = ["async-await", "std"] }
 thiserror = "2"
 
 [dev-dependencies]
 serde_json = "1"
-tokio = { workspace = true, features = ["time", "macros", "rt"] }
+tokio = { version = "1", default-features = false, features = ["sync", "time", "macros", "rt"] }

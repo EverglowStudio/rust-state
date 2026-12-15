@@ -1,22 +1,22 @@
 # 同一份 UniFFI 接口的五端示例
 
-下表记录 2026-12-12 在 Apple Silicon macOS 上完成的宿主验证。以下命令以仓库根目录为工作目录。生成代码和二进制位于 `target/`、`ui/generated/` 和各应用的构建目录，Git 保存的是业务源码、生成脚本与测试。
+下表列出各端示例和检查范围。构建脚本面向 Apple Silicon macOS，需要 Rust 1.98.0、Bash 和 Python 3。以下命令以仓库根目录为工作目录。生成代码和二进制位于 `target/`、`ui/generated/` 和各应用的构建目录，Git 保存的是业务源码、生成脚本与测试。
 
-| 端 | 绑定与读取方式 | 宿主验证范围 |
+| 端 | 绑定与读取方式 | 检查范围 |
 | --- | --- | --- |
-| Apple | [SwiftUI](../ui/apple/SearchPanel.swift) 通过 `for try await` 消费 `UniFfiStream<Snapshot>` | macOS [Swift 6 程序](../ui/apple/Smoke.swift)实跑，iOS 模拟器 SDK 类型检查，iOS ARM64 Rust 目标检查 |
-| Android | [Compose](../ui/android/SearchPanel.kt) 在 `LaunchedEffect` 中 `collect` | [Kotlin/JVM + JNA](../ui/android/Smoke.kt) 实跑，Compose 编译，Android ARM64 Rust 目标检查 |
-| Web | [React](../ui/web/src/main.tsx) → [DedicatedWorker](../ui/web/src/worker.ts) → 生成的 Wasm | 严格 TypeScript、Vite 构建、Chromium 开发服务器与生产预览均实跑 |
-| Electron | [本地窗口](../ui/electron/main.cjs) → 生成的 preload → 原生 N-API | 真实 Electron 页面实跑，验证 preload 已加载 |
+| Apple | [SwiftUI](../ui/apple/SearchPanel.swift) 通过 `for try await` 消费 `UniFfiStream<Snapshot>` | macOS [Swift 6 程序](../ui/apple/Smoke.swift)，iOS 模拟器 SDK 类型检查，iOS ARM64 Rust 目标检查 |
+| Android | [Compose](../ui/android/SearchPanel.kt) 在 `LaunchedEffect` 中 `collect` | [Kotlin/JVM + JNA](../ui/android/Smoke.kt)，Compose 编译，Android ARM64 Rust 目标检查 |
+| Web | [React](../ui/web/src/main.tsx) → [DedicatedWorker](../ui/web/src/worker.ts) → 生成的 Wasm | 严格 TypeScript、Vite 构建、Chromium 开发服务器与生产预览冒烟测试 |
+| Electron | [本地窗口](../ui/electron/main.cjs) → 生成的 preload → 原生 N-API | 启动 Electron 并验证 preload 已加载 |
 | HarmonyOS | [ArkUI 页面](../ui/harmony/entry/src/main/ets/pages/SearchPanel.ets) → 生成的 ArkTS、OHOS Node-API | DevEco 编译 ARM64 动态库、HAR 和未签名 HAP，包内含原生库和 `ets/modules.abc` |
 
-前四个宿主均显示 **19、39、44** 行，核对三个开始事件和三个结果事件。Web 与 Electron 还覆盖超长关键词、读取清空、重置、单个结果、空白查询和关闭。移动端未进行真机交互、签名或商店发布。
+前四个宿主预期依次显示 **19、39、44** 行，核对三个开始事件和三个结果事件。Web 与 Electron 还覆盖超长关键词、读取清空、重置、单个结果、空白查询和关闭。这些检查不涵盖移动端真机交互、签名或商店发布。
 
 ## 生成器为什么单独构建
 
-[演示清单](../demo/Cargo.toml)直接使用同级的 `uniffi-rs/uniffi`，与状态库共用同级的 `rust-runtime`。[build-bindgen.sh](../tools/build-bindgen.sh) 先构建 demo，再用同一 checkout 的 [UniFFI 清单](../../uniffi-rs/uniffi/Cargo.toml)、锁文件和 `cli-ohos` 构建 `uniffi-bindgen`。CLI 与业务动态库分两次构建，防止 Cargo 合并 feature 后把 N-API 依赖带进业务库，导致 `_napi_*` 符号无法解析。
+[演示清单](../demo/Cargo.toml)用完整 Git 提交号固定 UniFFI 和 rust-runtime。[独立锁文件](../demo/Cargo.lock)记录实际解析结果。[build-bindgen.sh](../tools/build-bindgen.sh) 先构建 demo，再从 `cargo metadata --locked` 取得它直接依赖的 UniFFI 清单。生成器使用这次检出中的锁文件和 `cli-ohos` 功能构建。CLI 与业务动态库分两次构建，防止 Cargo 合并 feature 后把 N-API 依赖带进业务库，导致 `_napi_*` 符号无法解析。
 
-[ArkTS 生成器](../../uniffi-rs/uniffi_js_facade/src/ark.rs)在对象和会话内部通过 `ArkStreamLifecycle` 管理流。业务端保留 `UniFfiStream<Snapshot>` 的类型，清理时无需把快照强转为 `ArkValue`。原生拉取出错时，只有对象关闭引发的取消会被当作流结束，其余异常按 `Error` 重抛，符合 DevEco 的 `arkts-limited-throw` 规则。可在 fork 的[生命周期测试](../../uniffi-rs/uniffi_bindgen_javascript/tests/ark-lifecycle.cjs)中查看记录解码、取消和清理断言。
+[ArkTS 生成器](https://github.com/EverglowStudio/uniffi-rs/blob/84e5cee471c2e2fa221b995c070d4f747640e47e/uniffi_js_facade/src/ark.rs)在对象和会话内部通过 `ArkStreamLifecycle` 管理流。业务端保留 `UniFfiStream<Snapshot>` 的类型，清理时无需把快照强转为 `ArkValue`。原生拉取出错时，只有对象关闭引发的取消会被当作流结束，其余异常按 `Error` 重抛，符合 DevEco 的 `arkts-limited-throw` 规则。示例见 [ArkUI 页面](../ui/harmony/entry/src/main/ets/pages/SearchPanel.ets)。
 
 ## Rust 门面
 
@@ -83,8 +83,8 @@ try {
 ```sh
 tools/smoke-native.sh
 tools/check-compose.sh
-# 本机的 iOS 与 Android Rust 目标安装在 1.93.0 工具链
-cargo +1.93.0 check --locked -p search-demo --target aarch64-apple-ios --target aarch64-linux-android
+rustup target add aarch64-apple-ios aarch64-linux-android
+cargo check --locked --manifest-path demo/Cargo.toml --target aarch64-apple-ios --target aarch64-linux-android
 ```
 
 ## Web 与 Electron

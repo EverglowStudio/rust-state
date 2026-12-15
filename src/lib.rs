@@ -18,6 +18,8 @@ pub use operation::{OperationError, run_operation};
 pub use replay::{Divergence, InputKind, Mismatch, Recorder, Recording, Tape, TraceStep};
 #[cfg(feature = "runtime")]
 pub use runtime::{Calls, Completion, Engine, Published, RuntimeFeature};
+#[cfg(feature = "runtime")]
+pub use rust_runtime::{BoxFuture, BoxStream, SendOutsideWasm, SyncOutsideWasm, actor::ActorError};
 pub use testing::{Expected, TestStore};
 
 /// Unique within a store. Never route a reply to another session.
@@ -122,7 +124,9 @@ pub trait Feature: Sized {
     /// Stable name plus rules revision, checked before replay.
     const SCHEMA: &'static str;
 
-    /// Validate a still-active task before consuming it. A rejected reply leaves it active.
+    /// Validate a still-active task before consuming it. A rejection leaves the
+    /// task active in a Store. An Engine driver only replies once, so a rejected
+    /// reply stops its writer. Model expected failures as valid replies.
     fn accepts(&self, _id: TaskId, _reply: &Self::Reply) -> bool {
         true
     }
@@ -170,12 +174,18 @@ impl<W, F> Context<'_, W, F> {
     /// Replace the task in this feature-owned slot, cancelling it before the new run.
     /// Clear the slot when handling its reply. Other slots are unaffected.
     pub fn run_latest(&mut self, slot: &mut Option<TaskId>, work: W) -> TaskId {
-        if let Some(previous) = *slot {
-            self.cancel(previous);
-        }
+        self.cancel_slot(slot);
         let id = self.run(work);
         *slot = Some(id);
         id
+    }
+
+    /// Clear a slot managed by [`Self::run_latest`]. Only a still-active task
+    /// emits a cancel effect. Repeated cancellation is a no-op.
+    pub fn cancel_slot(&mut self, slot: &mut Option<TaskId>) {
+        if let Some(id) = slot.take() {
+            self.cancel(id);
+        }
     }
 
     /// Retire before notifying the executor, so even a racing reply is harmless.

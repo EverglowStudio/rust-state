@@ -65,6 +65,20 @@ mod tests {
     }
 
     #[test]
+    fn save_after_idle() {
+        let (mut store, id) = editing();
+        store.advance_ms(300);
+        store.receive(id, (), |e| {
+            e.state.pending = None;
+            e.fact(SaveRequested {
+                revision: 8,
+                idle_ms: 300,
+            });
+        });
+        store.finish();
+    }
+
+    #[test]
     fn only_the_latest_edit_reaches_the_save_boundary() {
         let (mut store, first) = editing();
         let edited_at_ms = store.advance_ms(120);
@@ -125,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "step 2 effects[0]: mismatch")]
+    #[should_panic(expected = "step 2 effects[0]: expected Run, got Cancel")]
     fn a_replacement_must_account_for_cancellation_before_the_new_run() {
         let (mut store, _) = editing();
         store.send(9, |e| e.run(WaitMs(300)));

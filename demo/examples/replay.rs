@@ -10,7 +10,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let diverged = |e: Divergence| format!("replay diverged: {e}");
     let tape: Recording<Search> = match args.as_slice() {
         [mode, file] if mode == "record" => {
-            let (session, recorded) = Session::record_for_qa(NonZeroUsize::new(64).unwrap())?;
+            let session = Session::record_for_qa(NonZeroUsize::new(64).unwrap())?;
             let mut stream = session.updates();
             session.enable_metrics(true);
             session
@@ -31,9 +31,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
                 session.dispatch(Intent::More).await?;
             }
-            session.shutdown().await?;
+            let recording = session
+                .finish_recording()
+                .await?
+                .ok_or("missing recording")?;
             println!("live metrics={}", session.drain_metrics().events.len());
-            let recording = recorded.await?;
             let out = fs::File::create_new(file)?;
             serde_json::to_writer_pretty(out, &recording)?;
             recording

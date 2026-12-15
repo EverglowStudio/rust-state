@@ -1,0 +1,98 @@
+# 从一条草稿保存规则开始
+
+在仓库根目录运行[独立草稿示例](../consumers/autosave)。安装仓库指定的 Rust 1.98.0 后，这两条命令可以离线执行。
+
+```sh
+cargo run --locked --offline --manifest-path consumers/autosave/Cargo.toml
+cargo test --locked --offline --manifest-path consumers/autosave/Cargo.toml
+```
+
+程序输出 `save requested for revision 8 after 300 ms`。它只申请保存，未写入磁盘。
+
+1. [调用方](../consumers/autosave/src/main.rs)发送修订号 8。[Draft](../consumers/autosave/src/lib.rs) 实现 `Feature`，在同步的 `reduce` 中调用 `run_latest` 请求等待 300 毫秒。
+2. 调用方从 `Effect::Run` 取得任务号与时长。示例用 `dispatch_at` 直接推进时间，交回同一任务号的 `Input::Receive`。真实的计时器到期后也这样回复。`send` 和 `receive` 沿用上次的时间。
+3. 得到的 `Transition` 包含视图 8 和 `SaveRequested` 事实。若期间又有编辑，旧计时器先被取消。即使回复迟到也不会触发保存。
+
+## 只测试规则
+
+下面的测试可放进 `consumers/autosave/tests/`。它独立断言预期状态、工作、视图和事实，逻辑时钟无需等待。`finish` 还会检查所有工作是否已结束。
+
+```rust
+use autosave_consumer::{Draft, SaveRequested, WaitMs};
+use rust_state::TestStore;
+
+#[test]
+fn save_after_idle() {
+    let mut store = TestStore::new(Draft::default(), 0);
+    let id = store.send(8, |e| {
+        let id = e.run(WaitMs(300));
+        e.state.revision = 8;
+        e.state.pending = Some(id);
+        *e.view = 8;
+        id
+    });
+    store.advance_ms(300);
+    store.receive(id, (), |e| {
+        e.state.pending = None;
+        e.fact(SaveRequested { revision: 8, idle_ms: 300 });
+    });
+    store.finish();
+}
+```
+
+[完整测试](../consumers/autosave/src/lib.rs)还会在第 120 毫秒再次编辑、注入旧回复，再在第 420 毫秒检查新修订。两个草稿的任务编号可以相同，回复只能送回发出工作的 Store。
+
+## 接入自己的 Cargo 项目
+
+在项目内固定完整 Git 提交号。将草稿规则换成自己的 `Feature`，代码中使用 `rust_state`。默认功能没有普通依赖。
+
+```sh
+url=https://github.com/EverglowStudio/rust-state.git
+rev=$(git ls-remote "$url" refs/heads/main | cut -f1)
+cargo add rust-state --git "$url" --rev "$rev"
+```
+
+| 需求 | 入口 | 完成条件 |
+| --- | --- | --- |
+| 自己控制输入和回复 | [Store](../consumers/autosave/src/main.rs) | 每次输入产生一次转换，调用方执行效果 |
+| 同一次异步调用里串行写入、读回 | [run_operation](../demo/examples/operation.rs) | 调用方的执行器得到终态结果，工作全部结清 |
+| 多人共享进行中的工作 | 启用 `runtime` 后使用 [Calls](../tests/in_flight.rs) | 首个结果或最后一人退出时结算一次 |
+| 多次提交、取消与跨端订阅 | 启用 `runtime` 后使用 [Engine](../src/runtime/mod.rs) | 提交确认接纳，业务结果通过快照流返回。退出时关闭会话 |
+| 测试、回放、打点 | [TestStore、Recording 和 Metrics](design.md) | 最终无在途任务，离线回放只校验决策 |
+
+`serde` 可以独立开启，为转换和录制提供序列化支持。业务类型需自行实现相应的序列化与反序列化。`runtime` 提供共享调用和异步会话。两者都需要时，在添加依赖的命令上加 `--features runtime,serde`。
+
+使用 `Engine` 或 `Calls` 的业务代码可以从 `rust_state` 导入签名所需的 `ActorError`、`BoxStream`、`BoxFuture`、`SendOutsideWasm` 和 `SyncOutsideWasm`。只有直接使用运行时计时器等其他能力时才需要额外声明 `rust-runtime`，请沿用[根清单](../Cargo.toml)中的 Git 地址和提交号。在最终应用中用 `cargo tree --locked -e normal -i rust-runtime` 确认调用方、状态层与 UniFFI 共享一份运行时。
+
+## 运行异步搜索和回放
+
+[搜索示例](../demo/Cargo.toml)有独立的工作区与锁文件，使用同一仓库内的状态库。第一次构建需要联网获取依赖。在仓库根目录执行以下命令。
+
+```sh
+cargo run --locked --manifest-path demo/Cargo.toml --example session
+cargo run --locked --manifest-path demo/Cargo.toml --example operation
+tools/check.sh
+```
+
+合成目录有 45 个候选，其中编号 20 的记录已删除。每页取 20 个候选，三页累计显示 **19、39、44 行**。三次有效请求各有一个开始事件和一个结果事件。指标默认关闭，示例显式开启后只读出本地事件。
+
+```sh
+dir=$(mktemp -d)
+cargo run --locked --manifest-path demo/Cargo.toml --example replay -- record "$dir/qa.json"
+cargo run --locked --manifest-path demo/Cargo.toml --example replay -- inspect "$dir/qa.json"
+cargo run --locked --manifest-path demo/Cargo.toml --example replay -- verify "$dir/qa.json"
+```
+
+`inspect` 显示步骤、接纳结果和计数。`record` 和 `verify` 都应输出 `replayed 7 steps, 44 rows`。只有录制命令启动 Actor。验证命令从检查点重算决策，不执行请求，也不写入打点队列。录制文件包含原始输入和状态，只能使用可信的合成数据。
+
+开启异步录制时，先用 `Engine::record` 创建会话并等待需要的视图，再调用 `finish_recording().await?` 关闭并领取结果。未完成任务只允许显式回放前缀。异常关闭返回错误。详见[收尾与回放](design.md#打点与回放的边界)。
+
+[检查脚本](../tools/check.sh)覆盖默认、`serde`、`runtime`、全功能、独立消费者和搜索示例。安装 Wasm 目标后也可单独检查两个工作区。
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo check --locked --all-features --target wasm32-unknown-unknown
+cargo check --locked --manifest-path demo/Cargo.toml --target wasm32-unknown-unknown
+```
+
+[五端示例与构建要求](platforms.md) · [设计取舍](design.md) · [参考实现](evidence.md)
