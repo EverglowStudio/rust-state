@@ -130,3 +130,14 @@ cargo check --locked --manifest-path demo/Cargo.toml --target wasm32-unknown-unk
 ```
 
 [五端示例与构建要求](platforms.md) · [设计取舍](design.md) · [参考实现](evidence.md)
+
+## 从同一份规则切到异步驱动
+
+[双面板例子](../tests/parallel.rs)的规则保持不变。先把外部请求表示成 `Fetch`，用 `TestStore::record` 逐步核对动作、任务、事实与指标。再用 `Engine::record` 接入异步函数，两个读取者看到同一份值，只有一个实时指标。示例还会检查关闭后未返回的请求已释放，回放没有再次投递指标。
+
+```sh
+cargo test --locked --features runtime --test parallel
+cargo run --locked --manifest-path demo/Cargo.toml --example session
+```
+
+在线使用 `Engine::start`，仅对受控合成输入开启录制。`Fact` 表达单步业务事实，例如保存已确认。规则可以据此导出白名单指标，手动驱动的父级也可以据此路由。需要下次启动仍能找回的确认结果应写入持久回执。

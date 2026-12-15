@@ -35,6 +35,23 @@ The program prints `save requested for revision 8 after 300 ms`. A second edit
 replaces the first timer. [TestStore](consumers/autosave/src/lib.rs) checks
 that even a late reply from the first timer cannot trigger a save.
 
+## Run the same rule with a driver
+
+[Two panes](tests/parallel.rs) exercises the same rule twice. The pure test controls
+the clock and replies. The live test starts two loads, cancels one, observes the
+other from two subscriptions and drains one metric. Replay runs without a driver.
+The example records synthetic inputs only.
+
+```sh
+cargo test --locked --test parallel --features runtime
+```
+
+For an application, start with [the session example](demo/examples/session.rs).
+Use `Engine::start` for live work and `Engine::record` only for trusted fixtures.
+A fact is an output of one step. Use it to derive an allowlisted metric or route
+a command to a parent. Keep durable receipts in state or storage. A slow stream
+reader can skip views.
+
 ## Use it in your project
 
 From your Cargo project, pin the current public commit.

@@ -14,7 +14,9 @@ enum Edit {
     Cancel(usize),
 }
 
-// The driver might need non-cloneable commands. Only inputs need to be cloned for replay.
+// The live recorder keeps a copy before moving the command to the driver.
+// The pure test also compiles with a non-cloneable command.
+#[cfg_attr(feature = "runtime", derive(Clone))]
 #[derive(PartialEq)]
 struct Fetch(usize);
 
@@ -143,4 +145,43 @@ fn a_recorded_test_must_retain_every_step() {
         s.send(Edit::Cancel(0), |_| {});
         s.send(Edit::Cancel(1), |_| {});
     });
+}
+
+/// The same feature can also run on a real mailbox and use a synthetic QA tape.
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn live_panes_cancel_one_load_and_report_the_other_only_once() {
+    use futures_util::StreamExt;
+    use rust_state::Engine;
+    use tokio::sync::oneshot;
+
+    let (held, left) = oneshot::channel();
+    let (ready, right) = oneshot::channel();
+    let mut calls = [Some(left), Some(right)];
+    let fetch = move |Fetch(pane): Fetch| {
+        let reply = calls[pane].take().unwrap();
+        async move { (pane, reply.await.unwrap()) }
+    };
+    let engine = Engine::record(Panes::default(), fetch, NonZeroUsize::new(4).unwrap()).unwrap();
+    engine.enable_metrics(true);
+    let mut fast = engine.updates();
+    let mut slow = engine.updates();
+    assert_eq!(fast.next().await.unwrap().unwrap().view, [0, 0]);
+
+    engine.dispatch(Edit::Load(0)).await.unwrap();
+    engine.dispatch(Edit::Load(1)).await.unwrap();
+    engine.dispatch(Edit::Cancel(0)).await.unwrap();
+    ready.send(23).unwrap();
+    let visible = fast.next().await.unwrap().unwrap();
+    assert_eq!(visible.view, [0, 23]);
+    assert_eq!(slow.next().await.unwrap().unwrap(), visible);
+    assert_eq!(engine.drain_metrics().events, [1]);
+
+    let recording = engine.finish_recording().await.unwrap().unwrap();
+    assert!(held.is_closed());
+    assert!(fast.next().await.is_none());
+    assert!(slow.next().await.is_none());
+    assert_eq!(recording.replay().unwrap().values, visible.view);
+    assert_eq!(recording.metrics().collect::<Vec<_>>(), [(4, &1)]);
+    assert!(engine.drain_metrics().events.is_empty());
 }
