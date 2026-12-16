@@ -575,7 +575,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "uniffi"
 version = "0.32.1"
-source = "git+https://github.com/EverglowStudio/uniffi-rs.git?rev=38f1643d07e480659f8f5660906a1a6a350353aa#38f1643d07e480659f8f5660906a1a6a350353aa"
+source = "git+https://github.com/EverglowStudio/uniffi-rs.git?rev=e6fc99c9442a8174dab02e15388c7a87bb979606#e6fc99c9442a8174dab02e15388c7a87bb979606"
 dependencies = [
  "anyhow",
  "uniffi_core",
@@ -586,7 +586,7 @@ dependencies = [
 [[package]]
 name = "uniffi_core"
 version = "0.32.1"
-source = "git+https://github.com/EverglowStudio/uniffi-rs.git?rev=38f1643d07e480659f8f5660906a1a6a350353aa#38f1643d07e480659f8f5660906a1a6a350353aa"
+source = "git+https://github.com/EverglowStudio/uniffi-rs.git?rev=e6fc99c9442a8174dab02e15388c7a87bb979606#e6fc99c9442a8174dab02e15388c7a87bb979606"
 dependencies = [
  "anyhow",
  "async-compat",
@@ -605,7 +605,7 @@ dependencies = [
 [[package]]
 name = "uniffi_internal_macros"
 version = "0.32.1"
-source = "git+https://github.com/EverglowStudio/uniffi-rs.git?rev=38f1643d07e480659f8f5660906a1a6a350353aa#38f1643d07e480659f8f5660906a1a6a350353aa"
+source = "git+https://github.com/EverglowStudio/uniffi-rs.git?rev=e6fc99c9442a8174dab02e15388c7a87bb979606#e6fc99c9442a8174dab02e15388c7a87bb979606"
 dependencies = [
  "anyhow",
  "indexmap",
@@ -617,7 +617,7 @@ dependencies = [
 [[package]]
 name = "uniffi_macros"
 version = "0.32.1"
-source = "git+https://github.com/EverglowStudio/uniffi-rs.git?rev=38f1643d07e480659f8f5660906a1a6a350353aa#38f1643d07e480659f8f5660906a1a6a350353aa"
+source = "git+https://github.com/EverglowStudio/uniffi-rs.git?rev=e6fc99c9442a8174dab02e15388c7a87bb979606#e6fc99c9442a8174dab02e15388c7a87bb979606"
 dependencies = [
  "camino",
  "fs-err",
@@ -633,7 +633,7 @@ dependencies = [
 [[package]]
 name = "uniffi_meta"
 version = "0.32.1"
-source = "git+https://github.com/EverglowStudio/uniffi-rs.git?rev=38f1643d07e480659f8f5660906a1a6a350353aa#38f1643d07e480659f8f5660906a1a6a350353aa"
+source = "git+https://github.com/EverglowStudio/uniffi-rs.git?rev=e6fc99c9442a8174dab02e15388c7a87bb979606#e6fc99c9442a8174dab02e15388c7a87bb979606"
 dependencies = [
  "anyhow",
  "quote",
@@ -646,7 +646,7 @@ dependencies = [
 [[package]]
 name = "uniffi_pipeline"
 version = "0.32.1"
-source = "git+https://github.com/EverglowStudio/uniffi-rs.git?rev=38f1643d07e480659f8f5660906a1a6a350353aa#38f1643d07e480659f8f5660906a1a6a350353aa"
+source = "git+https://github.com/EverglowStudio/uniffi-rs.git?rev=e6fc99c9442a8174dab02e15388c7a87bb979606#e6fc99c9442a8174dab02e15388c7a87bb979606"
 dependencies = [
  "anyhow",
  "heck",
