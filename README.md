@@ -42,13 +42,20 @@ the clock and replies. The live test starts two loads, cancels one, observes the
 other from two subscriptions and drains one metric. Replay runs without a driver.
 The example records synthetic inputs only.
 
-Metrics start **disabled**. Call `set_enabled(true)` on your `Metrics` buffer
-after consent. Choose `SharedMetrics::default()` for a writer and a separate
-exporter. Move `tx.metrics` to `record_all` once in the live writer, before
-notifying views. One exporter calls `drain()`. Both defaults keep the latest
-64 events and count evictions. `set_enabled(false)` clears both. No replay
-writes to this buffer. Recording limits count steps, not bytes. Each recorded
-step includes a full state checkpoint. Keep traces small and synthetic.
+Metrics start **disabled**. In the example, `Loaded` carries a pane and a
+timestamp. `Feature::metrics` reads `step.facts` and exports only the pane.
+Choose one writer after consent.
+
+- With `Engine`, call `engine.enable_metrics(true)`. The engine records each
+  transition once, even with two subscribers. Read `engine.drain_metrics()`.
+- With your own `Store` driver, enable a `Metrics` buffer and call
+  `buffer.record_all(tx.metrics)` once after dispatch, before publishing the
+  view. Choose `SharedMetrics` when a separate exporter calls `drain()`.
+
+Both buffers keep the latest 64 events by default and count evictions.
+Disabling metrics clears the buffer and loss counter. Replaying a recording
+lets tests inspect the derived events without exporting any of them again.
+Recordings retain inputs and full state checkpoints. Use synthetic data.
 
 ```sh
 cargo test --locked --test parallel --features runtime
@@ -74,10 +81,14 @@ Implement [Feature](src/lib.rs) for your own state. `Draft` and `WaitMs`
 belong to the example. `send` and `receive` leave the clock unchanged.
 Use `dispatch_at` to advance time. See the [lookup test](tests/lookup.rs)
 for replacing work with `run_latest` and clearing it with `cancel_slot`.
+The feature can clear an empty slot. In `TestStore`, `e.cancel_slot(…)`
+asserts an actual cancellation. Expect no effects with `|_| {}` for a second
+clear. Deliver a superseded task ID with `s.late(…)` to check that the old
+result cannot change the view.
 
 | Need | Start here |
 | --- | --- |
-| Two independent tasks, late replies and replay | [TestStore::record](tests/parallel.rs) checks every output and returns every step. The test fails if it exceeds the limit. Use synthetic data only. |
+| Two independent tasks, late replies and replay | [TestStore::record](tests/parallel.rs) checks every output and returns every step. Choose a generous step limit. Each input counts, including ignored replies. A clock advance alone consumes no step. |
 | A serial operation on your own executor | [run_operation](consumers/autosave/tests/operation.rs) |
 | Serializable transitions and recordings | Enable `serde`. [Verify a replay](demo/examples/replay.rs) using synthetic inputs only. |
 | Shared requests or subscriptions | Enable `runtime` for [Calls](tests/in_flight.rs) and [Engine](src/runtime/mod.rs). |

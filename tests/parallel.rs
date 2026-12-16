@@ -20,13 +20,19 @@ enum Edit {
 #[derive(PartialEq)]
 struct Fetch(usize);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Loaded {
+    pane: usize,
+    at_ms: u64,
+}
+
 impl Feature for Panes {
     const SCHEMA: &'static str = "panes/v1";
     type Intent = Edit;
     type Reply = (usize, u32);
     type Work = Fetch;
     type View = [u32; 2];
-    type Fact = u64;
+    type Fact = Loaded;
     type Metric = usize;
 
     fn view(&self) -> Self::View {
@@ -37,7 +43,7 @@ impl Feature for Panes {
         self.tasks.get(pane) == Some(&Some(id))
     }
 
-    fn reduce(&mut self, input: &Input<Edit, Self::Reply>, cx: &mut Context<Fetch, u64>) {
+    fn reduce(&mut self, input: &Input<Edit, Self::Reply>, cx: &mut Context<Fetch, Loaded>) {
         match *input {
             Input::Send(Edit::Load(pane)) => {
                 cx.run_latest(&mut self.tasks[pane], Fetch(pane));
@@ -49,22 +55,21 @@ impl Feature for Panes {
             } => {
                 self.tasks[pane] = None;
                 self.values[pane] = value;
-                cx.fact(cx.now_ms());
+                cx.fact(Loaded {
+                    pane,
+                    at_ms: cx.now_ms(),
+                });
             }
         }
     }
 
     fn metrics(
         &self,
-        input: &Input<Edit, Self::Reply>,
-        _: &rust_state::Step<Fetch, u64>,
+        _: &Input<Edit, Self::Reply>,
+        step: &rust_state::Step<Fetch, Loaded>,
     ) -> Vec<usize> {
-        match input {
-            Input::Receive {
-                reply: (pane, _), ..
-            } => vec![*pane],
-            _ => vec![],
-        }
+        // Only the pane index leaves the feature. Replies and timestamps stay local.
+        step.facts.iter().map(|loaded| loaded.pane).collect()
     }
 }
 
@@ -73,7 +78,8 @@ fn replacing_one_pane_never_retires_a_sibling_or_accepts_its_reply() {
     let recording = TestStore::record(
         Panes::default(),
         [0, 0],
-        NonZeroUsize::new(9).unwrap(),
+        // Leave room for more assertions. The limit is an upper bound.
+        NonZeroUsize::new(16).unwrap(),
         |s| {
             let old = s.send(Edit::Load(0), |e| {
                 e.run_latest(|p| &mut p.tasks[0], Fetch(0))
@@ -92,7 +98,7 @@ fn replacing_one_pane_never_retires_a_sibling_or_accepts_its_reply() {
                 e.state.values[1] = 23;
                 e.view[1] = 23;
                 assert_eq!(e.now_ms(), 60);
-                e.fact(60);
+                e.fact(Loaded { pane: 1, at_ms: 60 });
                 e.metric(1);
             });
             s.send(Edit::Cancel(0), |e| e.cancel_slot(|p| &mut p.tasks[0]));
@@ -125,7 +131,7 @@ fn recording_never_fills_in_an_omitted_expectation() {
         });
         s.receive(id, (0, 0), |e| {
             e.state.tasks[0] = None;
-            e.fact(0);
+            e.fact(Loaded { pane: 0, at_ms: 0 });
         });
     });
 }
