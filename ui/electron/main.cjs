@@ -25,14 +25,14 @@ app.whenReady().then(async () => {
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", event => event.preventDefault());
-  let closed = false;
-  window.on("close", event => {
-    if (closed) return;
+  let closing = false;
+  window.on("close", async event => {
     event.preventDefault();
-    window.webContents.executeJavaScript("window.shutdownSearch?.()").finally(() => {
-      closed = true;
-      window.destroy();
-    });
+    if (closing) return;
+    closing = true;
+    try { await window.webContents.executeJavaScript("window.shutdownSearch()"); }
+    catch { console.error("Search shutdown failed."); }
+    finally { if (!window.isDestroyed()) window.destroy(); }
   });
   await window.loadURL("search://local/index.html");
 });

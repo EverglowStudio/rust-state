@@ -6,10 +6,10 @@ export JAVA_HOME="${JAVA_HOME:-$studio/jbr/Contents/Home}"
 export PATH="$JAVA_HOME/bin:$studio/tools/node/bin:$studio/tools/hvigor/bin:$studio/tools/ohpm/bin:$PATH"
 export DEVECO_SDK_HOME="${DEVECO_SDK_HOME:-$studio/sdk}"
 export OHOS_NDK_HOME="${OHOS_NDK_HOME:-$DEVECO_SDK_HOME/default/openharmony}"
-tools/build-bindgen.sh
+cli=$(tools/build-bindgen.sh)
 stage=$(mktemp -d "$PWD/target/ohos.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
-target/debug/uniffi-bindgen javascript build-ohos \
+"$cli" javascript build-ohos \
   --manifest-path "$PWD/demo/Cargo.toml" --out-dir "$stage" \
   --library-path "$PWD/target/debug/libsearch_demo.dylib" --target-dir "$PWD/target" \
   --dist-dir "$stage/dist" --arch aarch \

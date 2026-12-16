@@ -6,10 +6,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import uniffi.search_demo.Intent
 import uniffi.search_demo.SearchView
 import uniffi.search_demo.Session
@@ -28,21 +26,19 @@ fun SearchPanel() {
         scope.launch {
             try { session.dispatch(intent) }
             catch (e: CancellationException) { throw e }
-            catch (_: Exception) { error = "无法提交搜索请求" }
+            catch (_: Exception) { if (owner === session) error = "无法提交搜索请求" }
         }
     }
 
     LaunchedEffect(Unit) {
         try {
-            val session = Session.open()
-            owner = session
-            try {
-                session.updates().collect { state = it.view }
-            } finally {
-                owner = null
-                state = null
-                withContext(NonCancellable) {
-                    try { session.shutdown() } finally { session.close() }
+            Session.open().use { session ->
+                owner = session
+                try {
+                    session.updates().collect { state = it.view }
+                } finally {
+                    owner = null
+                    state = null
                 }
             }
         } catch (e: CancellationException) { throw e }

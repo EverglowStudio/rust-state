@@ -1,5 +1,4 @@
 import { Intent, Row as SearchRow, SearchView, Session, Snapshot, UniFfiStream, search_demo } from 'search-demo'
-import { releaseReference } from 'search-demo/platform'
 
 @Entry
 @Component
@@ -15,6 +14,7 @@ struct SearchPanel {
     const generation = ++this.generation
     this.observe(generation).catch((): void => {
       if (generation === this.generation) this.failure = '搜索会话不可用'
+      else console.error('Search session cleanup failed')
     })
   }
 
@@ -49,7 +49,7 @@ struct SearchPanel {
       }
     } finally {
       if (this.owner === owner) this.owner = null
-      try { await owner.shutdown() } finally { releaseReference(owner) }
+      await owner.shutdown()
     }
   }
 

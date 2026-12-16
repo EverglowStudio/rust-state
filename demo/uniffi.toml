@@ -1,0 +1,2 @@
+[bindings.lifecycle]
+close_methods = { Session = "shutdown" }
