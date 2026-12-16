@@ -94,9 +94,10 @@ cargo add rust-state --git "$url" --rev "$rev"
 ## 等待结果和退出
 
 - `dispatch().await` 表示规则已经处理这次输入。驱动的结果稍后作为 `Input::Receive` 进入同一条规则。网络失败、无权限或数据为空都是正常的业务回复，用 `Result` 或业务枚举表示。
-- `accepts` 只检查任务与回复是否匹配。一般保留默认实现。手动驱动的 `Store` 遇到不匹配的回复会保留任务。`Engine` 的驱动只回复一次，违反此契约会终止写入并报告 `ExecutorStopped`。
-- `updates()` 在第一次取值时返回最新视图。慢读者可能跳过“正在加载”。等待可持续观察的结果，例如当前目录的目标页已经出现。一次性确认要保存在状态或业务回执中，勿依赖收到指定数量的帧。指标在实时转换中生成。
-- 退出时直接等待 `shutdown()`。录制会话用 `finish_recording()` 一次完成关闭与领取。若已决定退出，不必等待未完成的请求或先等流结束。参见[关闭时仍有工作](../tests/lookup.rs)。
+- `accepts` 只检查任务与回复是否匹配。同一规则管理多个面板时，若回复携带目标，应像[双通道测试](../tests/parallel.rs)那样同时核对目标与任务号。手动驱动的 `Store` 遇到不匹配的回复会保留任务。`Engine` 的驱动只回复一次，违反此契约会终止写入并报告 `ExecutorStopped`。
+- `updates()` 在第一次取值时返回最新视图。慢读者可能跳过“正在加载”。等待可持续观察的结果，例如当前目录的目标页已经出现。一次性确认保存在状态或业务回执中。
+- 停止订阅只影响当前读者。若要单独中止某个面板的请求，给它独立的槽位，由规则调用 `cancel_slot`。见[两个页面共用搜索](platforms.md#两个页面如何共用搜索)。
+- 退出时由会话所有者等待 `shutdown()` 并处理清理错误。录制会话用 `finish_recording()` 一次完成关闭与领取。退出时可以中断在途请求，这时只能用 `replay_prefix()` 检查已经发生的步骤。参见[关闭时仍有工作](../tests/lookup.rs)。
 
 ## 运行异步搜索和回放
 
@@ -119,7 +120,7 @@ cargo run --locked --manifest-path demo/Cargo.toml --example replay -- verify "$
 
 `inspect` 显示步骤、接纳结果和计数。`record` 和 `verify` 都应输出 `replayed 7 steps, 44 rows`。只有录制命令启动 Actor。验证命令从检查点重算决策，不执行请求，也不写入打点队列。录制文件包含原始输入和状态，只能使用可信的合成数据。
 
-开启异步录制时，先用 `Engine::record` 创建会话并等待需要的视图，再调用 `finish_recording().await?` 关闭并领取结果。未完成任务只允许显式回放前缀。异常关闭返回错误。详见[收尾与回放](design.md#打点与回放的边界)。
+用 `Engine::record` 创建异步录制会话。要验证完整流程，等业务任务全部结清后调用 `engine.finish_recording().await?`。只有一个调用方能拿到 `Some(tape)`，用 `tape.replay()?` 验证。未开启录制或已领取时返回 `None`。若提前关闭时仍有任务，完整验证会返回 `Unfinished`。只想查看中断前的状态时，显式调用 `tape.replay_prefix()?`。两种方法都会检查每个已录步骤，均不会重启任务。异常关闭会返回错误。详见[收尾与回放](design.md#打点与回放的边界)。
 
 [检查脚本](../tools/check.sh)覆盖默认、`serde`、`runtime`、全功能、独立消费者和搜索示例。安装 Wasm 目标后也可单独检查两个工作区。
 

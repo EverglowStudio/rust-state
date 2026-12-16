@@ -12,11 +12,38 @@
 
 前四个宿主预期依次显示 **19、39、44** 行，核对三个开始事件和三个结果事件。Web 与 Electron 还覆盖超长关键词、读取清空、重置、单个结果、空白查询和关闭。这些检查不涵盖移动端真机交互、签名或商店发布。
 
+## 两个页面如何共用搜索
+
+先确定两个页面要显示几份结果。下面的[双页面示例](../ui/web/shared-session.mjs)让列表和详情共用一个会话。列表离开时，详情仍然可以搜索、接收结果。
+
+| 需求 | Rust 端 | 页面离开时 |
+| --- | --- | --- |
+| 同一份搜索，两个读者 | 上层打开一个 `Session`，每个页面各调用一次 `updates()` | 只停本页订阅。另一个读者继续收帧，最后由上层等待 `shutdown()` |
+| 各自独立的关键词和翻页位置 | 每页各持有一个 `Session` | 各自停订阅，等待自己的会话退出 |
+| 同一条业务规则同时管两个请求 | 参考[双面板测试](../tests/parallel.rs)，每个面板单独保存任务号，`accepts` 同时检查面板和任务号 | 页面先停自己的订阅。要取消本面板的在途请求，再发 `Edit::Cancel(pane)`。规则调用 `cancel_slot` |
+
+两个页面向同一个演示会话提交 `Start`，后一次会取消前一次搜索。仅停止观察不会取消业务工作。Kotlin 可取消收集它的协程。Web 和 Electron 在进入读取循环前保留 `const stream = owner.updates()`，页面卸载时执行 `await stream.cancel()`。即使 `next()` 仍在等待，也能主动结束本页观察。
+
+先由上层打开会话，把同一个 `Session` 传给两个页面。两个页面都可以发命令和读流。只有上层管理指标授权、读取并清空指标，退出时等待 `shutdown()`。示例的[生命周期配置](../demo/uniffi.toml)只有两行，四种语言都用这份配置。
+
+```toml
+[bindings.lifecycle]
+close_methods = { Session = "shutdown" }
+```
+
+生成的关闭方法会等待清理并释放对象引用。多个调用者共享关闭结果，失败也能再次读到。先取需要的快照和指标，再退出。Swift 和 Kotlin 的 `use` 会在正常返回、抛错或任务取消时等待关闭。两个页面共用会话时，创建会话的上层调用一次 `use`。页面只借用会话，不调用 `use` 或 `shutdown()`。Web 和 Electron 在整个 Worker 或渲染进程退出时才关闭平台。
+
+`dispatch` 返回时，规则已经处理输入。I/O 结果由 `updates()` 提供。先创建流或先提交都可以，首次拉取读到当时的最新视图。若已有读取循环，提交前收到的空闲帧不能用来确认新请求。快速完成时，读者可能直接看见结果，测试无需等到 `pending == true` 才继续。
+
+下方代码在全新会话中提交首次搜索，再拉首帧，所以可以等 `!view.pending`。复用会话时，还要核对这次操作的目标和结果。例如搜索看 `view.query` 与 `view.failed`，翻页看新增行或失败。`revision` 只表示视图变化，不能确认某次命令成功。
+
+若页面显示 `view.failed`，重试按钮发送 `Retry`。[搜索规则](../demo/src/search.rs)根据失败阶段选择重新查找或接着读取当前页。页面无需保存请求参数来重发。对照[失败与重试测试](../demo/tests/search.rs)和[双订阅测试](../demo/tests/session.rs)，可分别核对任务替换和每次转换只打一次点。
+
 ## 生成器为什么单独构建
 
-[演示清单](../demo/Cargo.toml)用完整 Git 提交号固定 UniFFI 和 rust-runtime。[独立锁文件](../demo/Cargo.lock)记录实际解析结果。[build-bindgen.sh](../tools/build-bindgen.sh) 先构建 demo，再从 `cargo metadata --locked` 取得它直接依赖的 UniFFI 清单。生成器使用这次检出中的锁文件和 `cli-ohos` 功能构建。CLI 与业务动态库分两次构建，防止 Cargo 合并 feature 后把 N-API 依赖带进业务库，导致 `_napi_*` 符号无法解析。
+[演示清单](../demo/Cargo.toml)用完整 Git 提交号固定 UniFFI 和 rust-runtime。[独立锁文件](../demo/Cargo.lock)记录实际解析结果。[build-bindgen.sh](../tools/build-bindgen.sh) 先构建 demo，再从 `cargo metadata --locked` 取得它直接依赖的 UniFFI 清单。生成器使用这次检出中的锁文件和 `cli-ohos` 功能构建，按完整提交号隔离编译目录。即使两个提交的 crate 版本相同，也能用到当前锁定的生成器。CLI 与业务动态库分两次构建，防止 Cargo 合并 feature 后把 N-API 依赖带进业务库，导致 `_napi_*` 符号无法解析。
 
-[ArkTS 生成器](https://github.com/EverglowStudio/uniffi-rs/blob/d4f2e0d428dc8cf3d970437caa0aa1bca5dfa902/uniffi_js_facade/src/ark.rs)在对象和会话内部通过 `ArkStreamLifecycle` 管理流。业务端保留 `UniFfiStream<Snapshot>` 的类型，清理时无需把快照强转为 `ArkValue`。原生拉取出错时，只有对象关闭引发的取消会被当作流结束，其余异常按 `Error` 重抛，符合 DevEco 的 `arkts-limited-throw` 规则。示例见 [ArkUI 页面](../ui/harmony/entry/src/main/ets/pages/SearchPanel.ets)。
+[ArkTS 生成器](https://github.com/EverglowStudio/uniffi-rs/blob/38f1643d07e480659f8f5660906a1a6a350353aa/uniffi_js_facade/src/ark.rs)在对象和会话内部通过 `ArkStreamLifecycle` 管理流。业务端保留 `UniFfiStream<Snapshot>` 的类型，清理时无需把快照强转为 `ArkValue`。原生拉取出错时，只有对象关闭引发的取消会被当作流结束，其余异常按 `Error` 重抛，符合 DevEco 的 `arkts-limited-throw` 规则。示例见 [ArkUI 页面](../ui/harmony/entry/src/main/ets/pages/SearchPanel.ets)。
 
 ## Rust 门面
 
@@ -26,10 +53,8 @@
 use futures_util::StreamExt;
 use search_demo::{Intent, Session, SessionError};
 
-async fn first_page() -> Result<(), SessionError> {
-    let session = Session::open().await?;
+async fn first_page(session: &Session) -> Result<(), SessionError> {
     let mut stream = session.updates();
-    session.enable_metrics(true); // 仅演示已取得授权的调用方
     session.dispatch(Intent::Start { query: "rust".into() }).await?;
     while let Some(frame) = stream.next().await {
         let snapshot = frame?;
@@ -38,47 +63,58 @@ async fn first_page() -> Result<(), SessionError> {
             break;
         }
     }
-    let report = session.drain_metrics();
+    Ok(())
+}
+
+async fn run() -> Result<(), SessionError> {
+    let owner = Session::open().await?;
+    owner.enable_metrics(true); // 示例已经获得授权
+    let page = first_page(&owner).await;
+    let report = owner.drain_metrics();
+    let closed = owner.shutdown().await;
+    page.and(closed)?;
     assert_eq!(report.events.len(), 2);
-    session.shutdown().await
+    Ok(())
 }
 ```
 
-每次 `updates()` 都独立订阅。观察变化时直接从流收首帧，`snapshot()` 供一次性读取。UI 提交 `Start { query }`、`More`、`Retry`、`Reset`。`dispatch` 的成功表示本次输入已处理，最终结果看 `snapshot.view`。`Snapshot.revision` 在 JS 和 ArkTS 为 `bigint`。取消某个页面的流只释放它的读者，共享会话由创建它的所有者关闭。
+只读一次时可用 `snapshot()`。持续展示时直接从 `updates()` 取首帧和后续变化。`Snapshot.revision` 在 JS 和 ArkTS 为 `bigint`。每个读者都可以跳过中间帧。需要逐步核对时，使用 [TestStore 和受控录制](guide.md)，不要从 UI 帧数反推命令数。
 
 ## Apple
 
+[Swift 双页面示例](../ui/apple/Smoke.swift)中，`sharedSearch` 只关闭列表的流，详情仍读到 19 行。上层 `checkSharedSession` 只领取一次指标，离开 `use` 时等待会话关闭。
+
+以下单页组件各自创建并关闭会话。共用时，从上层传入 `session`，页面只执行 `session.updates()` 的读取循环。退出时取消本页任务，`use` 放在上层。
+
 ```swift
-let session = try await Session.open()
-let updates = session.updates()
-try await session.dispatch(intent: .start(query: "rust"))
-for try await frame in updates {
-    if !frame.view.pending { break }
+let owner = try await Session.open()
+try await owner.use { session in
+    try await session.dispatch(intent: .start(query: "rust"))
+    for try await snapshot in try session.updates() {
+        if !snapshot.view.pending { break }
+    }
 }
-try await updates.close()
-try await session.shutdown()
 ```
 
 [SwiftUI 组件](../ui/apple/SearchPanel.swift)把会话放在页面 `.task` 生命周期内。切换页面时关闭流与会话，并校验实例身份，防止旧任务更新新页面。生成的 Swift 文件和组件放在同一 target。
 
 ## Android
 
+[Kotlin 双页面示例](../ui/android/Smoke.kt)中，`sharedSearch` 等待列表的收集协程停止，详情仍可搜索。上层 `checkSharedSession` 在退出 `use` 前检查指标。
+
+下方 `use` 适合独占会话。借用会话时，让 `LaunchedEffect(session)` 只收集 `session.updates()`。Compose 离开组合时会取消这次收集。
+
 ```kotlin
-val session = Session.open()
-try {
+Session.open().use { session ->
     session.dispatch(Intent.Start("rust"))
     val page = session.updates().first { !it.view.pending }
     check(page.view.rows.size == 19)
-} finally {
-    withContext(NonCancellable) {
-        try { session.shutdown() } finally { session.close() }
-    }
 }
 ```
 
-`first` 来自 `kotlinx.coroutines.flow`。生成的 `UniFfiStream` 是单次收集的 Flow，收集结束会释放订阅。`shutdown()` 等待业务退出，`close()` 释放 Kotlin 对 Rust 对象的引用。[Compose 页面](../ui/android/SearchPanel.kt)示范长期收集和取消。
+`first` 来自 `kotlinx.coroutines.flow`。生成的 `UniFfiStream` 是单次收集的 Flow，收集结束会释放订阅。会话的 `use` 由 UniFFI 生成，不需要手写 `NonCancellable` 或额外释放句柄。[Compose 页面](../ui/android/SearchPanel.kt)示范长期收集和取消。
 
-两端在 macOS 上使用 Xcode、JDK、Kotlin 和协程库。`smoke-native.sh` 自动生成两份绑定并校验 JNA 下载摘要。`check-compose.sh` 使用已生成的 Kotlin JAR、Compose 编译插件及 AndroidX 依赖。
+两端在 macOS 上使用 Xcode、JDK、Kotlin 和协程库。`tools/smoke-native.sh` 在仓库根目录执行 `generate --manifest-path demo/Cargo.toml`，让两端都读取 `demo/uniffi.toml`，并校验 JNA 下载摘要。检查配置是否生效时，确认生成的 `Session` 有等待关闭的 `use` 方法。`check-compose.sh` 使用已生成的 Kotlin JAR、Compose 编译插件及 AndroidX 依赖。
 
 ```sh
 tools/smoke-native.sh
@@ -91,23 +127,39 @@ cargo check --locked --manifest-path demo/Cargo.toml --target aarch64-apple-ios 
 
 [生成脚本](../tools/javascript.sh)调用 `uniffi-bindgen javascript build --napi-flavor electron`，一次生成 browser、node、electron 三个入口。两端共用[消费代码](../ui/web/src/host.ts)和 React 组件。Web 在独立 Worker 内导入 `browser/platform.js`，Electron 的渲染进程导入 `electron/platform.js`。各端 API 由生成的 TypeScript 声明约束。
 
-```ts
-// 位于 ui/web/src/worker.ts 时使用此导入
-import * as platform from "../../generated/browser/platform.js";
+[双页面示例](../ui/web/shared-session.mjs)通过生成的 Node 入口实际调用 Rust。列表和详情各自保留流的句柄。一个页面在等待下一帧时离开，`cancel()` 会让该次 `next()` 以 `UniffiCancelled` 结束。要等待取消和读取两者都结束，其余错误照常处理。
 
-const owner = await platform.search_demo.Session.open();
-try {
-  await owner.dispatch({ tag: "Start", query: "rust" });
-  for await (const frame of owner.updates()) {
-    if (!frame.view.pending) break;
-  }
-} finally {
-  try { await owner.shutdown(); }
-  finally { platform.releaseReference(owner); await platform.close(); }
+```ts
+import type { SearchView, Session } from "../../generated/components/search_demo/index.js";
+import { UniffiError } from "../../generated/shared/uniffi_runtime.js";
+
+function observe(session: Session, render: (view: SearchView) => void) {
+  const stream = session.updates();
+  let leaving = false;
+  const reader = (async () => {
+    try {
+      for await (const frame of stream) {
+        if (!leaving) render(frame.view);
+      }
+    } catch (error) {
+      if (!leaving || !(error instanceof UniffiError) ||
+          error.errorName !== "UniffiCancelled") throw error;
+    }
+  })();
+  return {
+    reader,
+    async leave() {
+      leaving = true;
+      try { await stream.cancel(); }
+      finally { await reader; }
+    }
+  };
 }
 ```
 
-`platform.close()` 只在整个 Worker 或渲染上下文退出时调用。Electron 使用生成的 `ui/generated/electron/preload.cjs` 加载 `.node`。为允许该 preload 加载原生模块，示例窗口设置 `sandbox: false`、`contextIsolation: true`、`nodeIntegration: false`。协议处理器只提供打包的本地 HTML、JS 和 CSS，禁止弹窗和页面跳转。不要用这个窗口加载外部页面。
+每页调用一次 `const page = observe(session, render)`。立即用 `page.reader.catch(reportError)` 监听异步错误。页面退出时由上层等待 `page.leave()`。单页示例的[宿主](../ui/web/src/host.ts)还拥有整个 Worker，会等订阅退出再关闭平台。关闭失败时调用方能收到错误，页面不会提前报告成功。
+
+Electron 使用生成的 `ui/generated/electron/preload.cjs` 加载 `.node`。为允许该 preload 加载原生模块，示例窗口设置 `sandbox: false`、`contextIsolation: true`、`nodeIntegration: false`。协议处理器只提供打包的本地 HTML、JS 和 CSS，禁止弹窗和页面跳转。不要用这个窗口加载外部页面。
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -115,6 +167,8 @@ tools/javascript.sh
 cd ui/web
 bun install --frozen-lockfile
 bun run build
+node shared-session.mjs
+bun test shutdown.test.js
 # 首次使用 Playwright 时安装 Chromium
 bunx playwright install chromium
 node smoke.mjs
@@ -129,7 +183,6 @@ bun run dev
 
 ```ts
 import { search_demo } from 'search-demo'
-import { releaseReference } from 'search-demo/platform'
 
 const session = await search_demo.Session.open()
 const stream = session.updates()
@@ -143,9 +196,7 @@ try {
   }
 } finally {
   try { await stream.cancel() }
-  finally {
-    try { await session.shutdown() } finally { releaseReference(session) }
-  }
+  finally { await session.shutdown() }
 }
 ```
 
