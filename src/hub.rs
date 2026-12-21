@@ -1,0 +1,110 @@
+//! Synchronous ownership boundary shared by embedded and actor-driven sessions.
+use crate::{Admission, Feature, Input, Step, Store, TaskId, Transition, TransitionOf};
+use std::collections::BTreeSet;
+
+/// A committed step. Publish the view only when changed. Always deliver the
+/// remaining outputs, even when the view retained its revision.
+#[must_use = "execute effects and deliver facts outside the owner lock"]
+pub struct DispatchBatch<S: Feature> {
+    pub input: Input<S::Intent, S::Reply>,
+    pub step: Step<S::Work, S::Fact>,
+    pub view: S::View,
+    pub metrics: Vec<S::Metric>,
+    pub revision: u64,
+    pub changed: bool,
+}
+
+impl<S: Feature> DispatchBatch<S> {
+    pub fn into_transition(self) -> TransitionOf<S> {
+        Transition {
+            input: self.input,
+            step: self.step,
+            view: self.view,
+            metrics: self.metrics,
+        }
+    }
+}
+
+/// One owner serializes all commits. Cloning takes an independent checkpoint,
+/// never a second handle to the same writer or its I/O.
+#[derive(Clone, Debug)]
+pub struct Hub<S: Feature> {
+    store: Store<S>,
+    view: S::View,
+    revision: u64,
+    metrics: bool,
+}
+
+impl<S: Feature> Hub<S> {
+    pub fn new(initial: S) -> Self {
+        Self::from_store(Store::new(initial))
+    }
+
+    /// The caller must also own any outstanding work. Engine construction
+    /// accepts only idle checkpoints.
+    pub fn from_store(store: Store<S>) -> Self {
+        let view = store.state().view();
+        Self {
+            store,
+            view,
+            revision: 0,
+            metrics: false,
+        }
+    }
+
+    pub fn store(&self) -> &Store<S> {
+        &self.store
+    }
+    pub fn into_store(self) -> Store<S> {
+        self.store
+    }
+    pub fn state(&self) -> &S {
+        self.store.state()
+    }
+    pub fn view(&self) -> &S::View {
+        &self.view
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn pending(&self) -> &BTreeSet<TaskId> {
+        self.store.pending()
+    }
+    pub fn draining(&self) -> &BTreeSet<TaskId> {
+        self.store.draining()
+    }
+    pub fn enable_metrics(&mut self, enabled: bool) {
+        self.metrics = enabled;
+    }
+}
+
+impl<S: Feature<View: Clone + PartialEq>> Hub<S> {
+    pub fn apply(&mut self, input: Input<S::Intent, S::Reply>, at_ms: u64) -> DispatchBatch<S> {
+        let step = self.store.step_at(at_ms, &input);
+        let mut changed = false;
+        let mut metrics = Vec::new();
+        if step.admission == Admission::Applied {
+            if self.metrics {
+                metrics = self.state().metrics(&input, &step);
+            }
+            let view = self.state().view();
+            if view != self.view {
+                self.revision = self.revision.checked_add(1).expect("revision exhausted");
+                self.view = view;
+                changed = true;
+            }
+        }
+        DispatchBatch {
+            input,
+            step,
+            view: self.view.clone(),
+            metrics,
+            revision: self.revision,
+            changed,
+        }
+    }
+
+    pub fn complete(&mut self, id: TaskId, reply: S::Reply, at_ms: u64) -> DispatchBatch<S> {
+        self.apply(Input::Receive { id, reply }, at_ms)
+    }
+}

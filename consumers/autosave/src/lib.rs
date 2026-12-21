@@ -18,6 +18,11 @@ pub struct SaveRequested {
 }
 
 impl Feature for Draft {
+    type ExpectedReply = ();
+    fn expected(_: &Self::Work) {}
+    fn accepts(&self, _: u64, _: &(), _: &Self::Reply) -> bool {
+        true
+    }
     type Intent = u32;
     type Reply = ();
     type Work = WaitMs;

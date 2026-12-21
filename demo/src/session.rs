@@ -61,7 +61,8 @@ impl Session {
         if matches!(&intent, Intent::Start { query } if query.len() > 256) {
             return Err(SessionError::QueryTooLong);
         }
-        Ok(self.engine.dispatch(intent).await?)
+        self.engine.dispatch(intent).await?;
+        Ok(())
     }
 
     pub fn snapshot(&self) -> Option<Snapshot> {

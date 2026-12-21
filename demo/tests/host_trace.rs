@@ -62,6 +62,7 @@ fn host_trace_matches_all_19_inputs_and_only_five_outcomes() {
             .into_iter()
             .map(|e| match e {
                 Effect::Cancel { id } => json!({"type":"cancel","id":id}),
+                Effect::Notify { .. } => panic!("search must request a reply"),
                 Effect::Run {
                     id,
                     work: Work::Fetch(_),

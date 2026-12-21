@@ -7,6 +7,11 @@ use std::collections::BTreeMap;
 struct Probe;
 
 impl Feature for Probe {
+    type ExpectedReply = ();
+    fn expected(_: &Self::Work) {}
+    fn accepts(&self, _: u64, _: &(), _: &Self::Reply) -> bool {
+        true
+    }
     type Intent = String;
     type Reply = String;
     type Work = String;

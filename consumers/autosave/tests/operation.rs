@@ -8,6 +8,11 @@ use std::{
 struct Save(Option<u32>);
 
 impl Feature for Save {
+    type ExpectedReply = ();
+    fn expected(_: &Self::Work) {}
+    fn accepts(&self, _: u64, _: &(), _: &Self::Reply) -> bool {
+        true
+    }
     const SCHEMA: &'static str = "autosave.write/v1";
     type Intent = SaveRequested;
     type Reply = u32;

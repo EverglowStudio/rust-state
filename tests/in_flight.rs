@@ -31,6 +31,11 @@ struct Saves {
 thread_local! { static REDUCTIONS: Cell<u64> = const { Cell::new(0) }; }
 
 impl Feature for Saves {
+    type ExpectedReply = ();
+    fn expected(_: &Self::Work) {}
+    fn accepts(&self, _: u64, _: &(), _: &Self::Reply) -> bool {
+        true
+    }
     const SCHEMA: &'static str = "saves/v1";
     type Intent = Intent;
     type Reply = bool;
@@ -76,7 +81,8 @@ fn settle(owner: &Registry, end: Completion<'_, Response>) {
     owner
         .try_lock()
         .expect("callback must run outside lock")
-        .settle(end, Response::is_ok, Intent::Withdraw);
+        .settle(end, Response::is_ok, Intent::Withdraw)
+        .unwrap();
 }
 
 fn save(
@@ -88,17 +94,17 @@ fn save(
     // A prebuilt dependency may reenter this owner on drop. If we join
     // instead of running, leave it outside the lock for the caller to drop.
     let mut work = Some(work);
-    let (_, wait) = owner
+    let ticket = owner
         .lock()
         .unwrap()
         .call(
             Intent::Save(key),
-            Ok::<_, Infallible>,
+            rust_state::CallChoice::<_, Infallible>::Join,
             |_, _| work.take().unwrap(),
             move |end| settle(&registry, end),
         )
         .unwrap();
-    wait
+    ticket.map_failure(|_| Err("protocol".into()))
 }
 
 fn join(owner: &Registry, key: u8) -> BoxFuture<'static, Response> {
@@ -168,12 +174,12 @@ fn dropping_unpolled_dependent_work_can_reenter_the_same_registry() {
 fn a_caller_can_join_between_the_final_poll_and_settlement() {
     let registry = Registry::default();
     let mut late = None;
-    let (_, first) = registry
+    let first = registry
         .lock()
         .unwrap()
         .call(
             Intent::Save(1),
-            Ok::<_, Infallible>,
+            rust_state::CallChoice::<_, Infallible>::Join,
             |_, _| async { Ok("saved".to_owned()) },
             |end| {
                 late = Some(join(&registry, 1));
@@ -181,6 +187,7 @@ fn a_caller_can_join_between_the_final_poll_and_settlement() {
             },
         )
         .unwrap();
+    let first = first.map_failure(|_| Err("protocol".into()));
     assert_eq!(first.now_or_never(), Some(Ok("saved".to_owned())));
     assert_eq!(late.unwrap().now_or_never(), Some(Ok("saved".to_owned())));
     let calls = registry.lock().unwrap();

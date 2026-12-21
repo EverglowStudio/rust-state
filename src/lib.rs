@@ -5,21 +5,27 @@
 //! Enable `serde` independently for serializable transitions and QA recordings.
 #![forbid(unsafe_code)]
 
+mod hub;
+mod list;
 mod metrics;
 mod operation;
 mod replay;
 #[cfg(feature = "runtime")]
 mod runtime;
+mod subscription;
 mod testing;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub use metrics::{Batch, Metrics, SharedMetrics};
+pub use hub::{DispatchBatch, Hub};
+pub use list::{Change, Delta, ListUpdate, RevisionError};
+pub use metrics::{Batch, MetricPermit, Metrics, SharedMetrics};
 pub use operation::{OperationError, run_operation};
 pub use replay::{Divergence, InputKind, Mismatch, Recorder, Recording, Tape, TraceStep};
 #[cfg(feature = "runtime")]
-pub use runtime::{Calls, Completion, Engine, Published, RuntimeFeature};
+pub use runtime::*;
 #[cfg(feature = "runtime")]
 pub use rust_runtime::{BoxFuture, BoxStream, SendOutsideWasm, SyncOutsideWasm, actor::ActorError};
+pub use subscription::{Scope, Subscription, SubscriptionChanges, Subscriptions};
 pub use testing::{Expected, TestStore};
 
 /// Unique within a store. Never route a reply to another session.
@@ -44,8 +50,17 @@ pub enum Input<I, R> {
     serde(deny_unknown_fields)
 )]
 pub enum Effect<W> {
-    Run { id: TaskId, work: W },
-    Cancel { id: TaskId },
+    Run {
+        id: TaskId,
+        work: W,
+    },
+    Cancel {
+        id: TaskId,
+    },
+    /// A replaceable instruction. No task is allocated and no reply is expected.
+    Notify {
+        work: W,
+    },
 }
 
 /// Admission is part of the replay oracle. Only Applied invokes the reducer.
@@ -57,6 +72,8 @@ pub enum Admission {
     UnknownTask,
     InvalidReply,
     TimeWentBack,
+    /// No commit was made. Finish outstanding handoffs before retrying.
+    Busy,
 }
 
 /// Ordered commands and accepted business facts, never executable callbacks.
@@ -109,6 +126,11 @@ pub trait Feature: Sized {
     type View;
     type Metric;
 
+    /// Minimal evidence retained until the task is retired. Keep I/O and private
+    /// request bodies in the driver. Pure input features can use Infallible.
+    type ExpectedReply: Clone + std::fmt::Debug + Eq;
+    fn expected(work: &Self::Work) -> Self::ExpectedReply;
+
     /// Read-only product projections. Use () for headless features.
     fn view(&self) -> Self::View;
 
@@ -127,8 +149,12 @@ pub trait Feature: Sized {
     /// Validate a still-active task before consuming it. A rejection leaves the
     /// task active in a Store. An Engine driver only replies once, so a rejected
     /// reply stops its writer. Model expected failures as valid replies.
-    fn accepts(&self, _id: TaskId, _reply: &Self::Reply) -> bool {
-        true
+    fn accepts(&self, id: TaskId, expected: &Self::ExpectedReply, reply: &Self::Reply) -> bool;
+
+    /// Optional product invariant shared by deterministic tests and replay.
+    /// Errors are static field paths, never raw values or identifiers.
+    fn check(&self) -> Result<(), &'static str> {
+        Ok(())
     }
 
     /// Pure, synchronous transition. Supply time, randomness and I/O as inputs.
@@ -148,6 +174,7 @@ pub trait Feature: Sized {
 struct Tasks {
     last: TaskId,
     active: BTreeSet<TaskId>,
+    draining: BTreeSet<TaskId>,
 }
 
 /// A borrowed output buffer. No access to executors or previous results.
@@ -195,6 +222,24 @@ impl<W, F> Context<'_, W, F> {
         }
     }
 
+    /// Stop accepting replies now, retain the slot until actual cleanup.
+    pub fn drain(&mut self, id: TaskId) {
+        if self.tasks.active.contains(&id) {
+            self.cancel(id);
+            self.tasks.draining.insert(id);
+        }
+    }
+
+    /// Return true exactly once, and only for an outstanding cleanup.
+    pub fn drained(&mut self, id: TaskId) -> bool {
+        self.tasks.draining.remove(&id)
+    }
+
+    /// Deliver a disposable hint in effect order, without an active task.
+    pub fn notify(&mut self, work: W) {
+        self.step.effects.push(Effect::Notify { work });
+    }
+
     pub fn fact(&mut self, fact: F) {
         self.step.facts.push(fact);
     }
@@ -205,10 +250,17 @@ impl<W, F> Context<'_, W, F> {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(deny_unknown_fields)
+    serde(
+        deny_unknown_fields,
+        bound(
+            serialize = "S: serde::Serialize, S::ExpectedReply: serde::Serialize",
+            deserialize = "S: serde::Deserialize<'de>, S::ExpectedReply: serde::Deserialize<'de>"
+        )
+    )
 )]
-pub struct Store<S> {
+pub struct Store<S: Feature> {
     state: S,
+    expected: BTreeMap<TaskId, S::ExpectedReply>,
     seq: u64,
     time_ms: u64,
     tasks: Tasks,
@@ -219,6 +271,7 @@ impl<S: Feature> Store<S> {
     pub fn new(state: S) -> Self {
         Self {
             state,
+            expected: BTreeMap::new(),
             seq: 0,
             time_ms: 0,
             tasks: Tasks::default(),
@@ -231,6 +284,42 @@ impl<S: Feature> Store<S> {
 
     pub fn pending(&self) -> &BTreeSet<TaskId> {
         &self.tasks.active
+    }
+
+    pub fn draining(&self) -> &BTreeSet<TaskId> {
+        &self.tasks.draining
+    }
+
+    pub fn expected(&self, id: TaskId) -> Option<&S::ExpectedReply> {
+        self.expected.get(&id)
+    }
+
+    pub fn time_ms(&self) -> u64 {
+        self.time_ms
+    }
+
+    pub fn sequence(&self) -> u64 {
+        self.seq
+    }
+
+    /// Validate task bookkeeping and the product's optional invariant.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.tasks.active.iter().ne(self.expected.keys()) {
+            return Err("tasks.expected");
+        }
+        if !self.tasks.active.is_disjoint(&self.tasks.draining) {
+            return Err("tasks.draining");
+        }
+        if self
+            .tasks
+            .active
+            .iter()
+            .chain(&self.tasks.draining)
+            .any(|id| !(1..=self.tasks.last).contains(id))
+        {
+            return Err("tasks.id");
+        }
+        self.state.check()
     }
 
     /// Send at the current logical time. Use [`Self::dispatch_at`] to advance it.
@@ -255,19 +344,54 @@ impl<S: Feature> Store<S> {
         time_ms: u64,
         input: Input<S::Intent, S::Reply>,
     ) -> TransitionOf<S> {
+        self.transition(time_ms, input, true)
+    }
+
+    fn transition(
+        &mut self,
+        time_ms: u64,
+        input: Input<S::Intent, S::Reply>,
+        collect_metrics: bool,
+    ) -> TransitionOf<S> {
+        let step = self.step_at(time_ms, &input);
+        let metrics = if collect_metrics && step.admission == Admission::Applied {
+            self.state.metrics(&input, &step)
+        } else {
+            Vec::new()
+        };
+        Transition {
+            input,
+            step,
+            view: self.state.view(),
+            metrics,
+        }
+    }
+
+    /// The single commit path. Headless owners need not project views or metrics.
+    pub fn step_at(
+        &mut self,
+        time_ms: u64,
+        input: &Input<S::Intent, S::Reply>,
+    ) -> Step<S::Work, S::Fact> {
         self.seq = self.seq.checked_add(1).expect("input sequence exhausted");
-        let admission = match &input {
+        let admission = match input {
             _ if time_ms < self.time_ms => Admission::TimeWentBack,
             Input::Send(_) => Admission::Applied,
             Input::Receive { id, .. } if !(1..=self.tasks.last).contains(id) => {
                 Admission::UnknownTask
             }
             Input::Receive { id, .. } if !self.tasks.active.contains(id) => Admission::Stale,
-            Input::Receive { id, reply } if !self.state.accepts(*id, reply) => {
+            Input::Receive { id, reply }
+                if !self
+                    .expected
+                    .get(id)
+                    .is_some_and(|expected| self.state.accepts(*id, expected, reply)) =>
+            {
                 Admission::InvalidReply
             }
             Input::Receive { id, .. } => {
                 self.tasks.active.remove(id);
+                self.expected.remove(id);
                 Admission::Applied
             }
         };
@@ -281,23 +405,24 @@ impl<S: Feature> Store<S> {
         if admission == Admission::Applied {
             self.time_ms = time_ms;
             self.state.reduce(
-                &input,
+                input,
                 &mut Context {
                     tasks: &mut self.tasks,
                     step: &mut step,
                 },
             );
+            for effect in &step.effects {
+                match effect {
+                    Effect::Run { id, work } if self.tasks.active.contains(id) => {
+                        self.expected.insert(*id, S::expected(work));
+                    }
+                    Effect::Cancel { id } => {
+                        self.expected.remove(id);
+                    }
+                    Effect::Run { .. } | Effect::Notify { .. } => {}
+                }
+            }
         }
-        let metrics = if admission == Admission::Applied {
-            self.state.metrics(&input, &step)
-        } else {
-            Vec::new()
-        };
-        Transition {
-            input,
-            step,
-            view: self.state.view(),
-            metrics,
-        }
+        step
     }
 }

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// A bounded, opt-in buffer for a product's allowlisted metric enum.
 pub struct Metrics<M> {
     enabled: bool,
+    epoch: Arc<()>,
     limit: NonZeroUsize,
     dropped: u64,
     queue: VecDeque<M>,
@@ -27,14 +28,22 @@ impl<M> Metrics<M> {
     pub fn new(limit: NonZeroUsize) -> Self {
         Self {
             enabled: false,
+            epoch: Arc::new(()),
             limit,
             dropped: 0,
             queue: VecDeque::new(),
         }
     }
 
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Withdrawing consent discards any unsent data and loss counters.
     pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled && !enabled {
+            self.epoch = Arc::new(());
+        }
         self.enabled = enabled;
         if !enabled {
             self.queue.clear();
@@ -83,6 +92,11 @@ impl<M> Extend<M> for Metrics<M> {
     }
 }
 
+/// Scoped evidence that projection was authorized. Revoking consent
+/// invalidates outstanding permits even after re-enabling this buffer.
+#[derive(Debug)]
+pub struct MetricPermit(Arc<()>);
+
 /// Share one opt-in buffer between a serial writer and a designated exporter.
 /// Each clone refers to the same consent setting, events and drop count.
 /// When the owner already provides exclusive access, use [`Metrics`] directly.
@@ -122,6 +136,9 @@ impl<M> SharedMetrics<M> {
     /// Revocation clears unsent events and their loss count in the same operation.
     pub fn set_enabled(&self, enabled: bool) {
         let mut buffer = self.lock();
+        if buffer.enabled && !enabled {
+            buffer.epoch = Arc::new(());
+        }
         buffer.enabled = enabled;
         if !enabled {
             buffer.dropped = 0;
@@ -131,20 +148,35 @@ impl<M> SharedMetrics<M> {
         }
     }
 
+    pub fn permit(&self) -> Option<MetricPermit> {
+        let buffer = self.lock();
+        buffer.enabled.then(|| MetricPermit(buffer.epoch.clone()))
+    }
+
+    /// Event destructors must be able to reenter the buffer.
+    pub fn commit(&self, permit: MetricPermit, events: Vec<M>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut discarded = Vec::new();
+        let mut buffer = self.lock();
+        if buffer.enabled && Arc::ptr_eq(&buffer.epoch, &permit.0) {
+            for event in events {
+                if let Some(old) = buffer.push(event) {
+                    discarded.push(old);
+                }
+            }
+        }
+    }
+
     /// Move one transition's allowlisted metrics into the live buffer. No lock
     /// for empty steps. Event destructors run only after the lock is released.
     pub fn record_all(&self, events: Vec<M>) {
         if events.is_empty() {
             return;
         }
-        let mut discarded = Vec::new();
-        let mut buffer = self.lock();
-        if buffer.enabled {
-            for event in events {
-                if let Some(old) = buffer.push(event) {
-                    discarded.push(old);
-                }
-            }
+        if let Some(permit) = self.permit() {
+            self.commit(permit, events);
         }
     }
 

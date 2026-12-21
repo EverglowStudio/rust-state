@@ -1,5 +1,5 @@
-use super::{Mode, RuntimeFeature};
-use crate::{Admission, Effect, Input, Metrics, Recorder, Recording, Step, Store, TaskId};
+use super::{Clock, MonotonicClock, RuntimeFeature, capture::Capture};
+use crate::{Admission, Effect, Hub, Input, Metrics, Recording, Step, Store, TaskId};
 use futures_util::{
     FutureExt,
     future::{Shared, WeakShared},
@@ -7,7 +7,84 @@ use futures_util::{
 use rust_runtime::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
-struct Job<T> {
+use rust_runtime::CancellationToken;
+use std::sync::{Arc, OnceLock};
+
+/// The single fact a non-running admission can return.
+pub enum CallChoice<T, E> {
+    Join(TaskId),
+    Recheck(TaskId),
+    Skip(T),
+    Reject(E),
+    Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallKind {
+    Run(TaskId),
+    Join(TaskId),
+    Recheck(TaskId),
+    Skip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallFault {
+    Admission,
+    MissingJob,
+    Terminal,
+    Closed,
+}
+
+#[derive(Debug)]
+pub enum CallError<E> {
+    Rejected(E),
+    Protocol(CallFault),
+}
+impl<E> CallError<E> {
+    pub fn into_domain(self, protocol: impl FnOnce(CallFault) -> E) -> E {
+        match self {
+            Self::Rejected(e) => e,
+            Self::Protocol(f) => protocol(f),
+        }
+    }
+}
+
+#[must_use = "dropping a ticket withdraws this waiter"]
+pub struct CallTicket<'a, T> {
+    pub kind: CallKind,
+    pub wait: BoxFuture<'a, Result<T, CallFault>>,
+}
+impl<'a, T: SendOutsideWasm + 'a> CallTicket<'a, T> {
+    pub fn id(&self) -> Option<TaskId> {
+        match self.kind {
+            CallKind::Run(id) | CallKind::Join(id) | CallKind::Recheck(id) => Some(id),
+            CallKind::Skip => None,
+        }
+    }
+    pub fn map_failure(
+        self,
+        fail: impl FnOnce(CallFault) -> T + SendOutsideWasm + 'a,
+    ) -> BoxFuture<'a, T> {
+        Box::pin(async move { self.wait.await.unwrap_or_else(fail) })
+    }
+}
+
+/// Take this out of the owner's lock before dropping private resources.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Settlement<P> {
+    Retired(Option<P>),
+    Waiting,
+    Stale,
+}
+
+#[derive(Default)]
+struct Health {
+    error: OnceLock<CallFault>,
+    stop: CancellationToken,
+}
+
+struct Job<T, P> {
+    private: Option<P>,
     work: WeakShared<BoxFuture<'static, T>>,
     waiters: usize,
 }
@@ -15,148 +92,209 @@ struct Job<T> {
 /// Serialize admission and settlement under the owner's lock. Each intent must
 /// either run one task or emit one fact deciding whether the caller can join.
 /// Only the returned futures own the work. Poll and drop them outside the lock.
-pub struct Calls<S: RuntimeFeature, T> {
-    mode: Mode<S, ()>,
-    jobs: BTreeMap<TaskId, Job<T>>,
+pub struct Calls<S: RuntimeFeature, T, P = ()> {
+    hub: Hub<S>,
+    qa: Option<Capture<S>>,
+    clock: Box<dyn Clock>,
+    jobs: BTreeMap<TaskId, Job<T, P>>,
+    health: Arc<Health>,
     pub metrics: Metrics<S::Metric>,
 }
 
-impl<S: RuntimeFeature + Default, T> Default for Calls<S, T> {
+impl<S: RuntimeFeature + Default, T, P> Default for Calls<S, T, P> {
     fn default() -> Self {
         Self::new(S::default())
     }
 }
 
-impl<S: RuntimeFeature, T> Calls<S, T> {
+impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
     pub fn new(initial: S) -> Self {
         Self {
-            mode: Mode::Live(Store::new(initial)),
+            hub: Hub::new(initial),
+            qa: None,
+            clock: Box::new(MonotonicClock::default()),
             jobs: BTreeMap::new(),
+            health: Arc::default(),
             metrics: Metrics::default(),
         }
     }
 
     pub fn store(&self) -> &Store<S> {
-        match &self.mode {
-            Mode::Live(store) => store,
-            Mode::Qa(recorder, ()) => recorder.store(),
-        }
+        self.hub.store()
+    }
+
+    pub fn with_clock(mut self, clock: impl Clock) -> Self {
+        self.clock = Box::new(clock);
+        self
     }
 
     pub fn is_idle(&self) -> bool {
-        self.jobs.is_empty() && self.store().pending().is_empty()
+        self.jobs.is_empty() && self.hub.pending().is_empty() && self.hub.draining().is_empty()
     }
 
-    /// Start a synthetic QA window at the current checkpoint. Consent and
-    /// pending calls are unchanged. Live dispatch never clones the store.
-    pub fn record(&mut self, limit: NonZeroUsize) {
-        let recorder = Recorder::from_store(self.store().clone(), limit);
-        self.mode = Mode::Qa(Box::new(recorder), ());
+    pub fn record(&mut self, limit: NonZeroUsize)
+    where
+        S: Clone,
+        S::Intent: Clone,
+        S::Reply: Clone,
+        S::Work: Clone,
+        S::Metric: Clone,
+    {
+        self.qa = Some(Capture::new(self.store(), limit));
     }
 
-    /// Return to live dispatch without resetting task IDs or metric consent.
     pub fn finish_recording(&mut self) -> Option<Recording<S>> {
-        let Mode::Qa(recorder, ()) = &self.mode else {
-            return None;
-        };
-        let live = Mode::Live(recorder.store().clone());
-        let Mode::Qa(recorder, ()) = std::mem::replace(&mut self.mode, live) else {
-            unreachable!()
-        };
-        Some(recorder.finish())
+        self.qa.take().map(|qa| qa.tape)
     }
 
     fn dispatch(&mut self, input: Input<S::Intent, S::Reply>) -> Step<S::Work, S::Fact> {
-        let tx = self.mode.dispatch_at(0, input);
+        self.hub
+            .enable_metrics(self.metrics.enabled() || self.qa.is_some());
+        let tx = self.hub.apply(input, self.clock.now_ms());
+        if let Some(qa) = &mut self.qa {
+            qa.append(self.hub.store(), &tx);
+        }
         self.metrics.extend(tx.metrics);
         tx.step
     }
 
-    /// Admit one caller synchronously. The feature selects the work. Map a
-    /// single fact to a task ID or a domain error. Build work without polling it.
-    /// Unused callbacks are dropped under the lock. Keep any reentrant resources
-    /// outside them and move those resources into the work only on a run.
-    /// Reenter the original owner in `report` and call [Self::settle] there.
-    ///
-    /// # Panics
-    /// Panics on an invalid admission shape or a join without a registered task.
+    /// Attach private driver data only to a newly admitted run. Rejected
+    /// attachments are returned to the caller, never dropped here.
+    pub fn attach(&mut self, id: TaskId, value: P) -> Result<(), P> {
+        match self.jobs.get_mut(&id) {
+            Some(job) if job.private.is_none() => {
+                job.private = Some(value);
+                Ok(())
+            }
+            _ => Err(value),
+        }
+    }
+    pub fn attachment(&self, id: TaskId) -> Option<&P> {
+        self.jobs.get(&id).and_then(|job| job.private.as_ref())
+    }
+    pub fn fault(&self) -> Option<CallFault> {
+        self.health.error.get().copied()
+    }
+
+    /// An invalid shape is a developer error after a committed reduction.
+    /// Quarantine the whole instance, wake its waiters and keep all private
+    /// attachments owned until their original registry is retired.
+    fn stop(&self, error: CallFault) -> CallFault {
+        let reason = *self.health.error.get_or_init(|| error);
+        self.health.stop.cancel();
+        reason
+    }
+
+    /// Build the future without polling it. Keep reentrant dependencies in
+    /// the outer owner until a run needs them. Poll and drop tickets unlocked.
     pub fn call<'a, E, Fut>(
         &mut self,
         intent: S::Intent,
-        join: impl FnOnce(S::Fact) -> Result<TaskId, E>,
+        decide: impl FnOnce(S::Fact) -> CallChoice<T, E>,
         run: impl FnOnce(&S, S::Work) -> Fut,
         report: impl FnOnce(Completion<'_, T>) + SendOutsideWasm + 'a,
-    ) -> Result<(TaskId, BoxFuture<'a, T>), E>
+    ) -> Result<CallTicket<'a, T>, CallError<E>>
     where
         T: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
         Fut: Future<Output = T> + SendOutsideWasm + 'static,
     {
+        if let Some(error) = self.fault() {
+            return Err(CallError::Protocol(error));
+        }
         let step = self.dispatch(Input::Send(intent));
+        if step.admission != Admission::Applied {
+            return Err(CallError::Protocol(self.stop(CallFault::Admission)));
+        }
         let mut effects = step.effects.into_iter();
         let mut facts = step.facts.into_iter();
-        let (id, work) = match (effects.next(), effects.next(), facts.next(), facts.next()) {
-            (Some(Effect::Run { id, work }), None, None, None) => {
-                let work: BoxFuture<'static, T> = Box::pin(run(self.store().state(), work));
+        let (kind, id, work) = match (effects.next(), effects.next(), facts.next(), facts.next()) {
+            (Some(Effect::Run { id, work }), None, None, None)
+                if self.hub.pending().contains(&id) =>
+            {
+                let work: BoxFuture<'static, T> = Box::pin(run(self.hub.state(), work));
                 let work = work.shared();
                 self.jobs.insert(
                     id,
                     Job {
-                        work: work.downgrade().unwrap(),
+                        private: None,
+                        work: work.downgrade().expect("fresh shared future"),
                         waiters: 1,
                     },
                 );
-                (id, work)
+                (CallKind::Run(id), id, work)
             }
             (None, None, Some(fact), None) => {
-                let id = join(fact)?;
-                let job = self.jobs.get_mut(&id).expect("unknown task");
+                let kind = decide(fact);
+                let (id, kind) = match kind {
+                    CallChoice::Join(id) => (id, CallKind::Join(id)),
+                    CallChoice::Recheck(id) => (id, CallKind::Recheck(id)),
+                    CallChoice::Skip(value) => {
+                        return Ok(CallTicket {
+                            kind: CallKind::Skip,
+                            wait: Box::pin(async move { Ok(value) }),
+                        });
+                    }
+                    CallChoice::Reject(e) => return Err(CallError::Rejected(e)),
+                    CallChoice::Invalid => {
+                        return Err(CallError::Protocol(self.stop(CallFault::Admission)));
+                    }
+                };
+                let Some(job) = self.jobs.get_mut(&id) else {
+                    return Err(CallError::Protocol(self.stop(CallFault::MissingJob)));
+                };
+                let Some(work) = job.work.upgrade() else {
+                    return Err(CallError::Protocol(self.stop(CallFault::MissingJob)));
+                };
                 job.waiters += 1;
-                (id, job.work.upgrade().expect("missing caller"))
+                (kind, id, work)
             }
-            _ => panic!("expected one run or one fact"),
+            _ => return Err(CallError::Protocol(self.stop(CallFault::Admission))),
         };
-        // Construct before returning so even an unpolled caller reports its exit.
+        // The guard must exist before the first poll. Hold a strong handle
+        // until report reacquires the admission lock, so a late join is valid.
         let mut guard = Wait {
             id,
             work,
             report: Some(report),
         };
-        Ok((
-            id,
-            Box::pin(async move {
-                // Keep the original handle alive until settlement. A new caller
-                // can still join between the final poll and reacquiring the lock.
-                let value = guard.work.clone().await;
+        let health = self.health.clone();
+        Ok(CallTicket {
+            kind,
+            wait: Box::pin(async move {
+                let value = tokio::select! {biased;
+                    _=health.stop.cancelled()=>return Err(health.error.get().copied().unwrap_or(CallFault::Closed)),
+                    value=guard.work.clone()=>value,
+                };
                 guard.finish(Some(&value));
-                value
+                if let Some(fault) = health.error.get() {
+                    return Err(*fault);
+                }
+                Ok(value)
             }),
-        ))
+        })
     }
 
-    /// Map the first result or last withdrawal to one terminal input under
-    /// the admission lock. A retired store cannot settle a replacement task.
-    ///
-    /// # Panics
-    /// Panics if the terminal input fails to retire the task, starts new work
-    /// or cancels anything other than the withdrawn task.
+    /// Only the first result or last withdrawal can settle a shared job.
     pub fn settle(
         &mut self,
         end: Completion<'_, T>,
         reply: impl FnOnce(&T) -> S::Reply,
         withdraw: impl FnOnce(TaskId) -> S::Intent,
-    ) {
+    ) -> Result<Settlement<P>, CallFault> {
         let Completion { id, work, value } = end;
+        if let Some(error) = self.fault() {
+            return Err(error);
+        }
         let Some(job) = self.jobs.get_mut(&id) else {
-            return;
+            return Ok(Settlement::Stale);
         };
         if !job.work.upgrade().is_some_and(|active| active.ptr_eq(work)) {
-            return;
+            return Ok(Settlement::Stale);
         }
         job.waiters -= 1;
         if value.is_none() && job.waiters > 0 {
-            return;
+            return Ok(Settlement::Waiting);
         }
-        self.jobs.remove(&id);
         let input = match value {
             Some(value) => Input::Receive {
                 id,
@@ -165,13 +303,21 @@ impl<S: RuntimeFeature, T> Calls<S, T> {
             None => Input::Send(withdraw(id)),
         };
         let step = self.dispatch(input);
-        assert_eq!(step.admission, Admission::Applied);
-        assert!(!self.store().pending().contains(&id), "task still pending");
-        match (value, step.effects.as_slice()) {
-            (Some(_), []) => {}
-            (None, [Effect::Cancel { id: cancelled }]) if *cancelled == id => {}
-            _ => panic!("unexpected terminal effects"),
+        let terminal = match (value, step.effects.as_slice()) {
+            (Some(_), []) => true,
+            (None, [Effect::Cancel { id: retired }]) => *retired == id,
+            _ => false,
+        };
+        if !terminal
+            || step.admission != Admission::Applied
+            || self.hub.pending().contains(&id)
+            || self.hub.draining().contains(&id)
+        {
+            return Err(self.stop(CallFault::Terminal));
         }
+        Ok(Settlement::Retired(
+            self.jobs.remove(&id).and_then(|j| j.private),
+        ))
     }
 }
 

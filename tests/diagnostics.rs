@@ -9,6 +9,11 @@ const BEFORE: Private = Private("synthetic private value before");
 const AFTER: Private = Private("synthetic private value after");
 
 impl Feature for Private {
+    type ExpectedReply = ();
+    fn expected(_: &Self::Work) {}
+    fn accepts(&self, _: u64, _: &(), _: &Self::Reply) -> bool {
+        true
+    }
     type Intent = Self;
     type Reply = Self;
     type Work = Self;

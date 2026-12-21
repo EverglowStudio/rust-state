@@ -36,6 +36,8 @@ enum Transfer {
 }
 
 impl Feature for Transfer {
+    type ExpectedReply = ();
+    fn expected(_: &Self::Work) {}
     const SCHEMA: &'static str = "transfer/v1";
     type Intent = Intent;
     type Work = Work;
@@ -51,7 +53,7 @@ impl Feature for Transfer {
         }
     }
 
-    fn accepts(&self, _: TaskId, reply: &Reply) -> bool {
+    fn accepts(&self, _: TaskId, _: &Self::ExpectedReply, reply: &Reply) -> bool {
         matches!(
             (self, reply),
             (Self::Writing, Reply::Saved(_)) | (Self::Reading, Reply::Found(_))

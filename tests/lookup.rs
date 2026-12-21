@@ -6,6 +6,8 @@ struct Lookup {
 }
 
 impl Feature for Lookup {
+    type ExpectedReply = ();
+    fn expected(_: &Self::Work) {}
     const SCHEMA: &'static str = "lookup/v1";
     type Intent = &'static str;
     type Work = &'static str;
@@ -18,7 +20,7 @@ impl Feature for Lookup {
         self.pending.is_some()
     }
 
-    fn accepts(&self, _: TaskId, valid: &bool) -> bool {
+    fn accepts(&self, _: TaskId, _: &Self::ExpectedReply, valid: &bool) -> bool {
         *valid
     }
 

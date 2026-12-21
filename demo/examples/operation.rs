@@ -24,6 +24,11 @@ enum Event {
 }
 
 impl Feature for Save {
+    type ExpectedReply = ();
+    fn expected(_: &Self::Work) {}
+    fn accepts(&self, _: u64, _: &(), _: &Self::Reply) -> bool {
+        true
+    }
     const SCHEMA: &'static str = "demo.save/v1";
     type Intent = ();
     type Work = Work;

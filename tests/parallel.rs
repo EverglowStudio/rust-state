@@ -27,6 +27,10 @@ struct Loaded {
 }
 
 impl Feature for Panes {
+    type ExpectedReply = usize;
+    fn expected(work: &Fetch) -> usize {
+        work.0
+    }
     const SCHEMA: &'static str = "panes/v1";
     type Intent = Edit;
     type Reply = (usize, u32);
@@ -39,8 +43,13 @@ impl Feature for Panes {
         self.values
     }
 
-    fn accepts(&self, id: TaskId, &(pane, _): &Self::Reply) -> bool {
-        self.tasks.get(pane) == Some(&Some(id))
+    fn accepts(
+        &self,
+        id: TaskId,
+        expected: &Self::ExpectedReply,
+        &(pane, _): &Self::Reply,
+    ) -> bool {
+        *expected == pane && self.tasks.get(pane) == Some(&Some(id))
     }
 
     fn reduce(&mut self, input: &Input<Edit, Self::Reply>, cx: &mut Context<Fetch, Loaded>) {

@@ -5,6 +5,11 @@ use std::num::NonZeroUsize;
 struct Probe(Vec<u8>);
 
 impl Feature for Probe {
+    type ExpectedReply = ();
+    fn expected(_: &Self::Work) {}
+    fn accepts(&self, _: u64, _: &(), _: &Self::Reply) -> bool {
+        true
+    }
     type Intent = Vec<u8>;
     type Reply = u8;
     type Work = u8;
@@ -161,6 +166,11 @@ fn replay_injects_the_recorded_clock_and_rejects_regressions() {
     #[derive(Clone, Default, Debug, PartialEq, Eq)]
     struct Ticks(Vec<u64>);
     impl Feature for Ticks {
+        type ExpectedReply = ();
+        fn expected(_: &Self::Work) {}
+        fn accepts(&self, _: u64, _: &(), _: &Self::Reply) -> bool {
+            true
+        }
         type Intent = ();
         type Reply = ();
         type Work = ();

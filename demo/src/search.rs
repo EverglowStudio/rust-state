@@ -175,6 +175,13 @@ fn valid_page(ids: &[u32], rows: &[Row]) -> bool {
 }
 
 impl Feature for Search {
+    type ExpectedReply = Option<usize>;
+    fn expected(work: &Work) -> Option<usize> {
+        match work {
+            Work::Fetch(_) => None,
+            Work::Resolve(ids) => Some(ids.len()),
+        }
+    }
     type Intent = Intent;
     type Reply = Reply;
     type Work = Work;
@@ -223,11 +230,17 @@ impl Feature for Search {
             .collect()
     }
 
-    fn accepts(&self, id: TaskId, reply: &Reply) -> bool {
+    fn accepts(&self, id: TaskId, evidence: &Self::ExpectedReply, reply: &Reply) -> bool {
         let Some((expected, stage)) = &self.pending else {
             return false;
         };
-        if *expected != id {
+        if *expected != id
+            || *evidence
+                != match stage {
+                    Stage::Fetch => None,
+                    Stage::Resolve { count } => Some(*count),
+                }
+        {
             return false;
         }
         match (stage, reply) {

@@ -1,5 +1,5 @@
 use super::{Admission, Effect, Feature, Input, Recording, Store, TaskId};
-use std::num::NonZeroUsize;
+use std::{collections::BTreeSet, num::NonZeroUsize};
 
 struct Outputs<'a, T> {
     seq: u64,
@@ -83,6 +83,7 @@ pub struct Expected<'a, S: Feature> {
     pub state: &'a mut S,
     pub view: &'a mut S::View,
     now_ms: u64,
+    draining: &'a mut BTreeSet<TaskId>,
     effects: Outputs<'a, Effect<S::Work>>,
     facts: Outputs<'a, S::Fact>,
     metrics: Outputs<'a, S::Metric>,
@@ -109,6 +110,30 @@ where
     #[track_caller]
     pub fn cancel(&mut self, id: TaskId) {
         self.effects.cancel(id);
+    }
+
+    #[track_caller]
+    pub fn notify(&mut self, work: S::Work) {
+        self.effects.check(Effect::Notify { work });
+    }
+
+    #[track_caller]
+    pub fn drain(&mut self, id: TaskId) {
+        self.cancel(id);
+        assert!(
+            self.draining.insert(id),
+            "step {} tasks.draining: duplicate",
+            self.effects.seq
+        );
+    }
+
+    #[track_caller]
+    pub fn drained(&mut self, id: TaskId) {
+        assert!(
+            self.draining.remove(&id),
+            "step {} tasks.draining: unknown",
+            self.effects.seq
+        );
     }
 
     /// Expect a cancellation for an occupied slot, then a run. Update only
@@ -160,6 +185,7 @@ where
 pub struct TestStore<S: Feature> {
     store: Store<S>,
     expected_state: S,
+    draining: BTreeSet<TaskId>,
     expected_view: S::View,
     recording: Option<(NonZeroUsize, Box<Recording<S>>)>,
     finished: bool,
@@ -181,6 +207,7 @@ where
         Self {
             store: Store::new(state.clone()),
             expected_state: state,
+            draining: BTreeSet::new(),
             expected_view,
             recording: None,
             finished: false,
@@ -279,6 +306,7 @@ where
         );
         let mut expected = Expected {
             state: &mut self.expected_state,
+            draining: &mut self.draining,
             view: &mut self.expected_view,
             now_ms: self.now_ms,
             effects: Outputs::new(seq, "effects", &tx.step.effects),
@@ -294,6 +322,13 @@ where
             "step {seq} state: mismatch"
         );
         assert!(tx.view == *expected.view, "step {seq} view: mismatch");
+        assert!(
+            self.store.draining() == &self.draining,
+            "step {seq} tasks.draining: mismatch"
+        );
+        if let Err(path) = self.store.check() {
+            panic!("step {seq} {path}: invariant");
+        }
         if let Some((limit, tape)) = &mut self.recording {
             assert!(
                 tape.steps() < limit.get(),
@@ -307,6 +342,11 @@ where
     #[track_caller]
     pub fn finish(mut self) {
         self.finished = true;
+        assert!(
+            self.store.draining().is_empty(),
+            "step {} tasks.draining: unfinished cleanup",
+            self.store.seq
+        );
         assert!(
             self.store.pending().is_empty(),
             "step {} tasks.active: unfinished tasks ({})",

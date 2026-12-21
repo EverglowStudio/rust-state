@@ -5,15 +5,21 @@ use std::{collections::VecDeque, fmt, num::NonZeroUsize};
 #[cfg(test)]
 mod tests;
 
-const FORMAT: u32 = 2;
+pub(crate) const FORMAT: u32 = 3;
 
 #[derive(Clone)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(deny_unknown_fields)
+    serde(
+        deny_unknown_fields,
+        bound(
+            serialize = "Store<S>: serde::Serialize, T: serde::Serialize",
+            deserialize = "Store<S>: serde::Deserialize<'de>, T: serde::Deserialize<'de>"
+        )
+    )
 )]
-struct Frame<S, T> {
+struct Frame<S: Feature, T> {
     transition: T,
     after: Store<S>,
 }
@@ -23,9 +29,15 @@ struct Frame<S, T> {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(deny_unknown_fields)
+    serde(
+        deny_unknown_fields,
+        bound(
+            serialize = "Store<S>: serde::Serialize, T: serde::Serialize",
+            deserialize = "Store<S>: serde::Deserialize<'de>, T: serde::Deserialize<'de>"
+        )
+    )
 )]
-pub struct Tape<S, T> {
+pub struct Tape<S: Feature, T> {
     format: u32,
     schema: String,
     checkpoint: Store<S>,
@@ -33,7 +45,7 @@ pub struct Tape<S, T> {
     frames: VecDeque<Frame<S, T>>,
 }
 
-impl<S, T> fmt::Debug for Tape<S, T> {
+impl<S: Feature, T> fmt::Debug for Tape<S, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tape")
             .field("checkpoint_seq", &self.checkpoint_seq())
@@ -56,6 +68,8 @@ pub struct TraceStep {
     pub admission: Admission,
     pub runs: usize,
     pub cancels: usize,
+    pub notifications: usize,
+    pub draining: usize,
     pub facts: usize,
     pub metrics: usize,
     pub pending: usize,
@@ -211,7 +225,7 @@ where
     }
 }
 
-impl<S, T> Tape<S, T> {
+impl<S: Feature, T> Tape<S, T> {
     pub fn steps(&self) -> usize {
         self.frames.len()
     }
@@ -224,7 +238,7 @@ impl<S, T> Tape<S, T> {
     }
 }
 
-impl<S, I, R, W, F, V, M> Tape<S, Transition<I, R, W, F, V, M>> {
+impl<S: Feature, I, R, W, F, V, M> Tape<S, Transition<I, R, W, F, V, M>> {
     /// Borrow recorded metrics in step and emission order, skipping empty steps.
     /// This reads the retained window without replaying or publishing anything.
     pub fn metrics(&self) -> impl Iterator<Item = (u64, &M)> {
@@ -253,7 +267,17 @@ impl<S, I, R, W, F, V, M> Tape<S, Transition<I, R, W, F, V, M>> {
                 },
                 admission: step.admission,
                 runs,
-                cancels: step.effects.len() - runs,
+                cancels: step
+                    .effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::Cancel { .. }))
+                    .count(),
+                notifications: step
+                    .effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::Notify { .. }))
+                    .count(),
+                draining: frame.after.tasks.draining.len(),
                 facts: step.facts.len(),
                 metrics: tx.metrics.len(),
                 pending: frame.after.tasks.active.len(),
@@ -297,6 +321,9 @@ where
             };
             return Err(Mismatch::Unfinished(store.seq).at(path));
         }
+        if !store.draining().is_empty() {
+            return Err(Mismatch::Unfinished(store.seq).at("after.tasks.draining"));
+        }
         Ok(store.state)
     }
 
@@ -330,6 +357,9 @@ where
         if store.seq == 0 && store.time_ms != 0 {
             return Err(Mismatch::Checkpoint.at("checkpoint.time_ms"));
         }
+        store
+            .check()
+            .map_err(|path| Mismatch::Checkpoint.at(format!("checkpoint.{path}")))?;
         for frame in &self.frames {
             let expected = &frame.transition;
             let actual = store.dispatch_at(expected.step.time_ms, expected.input.clone());
@@ -368,6 +398,15 @@ where
             if store.tasks.active != frame.after.tasks.active {
                 return Err(Mismatch::State(seq).at("after.tasks.active"));
             }
+            if store.tasks.draining != frame.after.tasks.draining {
+                return Err(Mismatch::State(seq).at("after.tasks.draining"));
+            }
+            if store.expected != frame.after.expected {
+                return Err(Mismatch::State(seq).at("after.tasks.expected"));
+            }
+            store
+                .check()
+                .map_err(|path| Mismatch::State(seq).at(format!("after.{path}")))?;
             if store.time_ms != frame.after.time_ms {
                 return Err(Mismatch::State(seq).at("after.time_ms"));
             }
