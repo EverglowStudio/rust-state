@@ -30,6 +30,15 @@ pub struct Published<V> {
     pub view: V,
 }
 
+/// A consistent starting point or reset after a gap. Both streams begin
+/// strictly after the snapshot. No polling is needed to register a reader.
+pub struct Observation<V, F> {
+    pub snapshot: Published<V>,
+    pub event_cursor: u64,
+    pub changes: BoxStream<'static, Result<Published<V>, ActorError>>,
+    pub facts: Option<BoxStream<'static, Event<F>>>,
+}
+
 /// One ordered observation of a commit. No engine lock is held during this
 /// callback. Encoding belongs to the adapter, never to the feature.
 pub struct Publication<'a, S: RuntimeFeature> {
@@ -115,6 +124,7 @@ where
 }
 
 struct Writer<S: RuntimeFeature> {
+    closing: Arc<AtomicBool>,
     hub: Hub<S>,
     jobs: BTreeMap<TaskId, CancellationToken>,
     driver: Box<dyn Driver<S>>,
@@ -306,6 +316,12 @@ impl<S: RuntimeFeature> Writer<S> {
     }
 
     fn commit(&mut self, msg: Dispatch<S>, ctx: &ActorContext) -> ResultOf<S> {
+        // A sender can have waited for capacity since its first open check.
+        // Linearize admission at the single writer. Rejection here is local:
+        // the session must remain alive for cleanup and handoff acknowledgements.
+        if matches!(msg.origin, Origin::Intent) && self.closing.load(Ordering::Acquire) {
+            return Err(ActorError::Closed);
+        }
         let result = self.apply(msg, ctx);
         if let Err(error) = result {
             ctx.fail(error);
@@ -645,7 +661,9 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             outstanding: 0,
             unacknowledged: 0,
         }));
+        let closing = Arc::<AtomicBool>::default();
         let writer = Writer {
+            closing: closing.clone(),
             epoch: self.hub.store().time_ms(),
             hub: self.hub,
             jobs: BTreeMap::new(),
@@ -666,7 +684,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         let (owner, address) = actor::start(writer, self.capacity)?;
         let inbox = Inbox {
             address,
-            closing: Arc::default(),
+            closing,
             metrics: metrics.clone(),
         };
         Ok(Engine {
@@ -884,7 +902,38 @@ impl<S: RuntimeFeature> Engine<S> {
     pub fn updates(&self) -> BoxStream<'static, Result<Published<S::View>, ActorError>> {
         let mut rx = self.views.clone();
         rx.mark_changed();
-        let cursor = Some((rx, self.owner.clone(), self.metrics.clone(), None::<u64>));
+        Self::changes(rx, self.owner.clone(), self.metrics.clone(), None)
+    }
+
+    /// Subscribe or reset in one turn of the writer. A fact-only commit can
+    /// advance the event cursor by several positions without changing a view.
+    pub async fn observe(&self) -> Result<Observation<S::View, S::Fact>, ActorError> {
+        let mut rx = self.views.clone();
+        let owner = self.owner.clone();
+        let events = self.events.clone();
+        let metrics = self.metrics.clone();
+        self.request(Command::Inspect, move |_, _| {
+            let snapshot = rx.borrow_and_update().clone().ok_or(ActorError::Closed)?;
+            let event_cursor = events.as_ref().map_or(0, EventLog::cursor);
+            let facts = events.map(|log| Self::fact_stream(&log, event_cursor, metrics.clone()));
+            let changes = Self::changes(rx, owner, metrics, Some(snapshot.revision));
+            Ok(Observation {
+                snapshot,
+                event_cursor,
+                changes,
+                facts,
+            })
+        })
+        .await?
+    }
+
+    fn changes(
+        rx: watch::Receiver<Option<Published<S::View>>>,
+        owner: ActorOwner,
+        metrics: SharedMetrics<S::Metric>,
+        prior: Option<u64>,
+    ) -> BoxStream<'static, Result<Published<S::View>, ActorError>> {
+        let cursor = Some((rx, owner, metrics, prior));
         Box::pin(
             stream::unfold(cursor, |cursor| async move {
                 let (mut rx, owner, metrics, prior) = cursor?;
@@ -909,15 +958,24 @@ impl<S: RuntimeFeature> Engine<S> {
         )
     }
     pub fn facts(&self, after: u64) -> Option<BoxStream<'static, Event<S::Fact>>> {
-        let metrics = self.metrics.clone();
-        let stream = self.events.as_ref()?.after(after);
-        Some(Box::pin(stream.inspect(move |event| {
+        Some(Self::fact_stream(
+            self.events.as_ref()?,
+            after,
+            self.metrics.clone(),
+        ))
+    }
+    fn fact_stream(
+        events: &EventLog<S::Fact>,
+        after: u64,
+        metrics: SharedMetrics<S::Metric>,
+    ) -> BoxStream<'static, Event<S::Fact>> {
+        Box::pin(events.after(after).inspect(move |event| {
             if matches!(event, Event::Gap { .. }) {
                 if let Some(permit) = metrics.permit() {
                     metrics.count(&permit, |stats| stats.gaps = stats.gaps.saturating_add(1));
                 }
             }
-        })))
+        }))
     }
     pub fn enable_metrics(&self, enabled: bool) {
         self.metrics.set_enabled(enabled);

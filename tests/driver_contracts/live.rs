@@ -177,3 +177,97 @@ async fn a_reader_and_a_sender_do_not_extend_the_last_writers_lifetime() {
         Err(TryDispatchError::Closed(Action::Barrier))
     ));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn ordinary_inputs_blocked_on_capacity_do_not_cross_the_close_fence() {
+    let engine = Engine::builder(Requests::default())
+        .mailbox(1)
+        .start(|_, _, _| async { panic!("ordinary work started after closing") })
+        .unwrap();
+    let queued = engine.try_dispatch(Action::Run(1)).unwrap();
+    let mut blocked = std::pin::pin!(engine.dispatch(Action::Run(2)));
+    let mut read =
+        std::pin::pin!(engine.request(rust_state::Command::Send(Action::Run(3)), |_, _| ()));
+    assert!(futures_util::poll!(&mut blocked).is_pending());
+    assert!(futures_util::poll!(&mut read).is_pending());
+    let close = engine.begin_close();
+    assert_eq!(queued.wait().await, Err(ActorError::Closed));
+    let (a, b) = tokio::join!(blocked, read);
+    assert_eq!(a, Err(ActorError::Closed));
+    assert_eq!(b, Err(ActorError::Closed));
+    assert_eq!(engine.cleanup(Action::Barrier).await.unwrap().sequence, 1);
+    assert!(close.wait().await.is_clean());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reset_pairs_an_unchanged_snapshot_with_the_last_event_of_its_commit() {
+    struct Lines(u64);
+    impl Feature for Lines {
+        const SCHEMA: &'static str = "lines/v1";
+        type Intent = u64;
+        type ExpectedReply = ();
+        type Reply = ();
+        type Work = ();
+        type Fact = u64;
+        type View = u64;
+        type Metric = ();
+        fn expected(_: &()) {}
+        fn accepts(&self, _: TaskId, _: &(), _: &()) -> bool {
+            false
+        }
+        fn view(&self) -> u64 {
+            self.0
+        }
+        fn reduce(&mut self, input: &Input<u64, ()>, cx: &mut Context<(), u64>) {
+            if let Input::Send(value) = input {
+                self.0 = *value;
+                cx.fact(*value);
+                cx.fact(value + 1);
+            }
+        }
+    }
+    use rust_state::Event;
+    let engine = Engine::builder(Lines(0))
+        .events(std::num::NonZeroUsize::new(2).unwrap())
+        .start(|_, _, _| async { unreachable!() })
+        .unwrap();
+    let mut prior = engine.observe().await.unwrap();
+    engine.dispatch(4).await.unwrap();
+    engine.dispatch(4).await.unwrap();
+    assert_eq!(
+        prior.facts.as_mut().unwrap().next().await,
+        Some(Event::Gap {
+            after: 0,
+            through: 2
+        })
+    );
+    let mut reset = engine.observe().await.unwrap();
+    assert_eq!(
+        (
+            reset.snapshot.view,
+            reset.snapshot.revision,
+            reset.event_cursor
+        ),
+        (4, 1, 4)
+    );
+    // Commit before the new reader first polls either stream.
+    engine.dispatch(9).await.unwrap();
+    assert_eq!(reset.changes.next().await.unwrap().unwrap().revision, 2);
+    let mut facts = reset.facts.take().unwrap();
+    assert_eq!(
+        facts.next().await,
+        Some(Event::Item {
+            cursor: 5,
+            value: 9
+        })
+    );
+    assert_eq!(
+        facts.next().await,
+        Some(Event::Item {
+            cursor: 6,
+            value: 10
+        })
+    );
+    assert!(engine.begin_close().wait().await.is_clean());
+    assert!(facts.next().await.is_none());
+}

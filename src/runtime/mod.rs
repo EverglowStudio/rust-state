@@ -21,7 +21,7 @@ use std::{
 pub use clock::{Clock, ManualClock, MonotonicClock};
 pub use engine::{
     CloseHandle, CloseReport, Command, Decision, DriverFailure, DriverFault, Engine, EngineBuilder,
-    Inbox, Publication, Published, Ticket, TryDispatchError,
+    Inbox, Observation, Publication, Published, Ticket, TryDispatchError,
 };
 pub use events::{Event, EventLog};
 pub use host::{Disposition, Pending, TaskRef};
