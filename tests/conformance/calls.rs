@@ -59,6 +59,18 @@ fn admit(
     pause: impl FnOnce() + Send + 'static,
 ) -> AdmissionResult {
     let registry = owner.clone();
+    let mut report = Some(move |end: rust_state::Completion<'_, Reply>| {
+        pause();
+        let result = registry
+            .lock()
+            .unwrap()
+            .settle(end, &|reply| *reply, &Intent::Withdraw);
+        // The caller owns a retired attachment only after releasing its lock.
+        if let Ok(Settlement::Retired(Some(private))) = result {
+            drop(private);
+        }
+    });
+    let mut source = source;
     owner.lock().unwrap().call(
         intent,
         |fact| match fact {
@@ -68,22 +80,12 @@ fn admit(
             Fact::Denied => CallChoice::Reject("denied"),
             _ => CallChoice::Invalid,
         },
-        |_, key| {
+        &mut |_, key| {
             assert_eq!(key, 7);
-            let source = source.expect("joined work started a second fetch");
+            let source = source.take().expect("joined work started a second fetch");
             async move { source.await.unwrap() }
         },
-        move |end| {
-            pause();
-            let result = registry
-                .lock()
-                .unwrap()
-                .settle(end, |reply| *reply, Intent::Withdraw);
-            // The caller owns a retired attachment only after releasing its lock.
-            if let Ok(Settlement::Retired(Some(private))) = result {
-                drop(private);
-            }
-        },
+        &mut report,
     )
 }
 
@@ -253,6 +255,7 @@ fn shortcuts_leave_the_registry_live_but_invalid_admission_quarantines_it() {
         (Intent::Missing, CallFault::MissingJob),
     ] {
         let owner = recording(ManualClock::new(0));
+        owner.lock().unwrap().metrics.set_enabled(true);
         let cache = admit(&owner, Intent::Cache, None, || {}).unwrap();
         assert_eq!(cache.kind, CallKind::Skip);
         assert_eq!(cache.wait.now_or_never(), Some(Ok(GOOD)));
@@ -273,8 +276,12 @@ fn shortcuts_leave_the_registry_live_but_invalid_admission_quarantines_it() {
             matches!(admit(&owner,Intent::Cache,None,||{}),Err(CallError::Protocol(reason)) if reason==fault)
         );
         assert_eq!(owner.lock().unwrap().store().sequence(), 4);
+        assert!(owner.lock().unwrap().metrics.drain().events.is_empty());
+        assert!(owner.lock().unwrap().store().pending().is_empty());
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         let retired = owner.lock().unwrap().retire();
+        assert!(owner.lock().unwrap().is_idle());
+        assert!(owner.lock().unwrap().store().pending().is_empty());
         drop(retired);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
@@ -292,6 +299,7 @@ fn uncorrectable_future_mismatch_stops_all_waiters() {
     }
     let registry = owner.lock().unwrap();
     assert_eq!(registry.fault(), Some(CallFault::Terminal));
+    assert!(registry.store().pending().is_empty());
     assert_eq!(registry.store().state().completions, 0);
     assert_eq!(registry.store().state().withdrawals, 0);
 }
@@ -328,4 +336,80 @@ fn a_completed_old_generation_cannot_settle_a_new_registration() {
     sender.send(GOOD).unwrap();
     assert_eq!(fresh.wait.now_or_never(), Some(Ok(GOOD)));
     inspect(&owner, None, 1, 0);
+}
+
+#[test]
+fn unused_run_and_report_may_both_reenter_after_rejection_or_join() {
+    let owner = recording(ManualClock::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let attachment = || Attachment {
+        owner: Arc::downgrade(&owner),
+        drops: drops.clone(),
+    };
+    let (_tx, rx) = oneshot::channel();
+    let first = fetch(&owner, Some(rx));
+    for intent in [Intent::Cache, Intent::Deny, Intent::Start(7)] {
+        let mut private = Some(attachment());
+        let extra = attachment();
+        let registry = owner.clone();
+        let mut report = Some(move |end: rust_state::Completion<'_, Reply>| {
+            drop(extra);
+            registry
+                .lock()
+                .unwrap()
+                .settle(end, &|r| *r, &Intent::Withdraw)
+                .unwrap();
+        });
+        let mut run = move |_: &Request, _| {
+            let request = private.take();
+            async move {
+                drop(request);
+                GOOD
+            }
+        };
+        let ticket = owner.lock().unwrap().call(
+            intent,
+            |fact| match fact {
+                Fact::Cached => CallChoice::Skip(GOOD),
+                Fact::Denied => CallChoice::Reject(()),
+                Fact::Join(id) => CallChoice::Join(id),
+                _ => CallChoice::Invalid,
+            },
+            &mut run,
+            &mut report,
+        );
+        drop(run);
+        drop(report);
+        drop(ticket);
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 6);
+    drop(first);
+    assert!(owner.lock().unwrap().is_idle());
+}
+
+#[test]
+fn incorrect_withdrawal_cannot_start_replacement_work() {
+    let owner = recording(ManualClock::new(0));
+    let registry = owner.clone();
+    let mut report = Some(move |end: rust_state::Completion<'_, Reply>| {
+        let mut calls = registry.lock().unwrap();
+        assert!(matches!(
+            calls.settle(end, &|r| *r, &|_| Intent::Start(8)),
+            Err(CallFault::Terminal)
+        ));
+        assert!(calls.is_idle());
+        assert_eq!(calls.store().sequence(), 1);
+    });
+    let first = owner
+        .lock()
+        .unwrap()
+        .call(
+            Intent::Start(7),
+            |_| CallChoice::<Reply, ()>::Invalid,
+            &mut |_, _| std::future::pending(),
+            &mut report,
+        )
+        .unwrap();
+    drop(first);
+    assert_eq!(owner.lock().unwrap().fault(), Some(CallFault::Terminal));
 }

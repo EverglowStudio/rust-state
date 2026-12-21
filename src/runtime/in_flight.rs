@@ -1,5 +1,8 @@
 use super::{Clock, MonotonicClock, RuntimeFeature, capture::Capture};
-use crate::{Admission, Effect, Hub, Input, Metrics, Recording, Step, Store, TaskId};
+use crate::{
+    Admission, CallFeature, DispatchBatch, Effect, Hub, Input, Metrics, Recording, Store, TaskId,
+    reduce_call,
+};
 use futures_util::{
     FutureExt,
     future::{Shared, WeakShared},
@@ -154,20 +157,25 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         self.qa.take().map(|qa| qa.tape)
     }
 
-    fn dispatch(&mut self, input: Input<S::Intent, S::Reply>) -> Step<S::Work, S::Fact> {
+    fn dispatch(&mut self, input: Input<S::Intent, S::Reply>) -> DispatchBatch<S>
+    where
+        S: CallFeature,
+    {
         self.hub
             .enable_metrics(self.metrics.enabled() || self.qa.is_some());
-        let tx = self.hub.apply(input, self.clock.now_ms());
+        let tx = self.hub.apply_with(input, self.clock.now_ms(), reduce_call);
         if let Some(qa) = &mut self.qa {
             qa.append(self.hub.store(), &tx);
         }
-        self.metrics.extend(tx.metrics);
-        tx.step
+        tx
     }
 
     /// Attach private driver data only to a newly admitted run. Rejected
     /// attachments are returned to the caller, never dropped here.
     pub fn attach(&mut self, id: TaskId, value: P) -> Result<(), P> {
+        if self.fault().is_some() {
+            return Err(value);
+        }
         match self.jobs.get_mut(&id) {
             Some(job) if job.private.is_none() => {
                 job.private = Some(value);
@@ -195,29 +203,37 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
     /// An invalid shape is a developer error after a committed reduction.
     /// Quarantine the whole instance, wake its waiters and keep all private
     /// attachments owned until their original registry is retired.
-    fn stop(&self, error: CallFault) -> CallFault {
+    fn stop(&mut self, error: CallFault) -> CallFault {
+        self.hub.retire_tasks();
+        self.jobs.retain(|_, job| job.private.is_some());
         let reason = *self.health.error.get_or_init(|| error);
         self.health.stop.cancel();
         reason
     }
 
-    /// Build the future without polling it. Keep reentrant dependencies in
-    /// the outer owner until a run needs them. Poll and drop tickets unlocked.
+    /// Borrow both handlers. Keep their captures in the caller until a run
+    /// or waiter needs them. Declare them before acquiring the owner lock,
+    /// then drop any unused captures and poll or drop tickets unlocked.
     pub fn call<'a, E, Fut>(
         &mut self,
         intent: S::Intent,
-        decide: impl FnOnce(S::Fact) -> CallChoice<T, E>,
-        run: impl FnOnce(&S, S::Work) -> Fut,
-        report: impl FnOnce(Completion<'_, T>) + SendOutsideWasm + 'a,
+        decide: fn(S::Fact) -> CallChoice<T, E>,
+        run: &mut impl FnMut(&S, S::Work) -> Fut,
+        report: &mut Option<impl FnOnce(Completion<'_, T>) + SendOutsideWasm + 'a>,
     ) -> Result<CallTicket<'a, T>, CallError<E>>
     where
+        S: CallFeature,
         T: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
         Fut: Future<Output = T> + SendOutsideWasm + 'static,
     {
         if let Some(error) = self.fault() {
             return Err(CallError::Protocol(error));
         }
-        let step = self.dispatch(Input::Send(intent));
+        if report.is_none() || self.hub.state().withdrawal(&intent).is_some() {
+            return Err(CallError::Protocol(self.stop(CallFault::Admission)));
+        }
+        let tx = self.dispatch(Input::Send(intent));
+        let step = tx.step;
         if step.admission != Admission::Applied {
             return Err(CallError::Protocol(self.stop(CallFault::Admission)));
         }
@@ -245,12 +261,16 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
                     CallChoice::Join(id) => (id, CallKind::Join(id)),
                     CallChoice::Recheck(id) => (id, CallKind::Recheck(id)),
                     CallChoice::Skip(value) => {
+                        self.metrics.extend(tx.metrics);
                         return Ok(CallTicket {
                             kind: CallKind::Skip,
                             wait: Box::pin(async move { Ok(value) }),
                         });
                     }
-                    CallChoice::Reject(e) => return Err(CallError::Rejected(e)),
+                    CallChoice::Reject(e) => {
+                        self.metrics.extend(tx.metrics);
+                        return Err(CallError::Rejected(e));
+                    }
                     CallChoice::Invalid => {
                         return Err(CallError::Protocol(self.stop(CallFault::Admission)));
                     }
@@ -268,10 +288,11 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         };
         // The guard must exist before the first poll. Hold a strong handle
         // until report reacquires the admission lock, so a late join is valid.
+        self.metrics.extend(tx.metrics);
         let mut guard = Wait {
             id,
             work,
-            report: Some(report),
+            report: report.take(),
         };
         let health = self.health.clone();
         Ok(CallTicket {
@@ -291,12 +312,17 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
     }
 
     /// Only the first result or last withdrawal can settle a shared job.
+    /// Both projections stay borrowed so a stale waiter never destroys an
+    /// unused private capture under the lock.
     pub fn settle(
         &mut self,
         end: Completion<'_, T>,
-        reply: impl FnOnce(&T) -> S::Reply,
-        withdraw: impl FnOnce(TaskId) -> S::Intent,
-    ) -> Result<Settlement<P>, CallFault> {
+        reply: &impl Fn(&T) -> S::Reply,
+        withdraw: &impl Fn(TaskId) -> S::Intent,
+    ) -> Result<Settlement<P>, CallFault>
+    where
+        S: CallFeature,
+    {
         let Completion { id, work, value } = end;
         if let Some(error) = self.fault() {
             return Err(error);
@@ -316,9 +342,16 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
                 id,
                 reply: reply(value),
             },
-            None => Input::Send(withdraw(id)),
+            None => {
+                let intent = withdraw(id);
+                if self.hub.state().withdrawal(&intent) != Some(id) {
+                    return Err(self.stop(CallFault::Terminal));
+                }
+                Input::Send(intent)
+            }
         };
-        let step = self.dispatch(input);
+        let tx = self.dispatch(input);
+        let step = tx.step;
         let terminal = match (value, step.effects.as_slice()) {
             (Some(_), []) => true,
             (None, [Effect::Cancel { id: retired }]) => *retired == id,
@@ -331,6 +364,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         {
             return Err(self.stop(CallFault::Terminal));
         }
+        self.metrics.extend(tx.metrics);
         Ok(Settlement::Retired(
             self.jobs.remove(&id).and_then(|j| j.private),
         ))

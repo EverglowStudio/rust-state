@@ -53,6 +53,54 @@ struct Request {
     withdrawals: u32,
 }
 
+impl rust_state::CallFeature for Request {
+    fn start(
+        &mut self,
+        intent: &Intent,
+        next: TaskId,
+        at_ms: u64,
+    ) -> rust_state::CallStart<Self::Work, Self::Fact> {
+        use rust_state::CallStart::*;
+
+        match *intent {
+            Intent::Start(key) => match self.active {
+                None => {
+                    self.result = None;
+                    self.active = Some((next, key, at_ms));
+                    Run(key)
+                }
+                Some((id, current, _)) if current == key => Decide(Fact::Join(id)),
+                Some(_) => Decide(Fact::Denied),
+            },
+            Intent::Cache => Decide(Fact::Cached),
+            Intent::Deny => Decide(Fact::Denied),
+            Intent::Recheck => Decide(Fact::Recheck(self.active.unwrap().0)),
+            Intent::Missing => Decide(Fact::Join(999)),
+            Intent::Fanout | Intent::Malformed | Intent::Withdraw(_) => Invalid,
+        }
+    }
+    fn withdrawal(&self, intent: &Intent) -> Option<TaskId> {
+        if let Intent::Withdraw(id) = intent {
+            Some(*id)
+        } else {
+            None
+        }
+    }
+    fn end(&mut self, input: &Input<Intent, Self::Reply>, at_ms: u64) -> Option<Self::Fact> {
+        let (_, _, start) = self.active.take()?;
+        match *input {
+            Input::Receive { reply, .. } => {
+                self.result = Some(reply.accepted);
+                self.completions += 1;
+                Some(Fact::Completed(at_ms - start))
+            }
+            Input::Send(_) => {
+                self.withdrawals += 1;
+                Some(Fact::Withdrawn)
+            }
+        }
+    }
+}
 impl Feature for Request {
     const SCHEMA: &'static str = "conformance/request/v1";
     type Intent = Intent;
@@ -77,31 +125,14 @@ impl Feature for Request {
     fn metrics(&self, input: &Input<Intent, Reply>, _: &Step<u8, Fact>) -> Vec<bool> {
         match input {
             Input::Receive { reply, .. } => vec![reply.accepted],
+            Input::Send(Intent::Missing | Intent::Fanout | Intent::Malformed) => vec![true],
             _ => vec![],
         }
     }
     fn reduce(&mut self, input: &Input<Intent, Reply>, cx: &mut Context<u8, Fact>) {
-        match *input {
-            Input::Send(Intent::Start(key)) => match self.active {
-                None => {
-                    self.result = None;
-                    self.active = Some((cx.run(key), key, cx.now_ms()));
-                }
-                Some((id, current, _)) if current == key => cx.fact(Fact::Join(id)),
-                Some(_) => cx.fact(Fact::Denied),
-            },
-            Input::Send(Intent::Withdraw(id)) => {
-                if self.active.is_some_and(|(task, _, _)| task == id) {
-                    self.active = None;
-                    cx.cancel(id);
-                    self.withdrawals += 1;
-                    cx.fact(Fact::Withdrawn);
-                }
-            }
-            Input::Send(Intent::Cache) => cx.fact(Fact::Cached),
-            Input::Send(Intent::Deny) => cx.fact(Fact::Denied),
-            Input::Send(Intent::Recheck) => cx.fact(Fact::Recheck(self.active.unwrap().0)),
-            Input::Send(Intent::Missing) => cx.fact(Fact::Join(999)),
+        // Deliberately broader than the shared-call protocol. Calls must
+        // never enter these general-purpose branches.
+        match input {
             Input::Send(Intent::Fanout) => {
                 cx.run(7);
                 cx.run(8);
@@ -110,12 +141,7 @@ impl Feature for Request {
                 cx.fact(Fact::Cached);
                 cx.fact(Fact::Denied);
             }
-            Input::Receive { reply, .. } => {
-                let (_, _, start) = self.active.take().unwrap();
-                self.result = Some(reply.accepted);
-                self.completions += 1;
-                cx.fact(Fact::Completed(cx.now_ms() - start));
-            }
+            _ => rust_state::reduce_call(self, input, cx),
         }
     }
 }

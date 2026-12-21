@@ -18,6 +18,39 @@ struct Lookup {
     value: Option<u32>,
 }
 
+impl rust_state::CallFeature for Lookup {
+    fn start(
+        &mut self,
+        intent: &Intent,
+        next: TaskId,
+        _: u64,
+    ) -> rust_state::CallStart<Self::Work, Self::Fact> {
+        use rust_state::CallStart::*;
+
+        if let Some(id) = self.pending {
+            Decide(id)
+        } else if matches!(intent, Intent::Fetch) {
+            self.pending = Some(next);
+            Run(())
+        } else {
+            Invalid
+        }
+    }
+    fn withdrawal(&self, intent: &Intent) -> Option<TaskId> {
+        if let Intent::Withdraw(id) = intent {
+            Some(*id)
+        } else {
+            None
+        }
+    }
+    fn end(&mut self, input: &Input<Intent, Self::Reply>, _: u64) -> Option<Self::Fact> {
+        self.pending = None;
+        if let Input::Receive { reply, .. } = input {
+            self.value = Some(*reply);
+        }
+        None
+    }
+}
 impl Feature for Lookup {
     const SCHEMA: &'static str = "lookup/v1";
     type Intent = Intent;
@@ -36,46 +69,38 @@ impl Feature for Lookup {
         self.value
     }
     fn reduce(&mut self, input: &Input<Intent, u32>, cx: &mut Context<(), TaskId>) {
-        match input {
-            Input::Send(Intent::Fetch) => match self.pending {
-                Some(id) => cx.fact(id),
-                None => self.pending = Some(cx.run(())),
-            },
-            Input::Send(Intent::Withdraw(id)) => {
-                assert_eq!(self.pending.take(), Some(*id));
-                cx.cancel(*id);
-            }
-            Input::Receive { reply, .. } => {
-                self.pending = None;
-                self.value = Some(*reply);
-            }
-        }
+        rust_state::reduce_call(self, input, cx);
     }
 }
 
 type Owner = Arc<Mutex<Calls<Lookup, u32>>>;
 
 fn fetch(owner: &Owner, source: Option<oneshot::Receiver<u32>>) -> CallTicket<'static, u32> {
+    let mut source = source;
     let registry = owner.clone();
+    let mut report = Some(move |end: rust_state::Completion<'_, u32>| {
+        registry
+            .lock()
+            .unwrap()
+            .settle(end, &|value| *value, &Intent::Withdraw)
+            .unwrap();
+    });
     owner
         .lock()
         .unwrap()
         .call(
             Intent::Fetch,
             CallChoice::<_, Infallible>::Join,
-            |_, _| async move {
-                source
-                    .expect("only a new request needs a source")
-                    .await
-                    .unwrap()
+            &mut |_, _| {
+                let source = source.take();
+                async move {
+                    source
+                        .expect("only a new request needs a source")
+                        .await
+                        .unwrap()
+                }
             },
-            move |end| {
-                registry
-                    .lock()
-                    .unwrap()
-                    .settle(end, |value| *value, Intent::Withdraw)
-                    .unwrap();
-            },
+            &mut report,
         )
         .unwrap()
 }

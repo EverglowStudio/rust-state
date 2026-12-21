@@ -1,4 +1,5 @@
 //! Share in-flight work or run a long-lived actor on the caller's executor.
+mod call_feature;
 mod capture;
 mod clock;
 mod engine;
@@ -18,6 +19,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub use call_feature::{CallFeature, CallStart, reduce_call};
 pub use clock::{Clock, ManualClock, MonotonicClock};
 pub use engine::{
     CloseHandle, CloseReport, Command, Decision, DriverFailure, DriverFault, Engine, EngineBuilder,

@@ -202,3 +202,48 @@ impl Feature for Session {
         }
     }
 }
+
+#[cfg(candidate)]
+impl rust_state::CallFeature for Session {
+    fn start(
+        &mut self,
+        intent: &Intent,
+        next: TaskId,
+        _: u64,
+    ) -> rust_state::CallStart<Work, Fact> {
+        use rust_state::CallStart::*;
+        REDUCTIONS.set(REDUCTIONS.get() + 1);
+        if !matches!(intent, Intent::Start(Work::Shared)) {
+            return Invalid;
+        }
+        if let Some((&id, _)) = self.pending.first_key_value() {
+            EMITTED.set(EMITTED.get() + 1);
+            return Decide(Fact::Joined(id));
+        }
+        self.pending.insert(next, Work::Shared);
+        Run(Work::Shared)
+    }
+    fn withdrawal(&self, intent: &Intent) -> Option<TaskId> {
+        if let Intent::Withdraw(id) = intent {
+            Some(*id)
+        } else {
+            None
+        }
+    }
+    fn end(&mut self, input: &Event, _: u64) -> Option<Fact> {
+        REDUCTIONS.set(REDUCTIONS.get() + 1);
+        match *input {
+            Input::Send(Intent::Withdraw(id)) => {
+                assert!(self.pending.remove(&id).is_some());
+                None
+            }
+            Input::Receive { id, reply } => {
+                assert_eq!(self.pending.remove(&id), Some(reply));
+                self.completed += 1;
+                EMITTED.set(EMITTED.get() + 1);
+                Some(Fact::Completed(reply))
+            }
+            _ => None,
+        }
+    }
+}

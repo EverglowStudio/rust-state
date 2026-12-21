@@ -12,7 +12,7 @@ fn report(owner: &Owner, completion: Completion<'_, Work>) {
     let mut calls = owner.lock().unwrap();
     #[cfg(candidate)]
     calls
-        .settle(completion, |work| *work, Intent::Withdraw)
+        .settle(completion, &|work| *work, &Intent::Withdraw)
         .unwrap();
     #[cfg(not(candidate))]
     calls.settle(completion, |work| *work, Intent::Withdraw);
@@ -33,10 +33,12 @@ fn request(
     };
     let registry = owner.clone();
     let done = move |end: Completion<'_, Work>| report(&registry, end);
-    let mut calls = owner.lock().unwrap();
     let intent = Intent::Start(Work::Shared);
     #[cfg(candidate)]
     {
+        let mut run = run;
+        let mut done = Some(done);
+        let mut calls = owner.lock().unwrap();
         let ticket = calls
             .call(
                 intent,
@@ -44,8 +46,8 @@ fn request(
                     Fact::Joined(id) => rust_state::CallChoice::<Work, Infallible>::Join(id),
                     _ => panic!("unexpected shared admission"),
                 },
-                run,
-                done,
+                &mut run,
+                &mut done,
             )
             .unwrap();
         (
@@ -55,6 +57,7 @@ fn request(
     }
     #[cfg(not(candidate))]
     {
+        let mut calls = owner.lock().unwrap();
         calls
             .call(
                 intent,

@@ -30,6 +30,45 @@ struct Saves {
 
 thread_local! { static REDUCTIONS: Cell<u64> = const { Cell::new(0) }; }
 
+impl rust_state::CallFeature for Saves {
+    fn start(
+        &mut self,
+        intent: &Intent,
+        next: TaskId,
+        _: u64,
+    ) -> rust_state::CallStart<Self::Work, Self::Fact> {
+        use rust_state::CallStart::*;
+
+        REDUCTIONS.set(REDUCTIONS.get() + 1);
+        let Intent::Save(key) = *intent else {
+            return Invalid;
+        };
+        if let Some(id) = self.pending.get(&key) {
+            Decide(*id)
+        } else {
+            self.pending.insert(key, next);
+            Run(key)
+        }
+    }
+    fn withdrawal(&self, intent: &Intent) -> Option<TaskId> {
+        if let Intent::Withdraw(id) = intent {
+            Some(*id)
+        } else {
+            None
+        }
+    }
+    fn end(&mut self, input: &Input<Intent, Self::Reply>, _: u64) -> Option<Self::Fact> {
+        REDUCTIONS.set(REDUCTIONS.get() + 1);
+        let (id, result) = match *input {
+            Input::Send(Intent::Withdraw(id)) => (id, None),
+            Input::Receive { id, reply } => (id, Some(reply)),
+            _ => return None,
+        };
+        self.pending.retain(|_, current| *current != id);
+        self.settled.push((id, result));
+        None
+    }
+}
 impl Feature for Saves {
     type ExpectedReply = ();
     fn expected(_: &Self::Work) {}
@@ -47,24 +86,7 @@ impl Feature for Saves {
     fn view(&self) {}
 
     fn reduce(&mut self, input: &Input<Intent, bool>, cx: &mut Context<u8, TaskId>) {
-        REDUCTIONS.set(REDUCTIONS.get() + 1);
-        let (id, result) = match *input {
-            Input::Send(Intent::Save(key)) => {
-                if let Some(id) = self.pending.get(&key) {
-                    cx.fact(*id);
-                } else {
-                    self.pending.insert(key, cx.run(key));
-                }
-                return;
-            }
-            Input::Send(Intent::Withdraw(id)) => {
-                cx.cancel(id);
-                (id, None)
-            }
-            Input::Receive { id, reply } => (id, Some(reply)),
-        };
-        self.pending.retain(|_, current| *current != id);
-        self.settled.push((id, result));
+        rust_state::reduce_call(self, input, cx);
     }
 
     fn metrics(&self, input: &Input<Intent, bool>, step: &Step<u8, TaskId>) -> Vec<Self::Metric> {
@@ -81,7 +103,7 @@ fn settle(owner: &Registry, end: Completion<'_, Response>) {
     owner
         .try_lock()
         .expect("callback must run outside lock")
-        .settle(end, Response::is_ok, Intent::Withdraw)
+        .settle(end, &Response::is_ok, &Intent::Withdraw)
         .unwrap();
 }
 
@@ -94,14 +116,15 @@ fn save(
     // A prebuilt dependency may reenter this owner on drop. If we join
     // instead of running, leave it outside the lock for the caller to drop.
     let mut work = Some(work);
+    let mut report = Some(move |end: Completion<'_, Response>| settle(&registry, end));
     let ticket = owner
         .lock()
         .unwrap()
         .call(
             Intent::Save(key),
             rust_state::CallChoice::<_, Infallible>::Join,
-            |_, _| work.take().unwrap(),
-            move |end| settle(&registry, end),
+            &mut |_, _| work.take().unwrap(),
+            &mut report,
         )
         .unwrap();
     ticket.map_failure(|_| Err("protocol".into()))
@@ -180,11 +203,11 @@ fn a_caller_can_join_between_the_final_poll_and_settlement() {
         .call(
             Intent::Save(1),
             rust_state::CallChoice::<_, Infallible>::Join,
-            |_, _| async { Ok("saved".to_owned()) },
-            |end| {
+            &mut |_, _| async { Ok("saved".to_owned()) },
+            &mut Some(|end: Completion<'_, Response>| {
                 late = Some(join(&registry, 1));
                 settle(&registry, end);
-            },
+            }),
         )
         .unwrap();
     let first = first.map_failure(|_| Err("protocol".into()));
