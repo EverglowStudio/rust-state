@@ -80,7 +80,24 @@ impl<S: Feature> Hub<S> {
 
 impl<S: Feature<View: Clone + PartialEq>> Hub<S> {
     pub fn apply(&mut self, input: Input<S::Intent, S::Reply>, at_ms: u64) -> DispatchBatch<S> {
-        let step = self.store.step_at(at_ms, &input);
+        self.apply_with(input, at_ms, S::reduce)
+    }
+
+    /// A permanently stopped owner has no live executor for these tasks.
+    /// Retain draining obligations until their actual cleanup is acknowledged.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn retire_tasks(&mut self) {
+        self.store.tasks.active.clear();
+        self.store.expected.clear();
+    }
+
+    pub(crate) fn apply_with(
+        &mut self,
+        input: Input<S::Intent, S::Reply>,
+        at_ms: u64,
+        reduce: impl FnOnce(&mut S, &Input<S::Intent, S::Reply>, &mut crate::Context<S::Work, S::Fact>),
+    ) -> DispatchBatch<S> {
+        let step = self.store.step_with(at_ms, &input, reduce);
         let mut changed = false;
         let mut metrics = Vec::new();
         if step.admission == Admission::Applied {

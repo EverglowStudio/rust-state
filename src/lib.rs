@@ -381,6 +381,15 @@ impl<S: Feature> Store<S> {
         time_ms: u64,
         input: &Input<S::Intent, S::Reply>,
     ) -> Step<S::Work, S::Fact> {
+        self.step_with(time_ms, input, S::reduce)
+    }
+
+    fn step_with(
+        &mut self,
+        time_ms: u64,
+        input: &Input<S::Intent, S::Reply>,
+        reduce: impl FnOnce(&mut S, &Input<S::Intent, S::Reply>, &mut Context<S::Work, S::Fact>),
+    ) -> Step<S::Work, S::Fact> {
         self.seq = self.seq.checked_add(1).expect("input sequence exhausted");
         let admission = match input {
             _ if time_ms < self.time_ms => Admission::TimeWentBack,
@@ -412,7 +421,8 @@ impl<S: Feature> Store<S> {
         };
         if admission == Admission::Applied {
             self.time_ms = time_ms;
-            self.state.reduce(
+            reduce(
+                &mut self.state,
                 input,
                 &mut Context {
                     tasks: &mut self.tasks,
