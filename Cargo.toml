@@ -35,3 +35,19 @@ tokio.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[[example]]
+name = "host_lease"
+required-features = ["runtime"]
+
+[[example]]
+name = "shared_request"
+required-features = ["runtime"]
+
+[[example]]
+name = "serial_write"
+required-features = ["runtime"]
+
+[[example]]
+name = "lagging_reader"
+required-features = ["runtime"]
