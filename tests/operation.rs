@@ -1,7 +1,8 @@
 use futures_util::FutureExt;
 use rust_state::{
-    Admission, Batch, Context, Effect, Feature, Input, Metrics, Mismatch, OperationError, Recorder,
-    Step, Store, TaskId, TransitionOf, run_operation,
+    Admission, Batch, Effect, Input, Metrics, Mismatch, Operation, OperationContext,
+    OperationError, OperationStep, Recorder, Serial, Step, Store, TaskId, TransitionOf,
+    run_operation,
 };
 use std::{error::Error, num::NonZeroUsize};
 use tokio::sync::oneshot;
@@ -10,9 +11,6 @@ use tokio::sync::oneshot;
 enum Intent {
     Start,
     Idle,
-    Parallel,
-    Cancel,
-    Premature,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,7 +33,7 @@ enum Transfer {
     Done(bool),
 }
 
-impl Feature for Transfer {
+impl Operation for Transfer {
     type ExpectedReply = ();
     fn expected(_: &Self::Work) {}
     const SCHEMA: &'static str = "transfer/v1";
@@ -43,15 +41,8 @@ impl Feature for Transfer {
     type Work = Work;
     type Reply = Reply;
     type Fact = ();
-    type View = Option<bool>;
+    type Output = bool;
     type Metric = &'static str;
-
-    fn view(&self) -> Self::View {
-        match self {
-            Self::Done(found) => Some(*found),
-            _ => None,
-        }
-    }
 
     fn accepts(&self, _: TaskId, _: &Self::ExpectedReply, reply: &Reply) -> bool {
         matches!(
@@ -60,36 +51,32 @@ impl Feature for Transfer {
         )
     }
 
-    fn reduce(&mut self, input: &Input<Intent, Reply>, cx: &mut Context<Work, ()>) {
-        *self = match *input {
-            Input::Send(Intent::Idle) => Self::Ready,
-            Input::Send(Intent::Premature) => {
-                cx.run(Work::Write);
-                Self::Done(true)
-            }
-            Input::Send(intent) => {
-                let id = cx.run(Work::Write);
-                match intent {
-                    Intent::Parallel => {
-                        cx.run(Work::Write);
-                    }
-                    Intent::Cancel => cx.cancel(id),
-                    _ => {}
-                }
-                Self::Writing
+    fn reduce(
+        &mut self,
+        input: &Input<Intent, Reply>,
+        _: &mut OperationContext<()>,
+    ) -> OperationStep<Work, bool> {
+        match *input {
+            Input::Send(Intent::Idle) => OperationStep::Finish(false),
+            Input::Send(Intent::Start) => {
+                *self = Self::Writing;
+                OperationStep::Continue(Work::Write)
             }
             Input::Receive {
                 reply: Reply::Saved(key),
                 ..
             } => {
-                cx.run(Work::Read(key));
-                Self::Reading
+                *self = Self::Reading;
+                OperationStep::Continue(Work::Read(key))
             }
             Input::Receive {
                 reply: Reply::Found(found),
                 ..
-            } => Self::Done(found),
-        };
+            } => {
+                *self = Self::Done(found);
+                OperationStep::Finish(found)
+            }
+        }
     }
 
     fn metrics(&self, _: &Input<Intent, Reply>, _: &Step<Work, ()>) -> Vec<Self::Metric> {
@@ -102,12 +89,12 @@ impl Feature for Transfer {
     }
 }
 
-fn record() -> Recorder<Transfer> {
-    Recorder::new(Transfer::Ready, NonZeroUsize::new(3).unwrap())
+fn record() -> Recorder<Serial<Transfer>> {
+    Recorder::new(Serial::new(Transfer::Ready), NonZeroUsize::new(3).unwrap())
 }
 
 async fn submit(
-    dispatch: impl FnMut(Input<Intent, Reply>) -> TransitionOf<Transfer> + Send,
+    mut dispatch: impl FnMut(Input<Intent, Reply>) -> TransitionOf<Serial<Transfer>> + Send,
     calls: &mut Vec<Work>,
     sink: &mut Metrics<&'static str>,
 ) {
@@ -126,8 +113,8 @@ async fn submit(
         result: None,
     };
     let operation = run_operation(
+        Transfer::Ready,
         Intent::Start,
-        dispatch,
         &mut driver,
         |io, work| async move {
             io.calls.push(work);
@@ -144,8 +131,14 @@ async fn submit(
             };
             Ok((io, reply))
         },
-        |events| {
-            sink.extend(events);
+        || (0, Some(())),
+        |_, _| Ok(()),
+        |_, batch, _| {
+            let tx = dispatch(batch.input.clone());
+            assert_eq!(tx.step, batch.step);
+            assert_eq!(tx.view, batch.view);
+            assert_eq!(tx.metrics, batch.metrics);
+            sink.extend(batch.metrics.clone());
             Ok::<_, ()>(())
         },
     );
@@ -165,7 +158,7 @@ fn live_and_qa_drive_actual_replies_and_collect_every_step_once() {
     let mut calls = Vec::new();
     let mut sink = Metrics::new(NonZeroUsize::new(4).unwrap());
     sink.set_enabled(true);
-    let mut store = Store::new(Transfer::Ready);
+    let mut store = Store::new(Serial::new(Transfer::Ready));
     require_send(submit(|input| store.dispatch(input), &mut calls, &mut sink));
     assert_eq!(calls, [Work::Write, Work::Read(42)]);
     assert!(store.pending().is_empty());
@@ -205,8 +198,8 @@ fn dropping_the_waiter_cancels_the_current_read_after_the_write() {
     let (release, wait) = oneshot::channel::<()>();
     let mut writes = 0;
     let operation = run_operation(
+        Transfer::Ready,
         Intent::Start,
-        |input| recorder.dispatch(input),
         (wait, &mut writes),
         |(mut wait, writes), work| async move {
             let reply = match work {
@@ -222,8 +215,12 @@ fn dropping_the_waiter_cancels_the_current_read_after_the_write() {
             };
             Ok(((wait, writes), reply))
         },
-        |batch| {
-            events.extend(batch);
+        || (0, Some(())),
+        |_, _| Ok(()),
+        |_, batch, _| {
+            let tx = recorder.dispatch(batch.input.clone());
+            assert_eq!(tx.step, batch.step);
+            events.extend(batch.metrics.clone());
             Ok::<_, ()>(())
         },
     );
@@ -233,84 +230,176 @@ fn dropping_the_waiter_cancels_the_current_read_after_the_write() {
     assert_eq!(events, ["started", "saved", "reading"]);
     let tape = recorder.finish();
     assert_eq!(tape.replay().unwrap_err().mismatch, Mismatch::Unfinished(2));
-    assert_eq!(tape.replay_prefix(&[2], &[]).unwrap(), Transfer::Reading);
+    assert_eq!(
+        tape.replay_prefix(&[2], &[]).unwrap().state,
+        Transfer::Reading
+    );
     assert_eq!(writes, 1);
 }
 
 #[test]
 fn a_guard_can_stop_the_next_task_or_reject_an_empty_batch() {
     for intent in [Intent::Start, Intent::Idle] {
-        let mut store = Store::new(Transfer::Ready);
         let mut calls = Vec::new();
+        let mut published = Vec::new();
         let result = run_operation(
+            Transfer::Ready,
             intent,
-            |input| store.dispatch(input),
             &mut calls,
             |calls, work| async move {
                 calls.push(work);
                 Ok((calls, Reply::Saved(7)))
             },
-            |batch| {
-                if batch == ["started"] {
+            || (0, Some(())),
+            |state, _| {
+                if *state == Transfer::Writing {
                     Ok(())
                 } else {
                     Err("expired")
                 }
             },
+            |_, batch, _| {
+                published.extend_from_slice(&batch.metrics);
+                Ok(())
+            },
         )
         .now_or_never();
         assert_eq!(result, Some(Err(OperationError::Aborted("expired"))));
         assert_eq!(calls.len(), usize::from(intent == Intent::Start));
+        assert_eq!(
+            published,
+            if intent == Intent::Start {
+                vec!["started"]
+            } else {
+                vec![]
+            }
+        );
     }
 }
 
 #[test]
 fn driver_errors_and_invalid_replies_are_not_successes() {
-    let mut store = Store::new(Transfer::Ready);
     let result = run_operation(
+        Transfer::Ready,
         Intent::Start,
-        |input| store.dispatch(input),
         (),
         |(), _| async { Err(std::io::Error::other("private detail")) },
-        |_| Ok(()),
+        || (0, None::<()>),
+        |_, _| Ok(()),
+        |_, _, _| Ok(()),
     )
     .now_or_never();
     let error = result.unwrap().unwrap_err();
     assert_eq!(error.source().unwrap().to_string(), "private detail");
     assert!(!format!("{error} {error:?}").contains("private detail"));
-    let mut store = Store::new(Transfer::Ready);
+    let mut events = Vec::new();
     let result = run_operation(
+        Transfer::Ready,
         Intent::Start,
-        |input| store.dispatch(input),
         (),
         |(), _| async { Ok(((), Reply::Found(true))) },
-        |_| Ok::<_, ()>(()),
+        || (0, Some(())),
+        |_, _| Ok::<_, ()>(()),
+        |_, batch, _| {
+            events.extend_from_slice(&batch.metrics);
+            Ok(())
+        },
     )
     .now_or_never();
     assert_eq!(
         result,
         Some(Err(OperationError::Rejected(Admission::InvalidReply)))
     );
-    assert_eq!(store.pending().len(), 1);
+    assert_eq!(events, ["started"]);
 }
 
 #[test]
-fn malformed_serial_steps_never_start_the_driver() {
-    for (intent, error) in [
-        (Intent::Idle, OperationError::Unfinished),
-        (Intent::Parallel, OperationError::InvalidEffects),
-        (Intent::Cancel, OperationError::InvalidEffects),
-        (Intent::Premature, OperationError::InvalidEffects),
-    ] {
-        let mut store = Store::new(Transfer::Ready);
-        let result = run_operation(
-            intent,
-            |input| store.dispatch(input),
+fn pure_adapter_cannot_start_a_second_write_with_one_pending() {
+    let mut store = Store::new(Serial::new(Transfer::Ready));
+    let _ = store.send(Intent::Start);
+    let busy = store.send(Intent::Start);
+    assert!(busy.step.effects.is_empty() && busy.metrics.is_empty());
+    assert_eq!(store.pending().len(), 1);
+    assert_eq!(
+        store.receive(1, Reply::Found(true)).step.admission,
+        Admission::InvalidReply
+    );
+    let _ = store.receive(1, Reply::Saved(9));
+    assert_eq!(store.receive(2, Reply::Found(false)).view, Some(false));
+    assert!(store.pending().is_empty());
+}
+
+#[test]
+fn invalid_reply_or_clock_retires_owned_evidence_before_the_caller_continues() {
+    use std::{cell::Cell, rc::Rc};
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Evidence(Rc<Cell<u8>>);
+    impl Drop for Evidence {
+        fn drop(&mut self) {
+            // Destructors may start another operation. There is no writer lock
+            // or borrowed caller store around this release.
+            let nested = run_operation(
+                Transfer::Ready,
+                Intent::Idle,
+                (),
+                |(), _| async { panic!("immediate refusal started I/O") },
+                || (0, None::<()>),
+                |_, _| Ok::<_, ()>(()),
+                |_, _, _| Ok(()),
+            );
+            assert_eq!(nested.now_or_never(), Some(Ok((false, ()))));
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    struct Lease(Rc<Cell<u8>>);
+    // Neither the live work nor the owner is Clone or Sync.
+    struct Live(Rc<Cell<u8>>);
+    impl Operation for Lease {
+        type Intent = ();
+        type Reply = ();
+        type Work = Live;
+        type Fact = ();
+        type Metric = ();
+        type ExpectedReply = Evidence;
+        type Output = ();
+        const SCHEMA: &'static str = "reentrant/v1";
+        fn expected(work: &Live) -> Evidence {
+            Evidence(work.0.clone())
+        }
+        fn accepts(&self, _: TaskId, _: &Evidence, _: &()) -> bool {
+            false
+        }
+        fn reduce(
+            &mut self,
+            input: &Input<(), ()>,
+            _: &mut OperationContext<()>,
+        ) -> OperationStep<Live, ()> {
+            assert!(matches!(input, Input::Send(())));
+            OperationStep::Continue(Live(self.0.clone()))
+        }
+    }
+    for (reply_time, rejection) in [(9, Admission::TimeWentBack), (10, Admission::InvalidReply)] {
+        let drops = Rc::new(Cell::new(0));
+        let mut times = [10, reply_time].into_iter();
+        let mut commits = Vec::new();
+        let attempt = run_operation(
+            Lease(drops.clone()),
             (),
-            |(), _| async { panic!("unexpected work") },
-            |_| Ok::<_, ()>(()),
-        )
-        .now_or_never();
-        assert_eq!(result, Some(Err(error)));
+            (),
+            |(), _| async { Ok::<_, ()>(((), ())) },
+            || (times.next().unwrap(), Some(())),
+            |_, _| Ok(()),
+            |_, batch, _| {
+                commits.push(batch.step.seq);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            attempt.now_or_never(),
+            Some(Err(OperationError::Rejected(rejection)))
+        );
+        assert_eq!(commits, [1]);
+        assert_eq!(drops.get(), 1);
+        assert_eq!(Rc::strong_count(&drops), 1);
     }
 }

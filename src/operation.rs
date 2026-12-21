@@ -1,4 +1,4 @@
-use crate::{Admission, Effect, Input, Transition};
+use crate::{Admission, Context, DispatchBatch, Effect, Feature, Hub, Input, Step, TaskId};
 use std::{error::Error, fmt};
 
 /// A driver or guard can abort with its original error. Protocol failures do
@@ -7,10 +7,6 @@ use std::{error::Error, fmt};
 pub enum OperationError<E> {
     Aborted(E),
     Rejected(Admission),
-    /// Cancellation, parallel work, or a result with more work attached.
-    InvalidEffects,
-    /// Neither a terminal result nor a next task.
-    Unfinished,
 }
 
 impl<E> fmt::Display for OperationError<E> {
@@ -18,8 +14,6 @@ impl<E> fmt::Display for OperationError<E> {
         match self {
             Self::Aborted(_) => f.write_str("operation aborted by driver or guard"),
             Self::Rejected(reason) => write!(f, "operation input rejected ({reason:?})"),
-            Self::InvalidEffects => f.write_str("invalid effects for a serial operation"),
-            Self::Unfinished => f.write_str("operation stopped without a result"),
         }
     }
 }
@@ -39,49 +33,188 @@ impl<E: Error + 'static> Error for OperationError<E> {
     }
 }
 
-/// Drive a single intent to a terminal `Some(result)` view on the caller's executor.
+/// The complete control flow of one serial step. A business rejection is a
+/// terminal output, not a driver failure.
 ///
-/// Pass `|input| store.dispatch(input)` over a fresh [`Store`](crate::Store) or
-/// [`Recorder`](crate::Recorder). Each nonterminal step must start exactly one task.
-/// A terminal step has no effects. Cancellation, parallel work and any effect
-/// alongside a result return [`OperationError::InvalidEffects`].
+/// ```compile_fail
+/// use rust_state::OperationStep;
+/// fn parallel() -> OperationStep<u32, ()> {
+///     [OperationStep::Continue(1), OperationStep::Continue(2)]
+/// }
+/// ```
+pub enum OperationStep<W, T> {
+    Continue(W),
+    Finish(T),
+}
+
+/// Serial rules can record facts but cannot schedule or cancel tasks directly.
+pub struct OperationContext<'a, F> {
+    time_ms: u64,
+    facts: &'a mut Vec<F>,
+}
+
+impl<F> OperationContext<'_, F> {
+    pub fn now_ms(&self) -> u64 {
+        self.time_ms
+    }
+    pub fn fact(&mut self, fact: F) {
+        self.facts.push(fact);
+    }
+}
+
+/// A deterministic recipe for one intent and its sequence of one-shot replies.
+/// Use [`Serial`] to run the same rules with a Store, Hub, TestStore or Recorder.
+pub trait Operation: Sized {
+    const SCHEMA: &'static str;
+    type Intent;
+    type Reply;
+    type Work;
+    type Fact;
+    type Metric;
+    type Output: Clone + PartialEq;
+    type ExpectedReply: Clone + fmt::Debug + Eq;
+
+    fn expected(work: &Self::Work) -> Self::ExpectedReply;
+    fn accepts(&self, id: TaskId, expected: &Self::ExpectedReply, reply: &Self::Reply) -> bool;
+    fn reduce(
+        &mut self,
+        input: &Input<Self::Intent, Self::Reply>,
+        cx: &mut OperationContext<Self::Fact>,
+    ) -> OperationStep<Self::Work, Self::Output>;
+
+    fn metrics(
+        &self,
+        _input: &Input<Self::Intent, Self::Reply>,
+        _step: &Step<Self::Work, Self::Fact>,
+    ) -> Vec<Self::Metric> {
+        Vec::new()
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
+}
+
+/// Pure adapter. Extra starts while waiting are ignored. A new start after
+/// completion retains domain state and clears the previous result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(
+        deny_unknown_fields,
+        bound(
+            serialize = "O: serde::Serialize, O::Output: serde::Serialize",
+            deserialize = "O: serde::Deserialize<'de>, O::Output: serde::Deserialize<'de>"
+        )
+    )
+)]
+pub struct Serial<O: Operation> {
+    pub state: O,
+    pub result: Option<O::Output>,
+}
+
+impl<O: Operation> Serial<O> {
+    pub fn new(state: O) -> Self {
+        Self {
+            state,
+            result: None,
+        }
+    }
+}
+
+impl<O: Operation> Feature for Serial<O> {
+    const SCHEMA: &'static str = O::SCHEMA;
+    type Intent = O::Intent;
+    type Reply = O::Reply;
+    type Work = O::Work;
+    type Fact = O::Fact;
+    type Metric = O::Metric;
+    type View = Option<O::Output>;
+    type ExpectedReply = O::ExpectedReply;
+
+    fn expected(work: &O::Work) -> O::ExpectedReply {
+        O::expected(work)
+    }
+    fn accepts(&self, id: TaskId, expected: &O::ExpectedReply, reply: &O::Reply) -> bool {
+        self.state.accepts(id, expected, reply)
+    }
+    fn view(&self) -> Self::View {
+        self.result.clone()
+    }
+    fn check(&self) -> Result<(), &'static str> {
+        self.state.check()
+    }
+    fn metrics(
+        &self,
+        input: &Input<O::Intent, O::Reply>,
+        step: &Step<O::Work, O::Fact>,
+    ) -> Vec<O::Metric> {
+        if step.effects.is_empty() && self.result.is_none() {
+            return Vec::new();
+        }
+        self.state.metrics(input, step)
+    }
+    fn reduce(&mut self, input: &Input<O::Intent, O::Reply>, cx: &mut Context<O::Work, O::Fact>) {
+        if !cx.tasks.active.is_empty() {
+            return;
+        }
+        let mut out = OperationContext {
+            time_ms: cx.now_ms(),
+            facts: &mut cx.step.facts,
+        };
+        self.result = match self.state.reduce(input, &mut out) {
+            OperationStep::Continue(work) => {
+                cx.run(work);
+                None
+            }
+            OperationStep::Finish(result) => Some(result),
+        };
+    }
+}
+
+/// Own a fresh, private Hub for the entire lifetime of a single operation.
+/// Sample logical time and optional metrics consent immediately before reduction.
+/// Every applied step, including the last, must pass the synchronous guard before
+/// publication. The commit hook receives the same permit and can revalidate it
+/// atomically with publication. Neither hook can replace a transition.
 ///
-/// `io` can be owned request data, a mutable reference, or `()`. The driver
-/// returns `Ok((io, reply))`. Only the reply goes to the store. This lets the
-/// driver carry private resources across awaits without cloning or recording them.
-///
-/// `guard_step` runs synchronously after every applied input, including terminal
-/// steps and steps with no metrics. Check that the operation is still authorized
-/// before collecting events. An error aborts before the next task or the result.
-/// Expected business failures belong in a valid reply and can lead to a result.
-/// Dropping this future drops the active driver future and cannot undo completed I/O.
-pub async fn run_operation<I, R, W, F, T, M, E, D, Fut>(
-    intent: I,
-    mut dispatch: impl FnMut(Input<I, R>) -> Transition<I, R, W, F, Option<T>, M>,
+/// `io` stays with the driver across awaits. No Clone, Sync or serialization
+/// bound applies to it or to live work. Rejection, abort and cancellation drop
+/// the entire task owner. A lost write receipt still requires reconciliation by
+/// the original command ID. No operation is automatically retried.
+pub async fn run_operation<O: Operation, E, D, Fut, P>(
+    operation: O,
+    intent: O::Intent,
     mut io: D,
-    mut drive: impl FnMut(D, W) -> Fut,
-    mut guard_step: impl FnMut(Vec<M>) -> Result<(), E>,
-) -> Result<(T, D), OperationError<E>>
+    mut drive: impl FnMut(D, O::Work) -> Fut,
+    mut sample: impl FnMut() -> (u64, Option<P>),
+    mut guard: impl FnMut(&O, &Input<O::Intent, O::Reply>) -> Result<(), E>,
+    mut commit: impl FnMut(&O, &DispatchBatch<Serial<O>>, Option<P>) -> Result<(), E>,
+) -> Result<(O::Output, D), OperationError<E>>
 where
-    Fut: Future<Output = Result<(D, R), E>>,
+    Fut: Future<Output = Result<(D, O::Reply), E>>,
 {
+    let mut hub = Hub::new(Serial::new(operation));
     let mut input = Input::Send(intent);
     loop {
-        let tx = dispatch(input);
-        if tx.step.admission != Admission::Applied {
-            return Err(OperationError::Rejected(tx.step.admission));
+        let (now, permit) = sample();
+        hub.enable_metrics(permit.is_some());
+        let batch = hub.apply(input, now);
+        if batch.step.admission != Admission::Applied {
+            return Err(OperationError::Rejected(batch.step.admission));
         }
-        guard_step(tx.metrics).map_err(OperationError::Aborted)?;
-        let mut effects = tx.step.effects.into_iter();
-        match (tx.view, effects.next(), effects.next()) {
-            (Some(result), None, None) => return Ok((result, io)),
-            (None, None, None) => return Err(OperationError::Unfinished),
-            (None, Some(Effect::Run { id, work }), None) => {
-                let (next, reply) = drive(io, work).await.map_err(OperationError::Aborted)?;
-                io = next;
-                input = Input::Receive { id, reply };
-            }
-            _ => return Err(OperationError::InvalidEffects),
+        let state = &hub.state().state;
+        guard(state, &batch.input).map_err(OperationError::Aborted)?;
+        commit(state, &batch, permit).map_err(OperationError::Aborted)?;
+        if let Some(result) = batch.view {
+            return Ok((result, io));
         }
+        let Some(Effect::Run { id, work }) = batch.step.effects.into_iter().next() else {
+            unreachable!("Serial always issues exactly one run for Continue")
+        };
+        let (next, reply) = drive(io, work).await.map_err(OperationError::Aborted)?;
+        io = next;
+        input = Input::Receive { id, reply };
     }
 }

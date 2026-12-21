@@ -71,13 +71,13 @@ flowchart LR
 | 需求 | 入口 | 何时算完成 |
 | --- | --- | --- |
 | 同步决策或已有外部执行器 | `Store::send / receive` | 本次转换已经产生，可读取有序命令、事实和投影 |
-| 单次保存、读取核验等串行工作 | [run_operation](../src/operation.rs) | 所有工作已经回包，最后一个转换给出 `Some(result)` 且不再发工作 |
+| 单次保存、读取核验等串行工作 | [run_operation](../src/operation.rs) | 所有工作已经回包，最后一步返回 `Finish(result)` 并通过授权检查 |
 | 多人等同一项工作 | [Calls](../src/runtime/in_flight.rs) | 首次完成或最后一人退出时，业务向原来的 Store 提交一次终态 |
 | 搜索等可以反复操作的会话 | `Engine::dispatch / updates` | dispatch 返回表示意图已处理，结果通过快照流到达 |
 
-[运行单次操作示例](../demo/examples/operation.rs)时，参数依次是发起意图、分派函数、调用内的 I/O 资源、处理工作的异步闭包、每步检查调用是否仍有效并收集指标的闭包。每个接纳步骤都调用一次，包括没有产生指标的步骤。生产分派到 Store，合成 QA 可替换为 Recorder。处理每个工作时将资源连同回复一同交回，框架只把回复分派给内核。可直接传入带所有权的资源或传入可变引用。附件等大对象不必复制或进入可录制的状态。普通业务失败使用 Reply 推进状态机，执行环境已无法继续时才从驱动或每步守卫返回错误。调用者取消等待不会撤销已提交的外部事务。
+[运行单次操作示例](../demo/examples/operation.rs)时，依次传入业务规则初始值、意图、私有 I/O 资源、异步驱动、时钟与指标许可采样、同步授权检查和提交回调。授权检查覆盖所有接纳步骤，包括终态和没有指标的步骤。提交回调只读访问本次决策，合成 QA 可把同一输入交给独立 Recorder 核对轨迹。处理每个工作时将资源连同回复一同交回，框架只把回复分派给内核。可直接传入带所有权的资源或传入可变引用。附件等大对象不必复制或进入可录制的状态。普通业务失败使用 Reply 推进状态机，执行环境已无法继续时才从驱动或每步守卫返回错误。调用者取消等待不会撤销已提交的外部事务。
 
-串行操作的中间步骤必须只有一个 `Run` 和空结果，终态必须给出 `Some(result)` 且没有效果。取消、并发任务或终态同时派发工作会返回 `OperationError::InvalidEffects`。需要替换工作或长期订阅时可用 Store 或 Engine。
+串行规则实现 `Operation`，每步只能返回 `Continue(work)` 或 `Finish(result)`。`Serial::new` 让纯规则可用于 Store、Hub 和 TestStore。运行时由 `run_operation` 独占私有 Hub，每步先校验回复，再检查授权，最后才允许发布。非法回复、驱动中断或调用者撤回会释放整个操作，已执行的写入需按原命令号核对。需要替换工作或长期订阅时可用 Store 或 Engine。
 
 [查询用例](../tests/lookup.rs)用 `cx.run_latest(&mut self.pending, work)` 先取消旧工作，再登记新工作。清空查询时调用 `cx.cancel_slot(&mut self.pending)`，重复清空不会再次取消。处理完成回复时由 Feature 把 `pending` 置为 `None`。独立工作分别持有自己的槽，任务号只能交回所属 Store。
 

@@ -21,7 +21,9 @@ pub use list::{Change, Delta, ListSegment, ListUpdate, RevisionError};
 #[cfg(feature = "runtime")]
 pub use metrics::RuntimeCounters;
 pub use metrics::{Batch, MetricPermit, Metrics, SharedMetrics};
-pub use operation::{OperationError, run_operation};
+pub use operation::{
+    Operation, OperationContext, OperationError, OperationStep, Serial, run_operation,
+};
 #[cfg(feature = "qa")]
 pub use replay::qa::{QaLimits, QaMode, QaRecorder, QaTape};
 pub use replay::{Divergence, InputKind, Mismatch, Recorder, Recording, Tape, TraceStep};

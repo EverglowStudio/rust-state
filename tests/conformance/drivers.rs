@@ -1,8 +1,8 @@
 use super::*;
 use futures_util::{FutureExt, StreamExt};
 use rust_state::{
-    Admission, Clock, Disposition, Effect, Engine, Hub, ManualClock, OperationError, Store,
-    TaskRef, Transition, TransitionOf, run_operation,
+    Admission, Clock, Disposition, Effect, Engine, Hub, ManualClock, Operation, OperationContext,
+    OperationError, OperationStep, Store, TaskRef, Transition, TransitionOf, run_operation,
 };
 use std::{
     num::NonZeroUsize,
@@ -11,6 +11,49 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+
+#[derive(Default)]
+struct SerialRequest(u64);
+
+impl Operation for SerialRequest {
+    const SCHEMA: &'static str = "conformance/serial/v1";
+    type Intent = Intent;
+    type Reply = Reply;
+    type ExpectedReply = u8;
+    type Work = u8;
+    type Output = bool;
+    type Fact = Fact;
+    type Metric = bool;
+    fn expected(key: &u8) -> u8 {
+        *key
+    }
+    fn accepts(&self, _: TaskId, key: &u8, reply: &Reply) -> bool {
+        reply.key == *key
+    }
+    fn metrics(&self, input: &Input<Intent, Reply>, _: &Step<u8, Fact>) -> Vec<bool> {
+        match input {
+            Input::Receive { reply, .. } => vec![reply.accepted],
+            _ => vec![],
+        }
+    }
+    fn reduce(
+        &mut self,
+        input: &Input<Intent, Reply>,
+        cx: &mut OperationContext<Fact>,
+    ) -> OperationStep<u8, bool> {
+        match *input {
+            Input::Send(Intent::Start(key)) => {
+                self.0 = cx.now_ms();
+                OperationStep::Continue(key)
+            }
+            Input::Send(_) => OperationStep::Finish(false),
+            Input::Receive { reply, .. } => {
+                cx.fact(Fact::Completed(cx.now_ms() - self.0));
+                OperationStep::Finish(reply.accepted)
+            }
+        }
+    }
+}
 
 const START: Input<Intent, Reply> = Input::Send(Intent::Start(7));
 
@@ -118,24 +161,27 @@ async fn same_two_steps_through_every_driver() {
         assert!(tape.transitions().eq(expected.iter()));
         tape.verify().unwrap();
 
-        let mut serial = Store::new(Request::default());
         let mut times = [10, 14].into_iter();
         let mut trace = Vec::new();
         let mut guarded = Vec::new();
         let outcome = run_operation(
+            SerialRequest::default(),
             Intent::Start(7),
-            |input| {
-                let tx = serial.dispatch_at(times.next().unwrap(), input);
-                trace.push(tx.clone());
-                tx
-            },
             (),
             |(), key| async move {
                 assert_eq!(key, 7);
                 Ok::<_, ()>(((), result))
             },
-            |metrics| {
-                guarded.push(metrics);
+            || (times.next().unwrap(), Some(())),
+            |_, _| Ok(()),
+            |_, batch, _| {
+                trace.push(Transition {
+                    input: batch.input.clone(),
+                    step: batch.step.clone(),
+                    view: batch.view,
+                    metrics: batch.metrics.clone(),
+                });
+                guarded.push(batch.metrics.clone());
                 Ok(())
             },
         )
@@ -330,76 +376,76 @@ fn serial_guard_blocks_io_or_result_and_mismatched_reply_never_reaches_the_guard
     ] {
         let starts = Cell::new(0);
         let mut guards = 0;
-        let mut store = Store::new(Request::default());
+        let mut committed = Vec::new();
         let attempt = run_operation(
+            SerialRequest::default(),
             Intent::Start(7),
-            |input| store.dispatch(input),
             (),
             |(), key| {
                 starts.set(starts.get() + 1);
                 assert_eq!(key, 7);
                 async move { Ok(((), reply)) }
             },
-            |metrics| {
+            || (0, Some(())),
+            |_, _| {
                 guards += 1;
-                assert_eq!(metrics, if guards == 1 { vec![] } else { vec![true] });
                 if guards == revoke_after {
                     Err("revoked")
                 } else {
                     Ok(())
                 }
             },
+            |_, batch, _| {
+                committed.push(batch.metrics.clone());
+                Ok(())
+            },
         );
         assert_eq!(attempt.now_or_never(), Some(Err(error)));
         assert_eq!(starts.get(), expected_starts);
         assert_eq!(guards, expected_guards);
-        assert_eq!(store.state().completions, u32::from(revoke_after == 2));
+        assert_eq!(committed, vec![Vec::<bool>::new(); expected_starts]);
     }
 }
 
 #[test]
 fn serial_interruption_drops_private_io_without_fabricating_a_completion() {
     let (tx, rx) = tokio::sync::oneshot::channel::<Reply>();
-    let mut store = Store::new(Request::default());
+    let mut commits = Vec::new();
     let mut attempt = Box::pin(run_operation(
+        SerialRequest::default(),
         Intent::Start(7),
-        |input| store.dispatch(input),
         rx,
         |mut receiver, _| async move {
             let reply = (&mut receiver).await.unwrap();
             Ok::<_, ()>((receiver, reply))
         },
-        |_| Ok(()),
+        || (0, None::<()>),
+        |_, _| Ok(()),
+        |_, batch, _| {
+            commits.push(batch.view);
+            Ok(())
+        },
     ));
     assert!(attempt.as_mut().now_or_never().is_none());
     assert!(!tx.is_closed());
     drop(attempt);
     assert!(tx.is_closed());
-    assert_eq!(store.state().completions, 0);
-    // The serial runner borrowed this store. Its owner must discard it or
-    // explicitly withdraw the pending ID before reuse.
-    assert_eq!(
-        store.send(Intent::Withdraw(1)).step.effects,
-        [Effect::Cancel { id: 1 }]
-    );
-    assert_eq!(store.receive(1, GOOD).step.admission, Admission::Stale);
-    assert!(store.pending().is_empty());
+    assert_eq!(commits, [None]);
 }
 
 #[test]
-fn serial_operation_refuses_parallel_or_missing_work_before_starting_io() {
-    for (intent, expected) in [
-        (Intent::Fanout, OperationError::InvalidEffects),
-        (Intent::Deny, OperationError::Unfinished),
-    ] {
-        let mut store = Store::new(Request::default());
-        let attempt = run_operation(
-            intent,
-            |input| store.dispatch(input),
-            (),
-            |(), _| async { panic!("invalid effect shape started I/O") },
-            |_| Ok::<_, ()>(()),
-        );
-        assert_eq!(attempt.now_or_never(), Some(Err(expected)));
-    }
+fn serial_denial_finishes_without_scheduling_work() {
+    let attempt = run_operation(
+        SerialRequest::default(),
+        Intent::Deny,
+        (),
+        |(), _| async { panic!("denial started I/O") },
+        || (0, None::<()>),
+        |_, _| Ok::<_, ()>(()),
+        |_, batch, _| {
+            assert!(batch.step.effects.is_empty());
+            Ok(())
+        },
+    );
+    assert_eq!(attempt.now_or_never(), Some(Ok((false, ()))));
 }

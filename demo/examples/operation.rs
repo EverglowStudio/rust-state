@@ -1,5 +1,8 @@
 //! One save, one read-back and a replay. The bytes never enter the state machine.
-use rust_state::{Context, Feature, Input, Metrics, Recorder, Step, run_operation};
+use rust_state::{
+    Input, Metrics, Operation, OperationContext, OperationStep, Recorder, Serial, Step,
+    run_operation,
+};
 use std::{convert::Infallible, num::NonZeroUsize};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,7 +26,7 @@ enum Event {
     Failed,
 }
 
-impl Feature for Save {
+impl Operation for Save {
     type ExpectedReply = ();
     fn expected(_: &Self::Work) {}
     fn accepts(&self, _: u64, _: &(), _: &Self::Reply) -> bool {
@@ -35,25 +38,22 @@ impl Feature for Save {
     type Reply = bool;
     type Fact = Event;
     type Metric = Event;
-    type View = Option<bool>;
+    type Output = bool;
 
-    fn view(&self) -> Option<bool> {
-        match self {
-            Self::Finished(ok) => Some(*ok),
-            _ => None,
-        }
-    }
-
-    fn reduce(&mut self, input: &Input<(), bool>, cx: &mut Context<Work, Event>) {
+    fn reduce(
+        &mut self,
+        input: &Input<(), bool>,
+        cx: &mut OperationContext<Event>,
+    ) -> OperationStep<Work, bool> {
         match (&*self, input) {
             (Self::Ready, Input::Send(())) => {
                 cx.fact(Event::Started);
-                cx.run(Work::Write);
                 *self = Self::Writing;
+                OperationStep::Continue(Work::Write)
             }
             (Self::Writing, Input::Receive { reply: true, .. }) => {
-                cx.run(Work::Check);
                 *self = Self::Checking;
+                OperationStep::Continue(Work::Check)
             }
             (Self::Writing | Self::Checking, Input::Receive { reply, .. }) => {
                 cx.fact(if *reply {
@@ -62,6 +62,7 @@ impl Feature for Save {
                     Event::Failed
                 });
                 *self = Self::Finished(*reply);
+                OperationStep::Finish(*reply)
             }
             _ => unreachable!("a single operation has one start and one reply per task"),
         }
@@ -75,13 +76,13 @@ impl Feature for Save {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let limit = NonZeroUsize::new(3).unwrap();
-    let mut qa = Recorder::new(Save::Ready, limit);
+    let mut qa = Recorder::new(Serial::new(Save::Ready), limit);
     let mut sink = Metrics::new(limit);
     sink.set_enabled(true);
     let mut guarded_steps = 0;
     let (verified, stored) = run_operation(
+        Save::Ready,
         (),
-        |input| qa.dispatch(input),
         Vec::new(),
         |mut stored, work| async move {
             let bytes = b"synthetic local draft";
@@ -94,10 +95,18 @@ async fn main() {
             };
             Ok::<_, Infallible>((stored, ok))
         },
-        |events| {
+        || (0, Some(())),
+        |_, _| {
             // The intermediate write reply has no metrics and still reaches this guard.
             guarded_steps += 1;
-            sink.extend(events);
+            Ok(())
+        },
+        |_, batch, _| {
+            let tx = qa.dispatch(batch.input.clone());
+            assert_eq!(tx.step, batch.step);
+            assert_eq!(tx.view, batch.view);
+            assert_eq!(tx.metrics, batch.metrics);
+            sink.extend(batch.metrics.clone());
             Ok(())
         },
     )
@@ -109,7 +118,7 @@ async fn main() {
 
     drop(stored);
     let tape = qa.finish();
-    assert_eq!(tape.replay().unwrap(), Save::Finished(true));
+    assert_eq!(tape.replay().unwrap().state, Save::Finished(true));
     assert!(sink.drain().events.is_empty());
     println!(
         "verified {} steps, 2 live metrics, 0 replay metrics",
