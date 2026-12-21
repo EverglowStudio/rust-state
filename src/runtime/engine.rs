@@ -137,6 +137,45 @@ impl<S: RuntimeFeature> Drop for Writer<S> {
 }
 impl<S: RuntimeFeature> Actor for Writer<S> {}
 
+/// A request to commit an input and synchronously read its already-published
+/// projection before any later commit. Inspect only reads the current projection.
+pub enum Command<I, R> {
+    Send(I),
+    Cleanup(I),
+    Complete(TaskRef, R),
+    Inspect,
+}
+
+struct ReadCommit<S: RuntimeFeature, F> {
+    input: Option<Dispatch<S>>,
+    read: F,
+}
+
+impl<S, F, T> Message for ReadCommit<S, F>
+where
+    S: RuntimeFeature,
+    T: SendOutsideWasm + 'static,
+    F: FnOnce(Option<Decision<S::Fact>>, Vec<TaskRef>) -> T + SendOutsideWasm + 'static,
+{
+    type Reply = Result<T, ActorError>;
+}
+
+impl<S, F, T> Handler<ReadCommit<S, F>> for Writer<S>
+where
+    S: RuntimeFeature,
+    T: SendOutsideWasm + 'static,
+    F: FnOnce(Option<Decision<S::Fact>>, Vec<TaskRef>) -> T + SendOutsideWasm + 'static,
+{
+    type Future<'a> = std::future::Ready<Result<T, ActorError>>;
+    fn handle(&mut self, msg: ReadCommit<S, F>, ctx: ActorContext) -> Self::Future<'_> {
+        let decision = msg.input.map(|input| self.commit(input, &ctx)).transpose();
+        std::future::ready(decision.map(|decision| {
+            let accepted = self.host.lock().unwrap().accepted.keys().copied().collect();
+            (msg.read)(decision, accepted)
+        }))
+    }
+}
+
 enum Origin {
     Intent,
     Cleanup,
@@ -387,6 +426,10 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             events: None,
         }
     }
+    /// Reuse the initial cached view when building a boundary projection.
+    pub fn view(&self) -> &S::View {
+        self.hub.view()
+    }
     pub fn mailbox(mut self, capacity: usize) -> Self {
         self.capacity = capacity;
         self
@@ -631,6 +674,36 @@ impl<S: RuntimeFeature> Engine<S> {
         self.inbox
             .submit(Input::Receive { id: task.id, reply }, Origin::Host(task))
             .await
+    }
+    /// Run a small, synchronous adapter projection after publication. The closure
+    /// gets the decision (None on Inspect) and the same commit's receipt set.
+    /// Never use it for I/O or to call back into this engine.
+    pub async fn request<T, F>(
+        &self,
+        command: Command<S::Intent, S::Reply>,
+        read: F,
+    ) -> Result<T, ActorError>
+    where
+        T: SendOutsideWasm + 'static,
+        F: FnOnce(Option<Decision<S::Fact>>, Vec<TaskRef>) -> T + SendOutsideWasm + 'static,
+    {
+        let input = match command {
+            Command::Send(_) if self.inbox.closing.load(Ordering::Acquire) => {
+                return Err(ActorError::Closed);
+            }
+            Command::Send(intent) => Some((Input::Send(intent), Origin::Intent)),
+            Command::Cleanup(intent) => Some((Input::Send(intent), Origin::Cleanup)),
+            Command::Complete(task, reply) => {
+                Some((Input::Receive { id: task.id, reply }, Origin::Host(task)))
+            }
+            Command::Inspect => None,
+        }
+        .map(|(input, origin)| Dispatch {
+            address: self.inbox.address.clone(),
+            origin,
+            input,
+        });
+        self.inbox.address.ask(ReadCommit { input, read }).await?
     }
     pub fn pending(&self) -> Pending<S::Work>
     where

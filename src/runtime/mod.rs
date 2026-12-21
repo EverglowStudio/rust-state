@@ -20,8 +20,8 @@ use std::{
 
 pub use clock::{Clock, ManualClock, MonotonicClock};
 pub use engine::{
-    CloseHandle, CloseReport, Decision, Engine, EngineBuilder, Inbox, Publication, Published,
-    Ticket, TryDispatchError,
+    CloseHandle, CloseReport, Command, Decision, Engine, EngineBuilder, Inbox, Publication,
+    Published, Ticket, TryDispatchError,
 };
 pub use events::{Event, EventLog};
 pub use host::{Disposition, Pending, TaskRef};

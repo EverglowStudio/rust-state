@@ -105,6 +105,11 @@ impl<K: PartialEq> Scope<K> {
         if next == self.key {
             return false;
         }
+        self.restart(next, cx);
+        true
+    }
+    /// An explicit reload retires the old scope even when its key is unchanged.
+    pub fn restart<W, F>(&mut self, next: Option<K>, cx: &mut Context<W, F>) {
         for id in std::mem::take(&mut self.tasks) {
             cx.cancel(id);
         }
@@ -113,7 +118,9 @@ impl<K: PartialEq> Scope<K> {
             .generation
             .checked_add(1)
             .expect("scope generation exhausted");
-        true
+    }
+    pub fn tasks(&self) -> &BTreeSet<TaskId> {
+        &self.tasks
     }
     pub fn track(&mut self, id: TaskId) {
         self.tasks.insert(id);
