@@ -127,6 +127,9 @@ struct Writer<S: RuntimeFeature> {
     closing: Arc<AtomicBool>,
     hub: Hub<S>,
     jobs: BTreeMap<TaskId, CancellationToken>,
+    // An internal future cannot retry a result. Reserve the space needed by
+    // its successor handoffs before starting the executor.
+    reservations: BTreeMap<TaskId, usize>,
     driver: Box<dyn Driver<S>>,
     clock: ClockRef,
     epoch: u64,
@@ -139,6 +142,8 @@ struct Writer<S: RuntimeFeature> {
     policy: Option<SessionPolicy<S>>,
     failure_reply: Option<FailureReply<S>>,
     reserve: fn(&S, &S::Intent) -> usize,
+    followups: fn(&S, &S::Reply) -> usize,
+    private: fn(&S::Work) -> usize,
     host: HostBook<S>,
     report: Arc<Mutex<CloseReport>>,
 }
@@ -342,27 +347,6 @@ impl<S: RuntimeFeature> Writer<S> {
             }
         };
         let host_ref = match (&msg.input, msg.origin) {
-            (Input::Send(intent), Origin::Intent) if self.policy.is_some() => {
-                let slots = (self.reserve)(self.hub.state(), intent);
-                let book = self.host.lock().unwrap();
-                if self.policy.as_ref().is_some_and(|policy| {
-                    let used = book.pending.tasks.len() + book.accepted.len();
-                    slots > policy.capacity.saturating_sub(used)
-                }) {
-                    let pending_revision = book.pending.revision;
-                    drop(book);
-                    reject(true);
-                    return Ok(Decision {
-                        sequence: self.hub.store().sequence(),
-                        admission: Admission::Busy,
-                        facts: Vec::new(),
-                        revision: self.hub.revision(),
-                        pending_revision,
-                        disposition: Some(Disposition::Busy),
-                    });
-                }
-                None
-            }
             (Input::Receive { reply, .. }, Origin::Host(task)) => {
                 let (disposition, revision) = self
                     .policy
@@ -389,11 +373,85 @@ impl<S: RuntimeFeature> Writer<S> {
             }
             _ => None,
         };
+        if let Some(policy) = &self.policy {
+            let slots = match &msg.input {
+                Input::Send(intent) => (self.reserve)(self.hub.state(), intent),
+                Input::Receive { id, reply } if host_ref.is_some() => {
+                    // An invalid correction must report its credential error
+                    // even when no space remains for a valid continuation.
+                    if self
+                        .hub
+                        .store()
+                        .expected(*id)
+                        .is_some_and(|key| self.hub.state().accepts(*id, key, reply))
+                    {
+                        (self.followups)(self.hub.state(), reply)
+                    } else {
+                        0
+                    }
+                }
+                Input::Receive { .. } => 0,
+            };
+            let reserved = self.reservations.values().copied().sum::<usize>();
+            let book = self.host.lock().unwrap();
+            let used = book.pending.tasks.len() + book.accepted.len() + reserved;
+            if slots > policy.capacity.saturating_sub(used) {
+                let pending_revision = book.pending.revision;
+                drop(book);
+                reject(true);
+                return Ok(Decision {
+                    sequence: self.hub.store().sequence(),
+                    admission: Admission::Busy,
+                    facts: Vec::new(),
+                    revision: self.hub.revision(),
+                    pending_revision,
+                    disposition: Some(Disposition::Busy),
+                });
+            }
+        }
         self.hub
             .enable_metrics(permit.is_some() || self.capture.is_some());
         let now = self.epoch.saturating_add(self.clock.now_ms());
         let mut batch = self.hub.apply(msg.input, now);
         let admission = batch.step.admission;
+        let mut pending = Pending::default();
+        let mut pending_changed = false;
+        if let Some(policy) = &self.policy {
+            if admission == Admission::Applied {
+                if let Input::Receive { id, .. } = &batch.input {
+                    self.reservations.remove(id);
+                }
+                for effect in &batch.step.effects {
+                    match effect {
+                        Effect::Cancel { id } => {
+                            self.reservations.remove(id);
+                        }
+                        Effect::Run { id, work }
+                            if self.hub.pending().contains(id)
+                                && (policy.generation)(work).is_none() =>
+                        {
+                            let slots = (self.private)(work);
+                            if slots != 0 {
+                                self.reservations.insert(*id, slots);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let reserved = self
+                .reservations
+                .values()
+                .copied()
+                .fold(0usize, usize::saturating_add);
+            let (next, changed) =
+                Book::publish(&self.host, &batch, policy, &self.hub, host_ref, reserved)?;
+            pending_changed = changed;
+            pending.revision = next.revision;
+            if self.observe.is_some() {
+                pending = next.materialize(policy.copy);
+            }
+        }
         if let Some((capture, _)) = &mut self.capture {
             capture.append(self.hub.store(), &batch);
         }
@@ -418,16 +476,6 @@ impl<S: RuntimeFeature> Writer<S> {
                 .commit(permit, std::mem::take(&mut batch.metrics));
         }
 
-        let mut pending = Pending::default();
-        let mut pending_changed = false;
-        if let Some(policy) = &self.policy {
-            let (next, changed) = Book::publish(&self.host, &batch, policy, &self.hub, host_ref);
-            pending_changed = changed;
-            pending.revision = next.revision;
-            if self.observe.is_some() {
-                pending = next.materialize(policy.copy);
-            }
-        }
         if batch.changed {
             self.views.send_replace(Some(Published {
                 revision: batch.revision,
@@ -532,6 +580,8 @@ pub struct EngineBuilder<S: RuntimeFeature> {
     policy: Option<SessionPolicy<S>>,
     failure_reply: Option<FailureReply<S>>,
     reserve: fn(&S, &S::Intent) -> usize,
+    followups: fn(&S, &S::Reply) -> usize,
+    private: fn(&S::Work) -> usize,
     observer: Option<Box<dyn Observer<S>>>,
     capture: Option<Capture<S>>,
     events: Option<EventLog<S::Fact>>,
@@ -546,6 +596,8 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             policy: None,
             failure_reply: None,
             reserve: |_, _| 1,
+            followups: |_, _| 0,
+            private: |_| 0,
             observer: None,
             capture: None,
             events: None,
@@ -591,13 +643,33 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         self
     }
 
-    /// Reserve host handoffs before reducing a normal intent. A single-slot
+    /// Reserve host handoffs before reducing any intent. A single-slot
     /// producer needs no custom rule. Fan-out producers supply a conservative
-    /// upper bound for that input. Cleanup and completion retain their own path.
+    /// upper bound for new host work and any new private reservations.
+    /// Return zero for pure retirement, even when the registry is full.
     pub fn reserve_host(mut self, reserve: fn(&S, &S::Intent) -> usize) -> Self {
         self.reserve = reserve;
         self
     }
+    /// Reserve additional handoffs produced by a host reply and by a
+    /// one-shot private job, respectively. The former can return Busy without
+    /// consuming the task. The latter holds its budget until completion or
+    /// withdrawal. Counts include nested private reservations. Do not count
+    /// the reply's own receipt: it takes over its pending slot.
+    ///
+    /// Charge the initial intent for enough headroom to make the first
+    /// handoff possible. Budget violations by an adapter stop the writer
+    /// before publishing any part of an over-capacity batch.
+    pub fn reserve_followups(
+        mut self,
+        reply: fn(&S, &S::Reply) -> usize,
+        private: fn(&S::Work) -> usize,
+    ) -> Self {
+        self.followups = reply;
+        self.private = private;
+        self
+    }
+
     /// Select only work assigned to the host. Return its owning generation.
     /// Receipt capacity is a hard bound. At capacity, ack existing receipts
     /// before retrying completion; no existing receipt is evicted.
@@ -678,6 +750,9 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             policy: self.policy,
             failure_reply: self.failure_reply,
             reserve: self.reserve,
+            followups: self.followups,
+            private: self.private,
+            reservations: BTreeMap::new(),
             host: host.clone(),
             report: report.clone(),
         };

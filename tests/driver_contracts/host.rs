@@ -289,3 +289,138 @@ async fn outstanding_and_accepted_share_capacity_and_batches_are_reserved_atomic
         "the terminal report is immutable"
     );
 }
+
+#[derive(Default)]
+struct Handoffs;
+
+impl Feature for Handoffs {
+    const SCHEMA: &'static str = "handoffs/v1";
+    type Intent = u8;
+    type Work = u8;
+    type Reply = u8;
+    type ExpectedReply = u8;
+    type Fact = TaskId;
+    type View = ();
+    type Metric = ();
+    fn expected(work: &u8) -> u8 {
+        *work
+    }
+    fn accepts(&self, _: TaskId, key: &u8, reply: &u8) -> bool {
+        key == reply
+    }
+    fn view(&self) {}
+    fn reduce(&mut self, input: &Input<u8, u8>, cx: &mut Context<u8, TaskId>) {
+        match input {
+            Input::Send(value) => {
+                let id = cx.run(*value);
+                cx.fact(id);
+            }
+            Input::Receive { reply, .. } => {
+                for _ in 0..*reply {
+                    let id = cx.run(0);
+                    cx.fact(id);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cleanup_and_reply_bursts_cannot_evict_or_overcommit_handoffs() {
+    let engine = Engine::builder(Handoffs)
+        .external(90, |_| Some(5), NonZeroUsize::new(3).unwrap())
+        .reserve_host(|_, count| 1 + usize::from(*count))
+        .reserve_followups(|_, count| usize::from(*count), |_| 0)
+        .start(|_, _, _| async { unreachable!() })
+        .unwrap();
+    assert_eq!(engine.dispatch(3).await.unwrap().admission, Admission::Busy);
+    assert_eq!(engine.dispatch(2).await.unwrap().facts, [1]);
+    assert_eq!(engine.dispatch(0).await.unwrap().facts, [2]);
+    assert_eq!(
+        engine.complete(task(2), 0).await.unwrap().disposition,
+        Some(Disposition::Accepted)
+    );
+    let close = engine.begin_close();
+    let rejected = engine.complete(task(1), 2).await.unwrap();
+    assert_eq!(rejected.admission, Admission::Busy);
+    assert_eq!(rejected.disposition, Some(Disposition::Busy));
+    assert_eq!(
+        engine.complete(task(1), 3).await.unwrap().admission,
+        Admission::InvalidReply
+    );
+    assert_eq!(engine.disposition(task(1)), Disposition::Outstanding);
+    assert!(engine.acknowledge(task(2)));
+    assert_eq!(engine.complete(task(1), 2).await.unwrap().facts, [3, 4]);
+    assert_eq!(engine.cleanup(0).await.unwrap().admission, Admission::Busy);
+    assert_eq!(engine.unacknowledged(), [task(1)]);
+    assert_eq!(engine.pending().tasks.len(), 2);
+    for id in [3, 4] {
+        assert_eq!(
+            engine.complete(task(id), 0).await.unwrap().disposition,
+            Some(Disposition::Accepted)
+        );
+        assert!(engine.acknowledge(task(id)));
+    }
+    assert!(engine.acknowledge(task(1)));
+    assert!(close.wait().await.is_clean());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn private_future_owns_its_successor_slots_until_it_returns() {
+    let (finish, done) = tokio::sync::oneshot::channel::<()>();
+    let mut gate = Some(done);
+    let (changed, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let engine = Engine::builder(Handoffs)
+        .external(
+            90,
+            |v| (*v == 0).then_some(5),
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .reserve_host(|_, work| usize::from((*work).max(1)))
+        .reserve_followups(|_, _| 0, |job| usize::from(*job))
+        .observe(move |batch| {
+            if batch.pending_changed {
+                changed.send(batch.outstanding.tasks.len()).unwrap();
+            }
+            Ok(())
+        })
+        .start(move |_, work, _| {
+            let done = gate.take().unwrap();
+            async move {
+                done.await.unwrap();
+                Ok(work)
+            }
+        })
+        .unwrap();
+    assert_eq!(engine.dispatch(2).await.unwrap().facts, [1]);
+    assert_eq!(engine.dispatch(0).await.unwrap().admission, Admission::Busy);
+    let close = engine.begin_close();
+    assert_eq!(engine.cleanup(0).await.unwrap().admission, Admission::Busy);
+    finish.send(()).unwrap();
+    assert_eq!(updates.recv().await, Some(2));
+    for id in [2, 3] {
+        assert_eq!(
+            engine.complete(task(id), 0).await.unwrap().disposition,
+            Some(Disposition::Accepted)
+        );
+        assert!(engine.acknowledge(task(id)));
+    }
+    assert!(close.wait().await.is_clean());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn undeclared_fanout_stops_the_writer_without_publishing_a_partial_handoff() {
+    let engine = Engine::builder(Handoffs)
+        .external(90, |_| Some(5), NonZeroUsize::new(1).unwrap())
+        .start(|_, _, _| async { unreachable!() })
+        .unwrap();
+    assert_eq!(engine.dispatch(2).await.unwrap().facts, [1]);
+    assert!(engine.complete(task(1), 2).await.is_err());
+    let report = engine.begin_close().wait().await;
+    assert_eq!(report.outcome, Err(ActorError::ExecutorStopped));
+    assert_eq!((report.outstanding, report.unacknowledged), (1, 0));
+    assert_eq!(
+        engine.pending().tasks.into_values().collect::<Vec<_>>(),
+        [task(1)]
+    );
+}

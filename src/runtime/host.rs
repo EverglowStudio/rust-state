@@ -149,10 +149,11 @@ impl<W: 'static, R: 'static> Book<W, R> {
         policy: &Policy<W, R>,
         hub: &Hub<S>,
         host: Option<TaskRef>,
-    ) -> (Pending<Held<W>>, bool) {
+        reserved: usize,
+    ) -> Result<(Pending<Held<W>>, bool), ActorError> {
         let mut next = shared.lock().unwrap().pending.clone();
         if tx.step.admission != Admission::Applied {
-            return (next, false);
+            return Ok((next, false));
         }
         let mut changed = false;
         let mut receipt = None;
@@ -182,6 +183,14 @@ impl<W: 'static, R: 'static> Book<W, R> {
                 _ => {}
             }
         }
+        // All paths, including cleanup, driver replies and host replies, pass
+        // through this final fence. Only the actor inserts receipts. Concurrent
+        // acknowledgements can only decrease the count.
+        let accepted = shared.lock().unwrap().accepted.len();
+        let used = next.tasks.len() + accepted + usize::from(receipt.is_some());
+        if used > policy.capacity || reserved > policy.capacity - used {
+            return Err(ActorError::ExecutorStopped);
+        }
         if changed {
             next.revision = next
                 .revision
@@ -194,6 +203,6 @@ impl<W: 'static, R: 'static> Book<W, R> {
             };
             drop(previous);
         }
-        (next, changed)
+        Ok((next, changed))
     }
 }
