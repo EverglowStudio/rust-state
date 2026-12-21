@@ -233,7 +233,7 @@ fn dropping_the_waiter_cancels_the_current_read_after_the_write() {
     assert_eq!(events, ["started", "saved", "reading"]);
     let tape = recorder.finish();
     assert_eq!(tape.replay().unwrap_err().mismatch, Mismatch::Unfinished(2));
-    assert_eq!(tape.replay_prefix().unwrap(), Transfer::Reading);
+    assert_eq!(tape.replay_prefix(&[2], &[]).unwrap(), Transfer::Reading);
     assert_eq!(writes, 1);
 }
 

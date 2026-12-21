@@ -18,7 +18,7 @@ impl Feature for Probe {
     type Fact = String;
     type View = ();
     type Metric = BTreeMap<String, String>;
-    const SCHEMA: &'static str = "private-schema/v1";
+    const SCHEMA: &'static str = "test.probe/v1";
 
     fn view(&self) {}
 
@@ -72,8 +72,8 @@ fn trace_only_exposes_shape_and_counts() {
     assert_eq!(
         trace,
         [
-            "step 1 Send Applied runs=2 cancels=1 facts=1 metrics=2 pending=1",
-            "step 2 Receive Applied runs=0 cancels=0 facts=0 metrics=0 pending=0",
+            "schema test.probe/v1 phase active step 1 Send Applied runs=2 cancels=1 notifications=0 facts=1 metrics=2 pending=1 draining=0",
+            "schema test.probe/v1 phase idle step 2 Receive Applied runs=0 cancels=0 notifications=0 facts=0 metrics=0 pending=0 draining=0",
         ]
     );
 }
@@ -98,15 +98,18 @@ fn only_the_first_different_index_is_reported_even_when_lengths_differ() {
     metrics.push(BTreeMap::new());
     tape.frames[1].after.seq = 99;
     let err = tape.verify().unwrap_err();
-    assert_eq!(err.to_string(), "Metrics(1) at transition.metrics[1]");
+    assert_eq!(
+        err.to_string(),
+        "schema test.probe/v1 phase active step 1 Metrics(1) at transition.metrics[1]"
+    );
     assert!(!format!("{err:?}").contains("private"));
     assert_eq!(tape.replay().err().as_ref(), Some(&err));
-    assert_eq!(tape.replay_prefix().err().as_ref(), Some(&err));
+    assert_eq!(tape.replay_prefix(&[], &[]).err().as_ref(), Some(&err));
 
     tape.frames[0].transition.step.effects[1] = Effect::Cancel { id: 814_701 };
     let err = tape.verify().unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Effects(1) at transition.step.effects[1].id"
+        "schema test.probe/v1 phase active step 1 Effects(1) at transition.step.effects[1].id"
     );
 }

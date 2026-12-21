@@ -96,7 +96,11 @@ fn first_divergence_is_reported_with_no_raw_payload() {
         let detail = tape.replay().unwrap_err();
         assert_eq!(detail.mismatch, error, "{pointer}");
         assert_eq!(detail.path, path, "{pointer}");
-        assert_eq!(tape.replay_prefix().unwrap_err(), detail, "{pointer}");
+        assert_eq!(
+            tape.replay_prefix(&[], &[]).unwrap_err(),
+            detail,
+            "{pointer}"
+        );
     }
     let mut missing: Value = valid;
     missing["frames"].as_array_mut().unwrap().pop();
@@ -104,7 +108,7 @@ fn first_divergence_is_reported_with_no_raw_payload() {
     let detail = tape.replay().unwrap_err();
     assert_eq!(detail.mismatch, Mismatch::Incomplete);
     assert_eq!(detail.path, "end_seq");
-    assert_eq!(tape.replay_prefix().unwrap_err(), detail);
+    assert_eq!(tape.replay_prefix(&[], &[]).unwrap_err(), detail);
 }
 
 #[test]
@@ -131,7 +135,7 @@ fn capacity_one_keeps_a_pending_checkpoint_and_replays_its_reply() {
     let detail = bad.replay().unwrap_err();
     assert_eq!(detail.mismatch, Mismatch::Checkpoint);
     assert_eq!(detail.path, "checkpoint.tasks.active");
-    assert_eq!(bad.replay_prefix().unwrap_err(), detail);
+    assert_eq!(bad.replay_prefix(&[], &[]).unwrap_err(), detail);
 }
 
 #[test]
@@ -146,14 +150,14 @@ fn prefix_allows_pending_work_but_ci_requires_a_complete_flow() {
     assert_eq!(detail.path, "after.tasks.active");
     assert_eq!(tape.verify().unwrap_err(), detail);
     assert_eq!(
-        tape.replay_prefix().unwrap().pending,
+        tape.replay_prefix(&[2], &[]).unwrap().pending,
         Some((2, Stage::Fetch))
     );
 
     let mut corrupt = serde_json::to_value(tape).unwrap();
     corrupt["frames"][0]["transition"]["metrics"] = json!([]);
     let bad: Recording<Search> = serde_json::from_value(corrupt).unwrap();
-    let detail = bad.replay_prefix().unwrap_err();
+    let detail = bad.replay_prefix(&[], &[]).unwrap_err();
     assert_eq!(detail.mismatch, Mismatch::Metrics(3));
     assert_eq!(detail.path, "transition.metrics[0]");
     assert_eq!(bad.replay().unwrap_err(), detail);

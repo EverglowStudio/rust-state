@@ -109,7 +109,13 @@ mod engine {
                 recording.verify().unwrap_err().mismatch,
                 Mismatch::Unfinished(1)
             );
-            assert!(recording.replay_prefix().unwrap().pending.is_some());
+            assert!(
+                recording
+                    .replay_prefix(&[1], &[])
+                    .unwrap()
+                    .pending
+                    .is_some()
+            );
             assert!(engine.finish_recording().await.unwrap().is_none());
             assert!(stream.next().await.is_none());
         })
@@ -160,7 +166,13 @@ mod engine {
                 recording.verify().unwrap_err().mismatch,
                 Mismatch::Unfinished(1)
             );
-            assert!(recording.replay_prefix().unwrap().pending.is_some());
+            assert!(
+                recording
+                    .replay_prefix(&[1], &[])
+                    .unwrap()
+                    .pending
+                    .is_some()
+            );
         })
         .await
         .unwrap();

@@ -20,13 +20,18 @@ pub use hub::{DispatchBatch, Hub};
 pub use list::{Change, Delta, ListSegment, ListUpdate, RevisionError};
 pub use metrics::{Batch, MetricPermit, Metrics, SharedMetrics};
 pub use operation::{OperationError, run_operation};
+#[cfg(feature = "qa")]
+pub use replay::qa::{QaLimits, QaMode, QaRecorder, QaTape};
 pub use replay::{Divergence, InputKind, Mismatch, Recorder, Recording, Tape, TraceStep};
 #[cfg(feature = "runtime")]
 pub use runtime::*;
 #[cfg(feature = "runtime")]
 pub use rust_runtime::{BoxFuture, BoxStream, SendOutsideWasm, SyncOutsideWasm, actor::ActorError};
 pub use subscription::{Scope, Subscription, SubscriptionChanges, Subscriptions};
-pub use testing::{Expected, TestStore};
+pub use testing::{
+    Check, Expected, FailureScript, Fields, Scenario, ScenarioExpected, Scheduled, TaskSnapshot,
+    TestStore, check, explore,
+};
 
 /// Unique within a store. Never route a reply to another session.
 pub type TaskId = u64;

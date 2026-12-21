@@ -1,15 +1,24 @@
-use super::{Admission, Effect, Feature, Input, Recording, Store, TaskId};
-use std::{collections::BTreeSet, num::NonZeroUsize};
+use super::{Admission, Effect, Feature, Input, Recording, Step, Store, TaskId};
+use std::num::NonZeroUsize;
+
+mod check;
+mod explore;
+mod scenario;
+use check::Ledger;
+pub use check::{Check, TaskSnapshot, check};
+pub(crate) use check::{Location, declared};
+pub use explore::{FailureScript, Scheduled, explore};
+pub use scenario::{Fields, Scenario, ScenarioExpected};
 
 struct Outputs<'a, T> {
-    seq: u64,
+    seq: Location,
     channel: &'static str,
     values: &'a [T],
     index: usize,
 }
 
 impl<'a, T> Outputs<'a, T> {
-    fn new(seq: u64, channel: &'static str, values: &'a [T]) -> Self {
+    fn new(seq: Location, channel: &'static str, values: &'a [T]) -> Self {
         Self {
             seq,
             channel,
@@ -22,7 +31,7 @@ impl<'a, T> Outputs<'a, T> {
     fn take(&mut self) -> (usize, &'a T) {
         let i = self.index;
         let Some(value) = self.values.get(i) else {
-            panic!("step {} {}[{i}]: missing", self.seq, self.channel);
+            panic!("{} {}[{i}]: missing", self.seq, self.channel);
         };
         self.index += 1;
         (i, value)
@@ -36,7 +45,7 @@ impl<'a, T> Outputs<'a, T> {
         let (i, actual) = self.take();
         assert!(
             *actual == expected,
-            "step {} {}[{i}]: mismatch",
+            "{} {}[{i}]: mismatch",
             self.seq,
             self.channel
         );
@@ -46,7 +55,7 @@ impl<'a, T> Outputs<'a, T> {
     fn finish(&self) {
         assert!(
             self.index == self.values.len(),
-            "step {} {}[{}]: unexpected",
+            "{} {}[{}]: unexpected",
             self.seq,
             self.channel,
             self.index
@@ -56,46 +65,108 @@ impl<'a, T> Outputs<'a, T> {
 
 impl<W: PartialEq> Outputs<'_, Effect<W>> {
     #[track_caller]
-    fn run(&mut self, work: W) -> TaskId {
+    fn run(&mut self, work: W, ledger: &mut Ledger) -> TaskId {
         let (i, effect) = self.take();
         let seq = self.seq;
         let Effect::Run { id, work: actual } = effect else {
-            panic!("step {seq} effects[{i}]: expected Run, got Cancel");
+            panic!(
+                "{seq} effects[{i}]: expected Run, got {}",
+                if matches!(effect, Effect::Notify { .. }) {
+                    "Notify"
+                } else {
+                    "Cancel"
+                }
+            );
         };
-        assert!(*actual == work, "step {seq} effects[{i}].work: mismatch");
+        assert!(*actual == work, "{seq} effects[{i}].work: mismatch");
+        ledger.last += 1;
+        assert!(
+            *id == ledger.last && ledger.active.insert(*id),
+            "{seq} tasks.active: invalid allocation"
+        );
         *id
     }
 
     #[track_caller]
-    fn cancel(&mut self, id: TaskId) {
+    fn cancel(&mut self, id: TaskId, ledger: &mut Ledger) {
         let (i, effect) = self.take();
         let seq = self.seq;
         let Effect::Cancel { id: actual } = effect else {
-            panic!("step {seq} effects[{i}]: expected Cancel, got Run");
+            panic!(
+                "{seq} effects[{i}]: expected Cancel, got {}",
+                if matches!(effect, Effect::Notify { .. }) {
+                    "Notify"
+                } else {
+                    "Run"
+                }
+            );
         };
-        assert!(*actual == id, "step {seq} effects[{i}].id: mismatch");
+        assert!(*actual == id, "{seq} effects[{i}].id: mismatch");
+        assert!(
+            ledger.active.remove(&id),
+            "{seq} tasks.active: unexpected cancellation"
+        );
     }
 }
 
 /// Edit the previous expected state and view, and account for each output in order.
 /// The expectations start from the values supplied to [`TestStore::new`].
-pub struct Expected<'a, S: Feature> {
-    pub state: &'a mut S,
-    pub view: &'a mut S::View,
+pub struct Expected<'a, S: Feature, State = S, View = <S as Feature>::View> {
+    pub state: &'a mut State,
+    pub view: &'a mut View,
     now_ms: u64,
-    draining: &'a mut BTreeSet<TaskId>,
+    ledger: &'a mut Ledger,
     effects: Outputs<'a, Effect<S::Work>>,
     facts: Outputs<'a, S::Fact>,
     metrics: Outputs<'a, S::Metric>,
 }
 
-impl<S> Expected<'_, S>
+impl<'a, S, State, View> Expected<'a, S, State, View>
 where
     S: Feature,
     S::Work: PartialEq,
     S::Fact: PartialEq,
     S::Metric: PartialEq,
 {
+    fn new(
+        (state, view): (&'a mut State, &'a mut View),
+        ledger: &'a mut Ledger,
+        store: &Store<S>,
+        input: &Input<S::Intent, S::Reply>,
+        step: &'a Step<S::Work, S::Fact>,
+        metrics: &'a [S::Metric],
+        admission: Admission,
+    ) -> Self {
+        let seq = Location::of(store);
+        assert!(
+            step.admission == admission,
+            "{seq} admission: expected {admission:?}, got {:?}",
+            step.admission
+        );
+        if let (Admission::Applied, Input::Receive { id, .. }) = (admission, input) {
+            assert!(
+                ledger.active.remove(id),
+                "{seq} tasks.active: unexpected completion"
+            );
+        }
+        Self {
+            state,
+            view,
+            ledger,
+            now_ms: store.time_ms(),
+            effects: Outputs::new(seq, "effects", &step.effects),
+            facts: Outputs::new(seq, "facts", &step.facts),
+            metrics: Outputs::new(seq, "metrics", metrics),
+        }
+    }
+
+    #[track_caller]
+    fn finish(&self) {
+        self.effects.finish();
+        self.facts.finish();
+        self.metrics.finish();
+    }
+
     /// Current logical time in the test. No system clock is read.
     pub fn now_ms(&self) -> u64 {
         self.now_ms
@@ -104,12 +175,12 @@ where
     /// Check the next command and capture its ID for a state assertion or a later reply.
     #[track_caller]
     pub fn run(&mut self, work: S::Work) -> TaskId {
-        self.effects.run(work)
+        self.effects.run(work, self.ledger)
     }
 
     #[track_caller]
     pub fn cancel(&mut self, id: TaskId) {
-        self.effects.cancel(id);
+        self.effects.cancel(id, self.ledger);
     }
 
     #[track_caller]
@@ -121,8 +192,8 @@ where
     pub fn drain(&mut self, id: TaskId) {
         self.cancel(id);
         assert!(
-            self.draining.insert(id),
-            "step {} tasks.draining: duplicate",
+            self.ledger.draining.insert(id),
+            "{} tasks.draining: duplicate",
             self.effects.seq
         );
     }
@@ -130,40 +201,10 @@ where
     #[track_caller]
     pub fn drained(&mut self, id: TaskId) {
         assert!(
-            self.draining.remove(&id),
-            "step {} tasks.draining: unknown",
+            self.ledger.draining.remove(&id),
+            "{} tasks.draining: unknown",
             self.effects.seq
         );
-    }
-
-    /// Expect a cancellation for an occupied slot, then a run. Update only
-    /// the expected slot. Clear it explicitly when asserting a completion.
-    #[track_caller]
-    pub fn run_latest(
-        &mut self,
-        slot: impl FnOnce(&mut S) -> &mut Option<TaskId>,
-        work: S::Work,
-    ) -> TaskId {
-        let slot = slot(self.state);
-        if let Some(previous) = *slot {
-            self.effects.cancel(previous);
-        }
-        let id = self.effects.run(work);
-        *slot = Some(id);
-        id
-    }
-
-    /// Require an occupied slot, assert its cancellation and clear it.
-    /// To assert that a repeated cancellation is a no-op, use `|_| {}`.
-    #[track_caller]
-    pub fn cancel_slot(&mut self, slot: impl FnOnce(&mut S) -> &mut Option<TaskId>) {
-        let Some(id) = slot(self.state).take() else {
-            panic!(
-                "step {} cancel_slot: expected an occupied slot",
-                self.effects.seq
-            );
-        };
-        self.cancel(id);
     }
 
     #[track_caller]
@@ -177,6 +218,43 @@ where
     }
 }
 
+impl<S: Feature> Expected<'_, S>
+where
+    S::Work: PartialEq,
+    S::Fact: PartialEq,
+    S::Metric: PartialEq,
+{
+    /// Expect a cancellation for an occupied slot, then a run. Update only
+    /// the expected slot. Clear it explicitly when asserting a completion.
+    #[track_caller]
+    pub fn run_latest(
+        &mut self,
+        slot: impl FnOnce(&mut S) -> &mut Option<TaskId>,
+        work: S::Work,
+    ) -> TaskId {
+        let slot = slot(self.state);
+        if let Some(previous) = *slot {
+            self.effects.cancel(previous, self.ledger);
+        }
+        let id = self.effects.run(work, self.ledger);
+        *slot = Some(id);
+        id
+    }
+
+    /// Require an occupied slot, assert its cancellation and clear it.
+    /// To assert that a repeated cancellation is a no-op, use `|_| {}`.
+    #[track_caller]
+    pub fn cancel_slot(&mut self, slot: impl FnOnce(&mut S) -> &mut Option<TaskId>) {
+        let Some(id) = slot(self.state).take() else {
+            panic!(
+                "{} cancel_slot: expected an occupied slot",
+                self.effects.seq
+            );
+        };
+        self.cancel(id);
+    }
+}
+
 /// Exhaustive deterministic assertions. No task runs until the test supplies a reply.
 /// Return captured IDs from a step to refer to its tasks in subsequent steps.
 /// An empty closure asserts unchanged state and view, and no commands, facts or metrics.
@@ -185,10 +263,11 @@ where
 pub struct TestStore<S: Feature> {
     store: Store<S>,
     expected_state: S,
-    draining: BTreeSet<TaskId>,
+    ledger: Ledger,
+    property: Option<Check<S>>,
     expected_view: S::View,
     recording: Option<(NonZeroUsize, Box<Recording<S>>)>,
-    finished: bool,
+
     now_ms: u64,
 }
 
@@ -203,16 +282,55 @@ where
     /// Supply the initial view independently of the feature's projection.
     #[track_caller]
     pub fn new(state: S, expected_view: S::View) -> Self {
-        assert!(state.view() == expected_view, "initial view: mismatch");
+        assert!(
+            state.view() == expected_view,
+            "schema {} phase idle step 0 initial view: mismatch",
+            S::SCHEMA
+        );
         Self {
             store: Store::new(state.clone()),
             expected_state: state,
-            draining: BTreeSet::new(),
+            ledger: Ledger::default(),
+            property: None,
             expected_view,
             recording: None,
-            finished: false,
+
             now_ms: 0,
         }
+    }
+
+    /// Install the same property used for exploration and replay.
+    pub fn with_check(mut self, property: Check<S>) -> Self {
+        self.property = Some(property);
+        self
+    }
+
+    /// Supply the product intent that withdraws a task and starts cleanup.
+    #[track_caller]
+    pub fn withdraw<T>(
+        &mut self,
+        id: TaskId,
+        intent: S::Intent,
+        expect: impl FnOnce(&mut Expected<'_, S>) -> T,
+    ) -> T {
+        self.send(intent, |e| {
+            e.drain(id);
+            expect(e)
+        })
+    }
+
+    /// Supply the product acknowledgement and retire its cleanup obligation.
+    #[track_caller]
+    pub fn drained<T>(
+        &mut self,
+        id: TaskId,
+        intent: S::Intent,
+        expect: impl FnOnce(&mut Expected<'_, S>) -> T,
+    ) -> T {
+        self.send(intent, |e| {
+            e.drained(id);
+            expect(e)
+        })
     }
 
     /// Run an exhaustive test and return its bounded recording. The closure
@@ -281,13 +399,7 @@ where
 
     #[track_caller]
     fn unchanged(&mut self, id: TaskId, reply: S::Reply, reason: Admission) {
-        let active = self.store.pending().clone();
         self.check(Input::Receive { id, reply }, reason, |_| {});
-        assert!(
-            self.store.pending() == &active,
-            "step {} tasks.active: mismatch",
-            self.store.seq
-        );
     }
 
     #[track_caller]
@@ -298,68 +410,39 @@ where
         expect: impl FnOnce(&mut Expected<'_, S>) -> T,
     ) -> T {
         let tx = self.store.dispatch_at(self.now_ms, input);
-        let seq = tx.step.seq;
-        assert!(
-            tx.step.admission == admission,
-            "step {seq} admission: expected {admission:?}, got {:?}",
-            tx.step.admission
+        let seq = Location::of(&self.store);
+        let mut expected = Expected::new(
+            (&mut self.expected_state, &mut self.expected_view),
+            &mut self.ledger,
+            &self.store,
+            &tx.input,
+            &tx.step,
+            &tx.metrics,
+            admission,
         );
-        let mut expected = Expected {
-            state: &mut self.expected_state,
-            draining: &mut self.draining,
-            view: &mut self.expected_view,
-            now_ms: self.now_ms,
-            effects: Outputs::new(seq, "effects", &tx.step.effects),
-            facts: Outputs::new(seq, "facts", &tx.step.facts),
-            metrics: Outputs::new(seq, "metrics", &tx.metrics),
-        };
         let result = expect(&mut expected);
-        expected.effects.finish();
-        expected.facts.finish();
-        expected.metrics.finish();
+        expected.finish();
         assert!(
             self.store.state() == expected.state,
-            "step {seq} state: mismatch"
+            "{seq} state: mismatch"
         );
-        assert!(tx.view == *expected.view, "step {seq} view: mismatch");
-        assert!(
-            self.store.draining() == &self.draining,
-            "step {seq} tasks.draining: mismatch"
-        );
-        if let Err(path) = self.store.check() {
-            panic!("step {seq} {path}: invariant");
-        }
+        assert!(tx.view == *expected.view, "{seq} view: mismatch");
+        self.ledger.verify(&self.store, &tx.step, self.property);
         if let Some((limit, tape)) = &mut self.recording {
-            assert!(
-                tape.steps() < limit.get(),
-                "step {seq} recording limit exceeded"
-            );
+            assert!(tape.steps() < limit.get(), "{seq} recording limit exceeded");
             tape.append(&self.store, *limit, tx);
         }
         result
     }
 
     #[track_caller]
-    pub fn finish(mut self) {
-        self.finished = true;
-        assert!(
-            self.store.draining().is_empty(),
-            "step {} tasks.draining: unfinished cleanup",
-            self.store.seq
-        );
-        assert!(
-            self.store.pending().is_empty(),
-            "step {} tasks.active: unfinished tasks ({})",
-            self.store.seq,
-            self.store.pending().len()
-        );
+    pub fn finish(self) {
+        self.finish_prefix(&[], &[]);
     }
-}
 
-impl<S: Feature> Drop for TestStore<S> {
-    fn drop(&mut self) {
-        if !self.finished && !std::thread::panicking() {
-            panic!("TestStore dropped without finish()");
-        }
+    /// Require exactly these active and draining tasks. Duplicate IDs are errors.
+    #[track_caller]
+    pub fn finish_prefix(mut self, active: &[TaskId], draining: &[TaskId]) {
+        self.ledger.finish(&self.store, active, draining);
     }
 }

@@ -20,8 +20,11 @@ include = ["src/**", "README.md", "LICENSE", "Cargo.toml"]
 default = []
 runtime = ["dep:rust-runtime", "dep:futures-util", "dep:tokio", "dep:web-time"]
 serde = ["dep:serde"]
+qa = ["serde", "dep:ciborium", "dep:sha2"]
 
 [dependencies]
+ciborium = { version = "=0.2.2", optional = true }
+sha2 = { version = "=0.10.9", optional = true }
 rust-runtime = { git = "https://github.com/EverglowStudio/rust-runtime.git", rev = "6de651651396ddaefcdfbb7b460ca4f1bb23cb96", optional = true }
 futures-util = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros"], optional = true }
@@ -32,6 +35,10 @@ serde = { version = "1", features = ["derive"], optional = true }
 futures-executor = "0.3"
 futures-util.workspace = true
 tokio.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest = { version = "=1.10.0", default-features = false, features = ["std"] }
+bolero = { version = "0.13", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -51,3 +58,8 @@ required-features = ["runtime"]
 [[example]]
 name = "lagging_reader"
 required-features = ["runtime"]
+
+[[test]]
+name = "qa_golden"
+required-features = ["qa"]
+harness = false

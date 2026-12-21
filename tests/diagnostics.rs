@@ -71,7 +71,11 @@ fn diagnostic(expected: &str, check: fn(&mut Expected<'_, Private>)) {
         .downcast_ref::<String>()
         .map(String::as_str)
         .or_else(|| error.downcast_ref::<&str>().copied());
-    assert!(message == Some(expected), "expected only {expected}");
+    let expected = format!("schema test.private/v1 phase active {expected}");
+    assert!(
+        message == Some(expected.as_str()),
+        "expected only {expected}"
+    );
 }
 
 #[test]
