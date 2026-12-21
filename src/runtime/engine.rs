@@ -108,6 +108,7 @@ struct Writer<S: RuntimeFeature> {
     capture: Option<(Capture<S>, RecordingSlot<S>)>,
     observe: Option<Box<dyn Observer<S>>>,
     events: Option<EventLog<S::Fact>>,
+    retain_terminal_view: bool,
     policy: Option<SessionPolicy<S>>,
     host: HostBook<S>,
     report: Arc<Mutex<CloseReport>>,
@@ -126,7 +127,9 @@ impl<S: RuntimeFeature> Drop for Writer<S> {
         report.unacknowledged = book.accepted.len();
         drop(book);
         drop(report);
-        self.views.send_replace(None);
+        if !self.retain_terminal_view {
+            self.views.send_replace(None);
+        }
         if let Some(events) = &self.events {
             events.close();
         }
@@ -413,6 +416,7 @@ pub struct EngineBuilder<S: RuntimeFeature> {
     observer: Option<Box<dyn Observer<S>>>,
     capture: Option<Capture<S>>,
     events: Option<EventLog<S::Fact>>,
+    retain_terminal_view: bool,
 }
 impl<S: RuntimeFeature> EngineBuilder<S> {
     fn new(hub: Hub<S>) -> Self {
@@ -424,11 +428,19 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             observer: None,
             capture: None,
             events: None,
+            retain_terminal_view: false,
         }
     }
     /// Reuse the initial cached view when building a boundary projection.
     pub fn view(&self) -> &S::View {
         self.hub.view()
+    }
+    /// Keep the final committed view readable after shutdown. Slow subscribers
+    /// receive the last unseen frame before EOF. Opt in only for public views
+    /// whose lifetime can exceed that of their writer.
+    pub fn retain_terminal_view(mut self) -> Self {
+        self.retain_terminal_view = true;
+        self
     }
     pub fn mailbox(mut self, capacity: usize) -> Self {
         self.capacity = capacity;
@@ -518,6 +530,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             capture,
             observe: self.observer,
             events: self.events.clone(),
+            retain_terminal_view: self.retain_terminal_view,
             policy: self.policy,
             host: host.clone(),
             report: report.clone(),
