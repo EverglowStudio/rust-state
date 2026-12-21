@@ -271,3 +271,75 @@ async fn withdrawal_queued_before_a_ready_completion_fences_even_malformed_resul
         );
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_counters_share_authorization_and_reset_independently_of_business_events() {
+    use rust_state::{RuntimeCounters, TryDispatchError};
+    use std::num::NonZeroUsize;
+    let engine = Engine::builder(Requests::default())
+        .mailbox(1)
+        .external(77, |_| Some(1), NonZeroUsize::new(1).unwrap())
+        .reserve_host(|_, action| usize::from(matches!(action, Action::Run(_))))
+        .start(|_, _, _| async { unreachable!() })
+        .unwrap();
+    engine.dispatch(Action::Run(1)).await.unwrap();
+    assert_eq!(
+        engine.dispatch(Action::Run(2)).await.unwrap().admission,
+        Admission::Busy
+    );
+    assert_eq!(engine.drain_counters(), RuntimeCounters::default());
+    engine.enable_metrics(true);
+    let mut views = engine.updates();
+    assert_eq!(views.next().await.unwrap().unwrap().revision, 0);
+    engine.dispatch(Action::Withdraw(1)).await.unwrap();
+    let first = engine.try_dispatch(Action::Run(3)).unwrap();
+    assert!(matches!(
+        engine.try_dispatch(Action::Run(4)),
+        Err(TryDispatchError::Full(Action::Run(4)))
+    ));
+    first.wait().await.unwrap();
+    assert_eq!(
+        engine.dispatch(Action::Run(5)).await.unwrap().admission,
+        Admission::Busy
+    );
+    let current = engine.pending().tasks[&2];
+    assert_eq!(
+        engine
+            .complete(current, Reply(9, ResultKind::Success))
+            .await
+            .unwrap()
+            .admission,
+        Admission::InvalidReply
+    );
+    engine
+        .complete(current, Reply(3, ResultKind::Success))
+        .await
+        .unwrap();
+    assert!(engine.acknowledge(current));
+    engine.dispatch(Action::Run(6)).await.unwrap();
+    let next = engine.pending().tasks[&3];
+    engine
+        .complete(next, Reply(6, ResultKind::Success))
+        .await
+        .unwrap();
+    assert!(engine.acknowledge(next));
+    assert_eq!(views.next().await.unwrap().unwrap().revision, 2);
+    assert_eq!(
+        engine.drain_counters(),
+        RuntimeCounters {
+            rejected: 3,
+            queue_full: 2,
+            withdrawn: 1,
+            gaps: 1,
+            resets: 1,
+            peak_draining: 0,
+        }
+    );
+    assert_eq!(engine.drain_counters(), RuntimeCounters::default());
+    engine.dispatch(Action::Run(7)).await.unwrap();
+    engine.dispatch(Action::Withdraw(4)).await.unwrap();
+    engine.enable_metrics(false);
+    engine.enable_metrics(true);
+    assert_eq!(engine.drain_counters(), RuntimeCounters::default());
+    assert!(engine.begin_close().wait().await.is_clean());
+}

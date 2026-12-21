@@ -276,6 +276,9 @@ impl<S: RuntimeFeature> Writer<S> {
         let failure = match msg.result {
             Ok(reply) => match self.apply(dispatch(reply), ctx)?.admission {
                 Admission::Applied | Admission::Stale => return Ok(()),
+                // Clock rejection precedes stale detection in Store. This is a
+                // late observation, never an orphaned one-shot invocation.
+                _ if !self.hub.pending().contains(&id) => return Ok(()),
                 other => DriverFailure::Invalid(other),
             },
             Err(_) if !self.hub.pending().contains(&id) => return Ok(()),
@@ -311,6 +314,17 @@ impl<S: RuntimeFeature> Writer<S> {
     }
 
     fn apply(&mut self, msg: Dispatch<S>, ctx: &ActorContext) -> ResultOf<S> {
+        let permit = self.metrics.permit();
+        let reject = |busy: bool| {
+            if let Some(permit) = &permit {
+                self.metrics.count(permit, |stats| {
+                    stats.rejected = stats.rejected.saturating_add(1);
+                    if busy {
+                        stats.queue_full = stats.queue_full.saturating_add(1);
+                    }
+                });
+            }
+        };
         let host_ref = match (&msg.input, msg.origin) {
             (Input::Send(intent), Origin::Intent) if self.policy.is_some() => {
                 let slots = (self.reserve)(self.hub.state(), intent);
@@ -319,12 +333,15 @@ impl<S: RuntimeFeature> Writer<S> {
                     let used = book.pending.tasks.len() + book.accepted.len();
                     slots > policy.capacity.saturating_sub(used)
                 }) {
+                    let pending_revision = book.pending.revision;
+                    drop(book);
+                    reject(true);
                     return Ok(Decision {
                         sequence: self.hub.store().sequence(),
                         admission: Admission::Busy,
                         facts: Vec::new(),
                         revision: self.hub.revision(),
-                        pending_revision: book.pending.revision,
+                        pending_revision,
                         disposition: Some(Disposition::Busy),
                     });
                 }
@@ -338,6 +355,7 @@ impl<S: RuntimeFeature> Writer<S> {
                         Book::inspect(&self.host, task, reply, policy)
                     });
                 if disposition != Disposition::Outstanding {
+                    reject(disposition == Disposition::Busy);
                     let admission = match disposition {
                         Disposition::Duplicate | Disposition::Retired => Admission::Stale,
                         _ => Admission::InvalidReply,
@@ -355,7 +373,6 @@ impl<S: RuntimeFeature> Writer<S> {
             }
             _ => None,
         };
-        let permit = self.metrics.permit();
         self.hub
             .enable_metrics(permit.is_some() || self.capture.is_some());
         let now = self.epoch.saturating_add(self.clock.now_ms());
@@ -365,6 +382,22 @@ impl<S: RuntimeFeature> Writer<S> {
             capture.append(self.hub.store(), &batch);
         }
         if let Some(permit) = permit {
+            let withdrawn = batch
+                .step
+                .effects
+                .iter()
+                .filter(|e| matches!(e, Effect::Cancel { .. }))
+                .count() as u64;
+            let draining = self.hub.draining().len();
+            if admission != Admission::Applied || withdrawn != 0 || draining != 0 {
+                self.metrics.count(&permit, |stats| {
+                    stats.rejected = stats
+                        .rejected
+                        .saturating_add(u64::from(admission != Admission::Applied));
+                    stats.withdrawn = stats.withdrawn.saturating_add(withdrawn);
+                    stats.peak_draining = stats.peak_draining.max(draining);
+                });
+            }
             self.metrics
                 .commit(permit, std::mem::take(&mut batch.metrics));
         }
@@ -426,12 +459,12 @@ impl<S: RuntimeFeature> Writer<S> {
                     let token = CancellationToken::new();
                     let cancel = token.clone();
                     let address = msg.address.clone();
-                    let future = self.driver.run(id, work, token.clone());
+                    let mut future = self.driver.run(id, work, token.clone());
                     match ctx.spawn(move |managed| async move {
                         let reply = tokio::select! {biased;
                             _=managed.cancelled()=>{token.cancel();return Ok(());},
                             _=token.cancelled()=>return Ok(()),
-                            reply=future=>reply,
+                            reply=&mut future=>reply,
                         };
                         managed
                             .send(
@@ -634,6 +667,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         let inbox = Inbox {
             address,
             closing: Arc::default(),
+            metrics: metrics.clone(),
         };
         Ok(Engine {
             owner,
@@ -653,12 +687,14 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
 pub struct Inbox<S: RuntimeFeature> {
     address: ActorRef<Writer<S>>,
     closing: Arc<AtomicBool>,
+    metrics: SharedMetrics<S::Metric>,
 }
 impl<S: RuntimeFeature> Clone for Inbox<S> {
     fn clone(&self) -> Self {
         Self {
             address: self.address.clone(),
             closing: self.closing.clone(),
+            metrics: self.metrics.clone(),
         }
     }
 }
@@ -698,6 +734,7 @@ impl<S: RuntimeFeature> Inbox<S> {
             return Err(TryDispatchError::Closed(intent));
         }
         let (result, receiver) = oneshot::channel();
+        let permit = self.metrics.permit();
         match self.address.try_send(Submit {
             address: self.address.clone(),
             intent,
@@ -705,7 +742,15 @@ impl<S: RuntimeFeature> Inbox<S> {
         }) {
             Ok(()) => Ok(Ticket(receiver)),
             Err(TrySendError::Closed(m)) => Err(TryDispatchError::Closed(m.intent)),
-            Err(TrySendError::Full(m)) => Err(TryDispatchError::Full(m.intent)),
+            Err(TrySendError::Full(m)) => {
+                if let Some(permit) = permit {
+                    self.metrics.count(&permit, |stats| {
+                        stats.queue_full = stats.queue_full.saturating_add(1);
+                        stats.rejected = stats.rejected.saturating_add(1);
+                    });
+                }
+                Err(TryDispatchError::Full(m.intent))
+            }
         }
     }
 }
@@ -839,14 +884,23 @@ impl<S: RuntimeFeature> Engine<S> {
     pub fn updates(&self) -> BoxStream<'static, Result<Published<S::View>, ActorError>> {
         let mut rx = self.views.clone();
         rx.mark_changed();
-        let cursor = Some((rx, self.owner.clone()));
+        let cursor = Some((rx, self.owner.clone(), self.metrics.clone(), None::<u64>));
         Box::pin(
             stream::unfold(cursor, |cursor| async move {
-                let (mut rx, owner) = cursor?;
+                let (mut rx, owner, metrics, prior) = cursor?;
                 if rx.changed().await.is_ok() {
                     let next = rx.borrow_and_update().clone();
                     if let Some(value) = next {
-                        return Some((Ok(value), Some((rx, owner))));
+                        let revision = value.revision;
+                        if prior.is_some_and(|last| revision.saturating_sub(last) > 1) {
+                            if let Some(permit) = metrics.permit() {
+                                metrics.count(&permit, |stats| {
+                                    stats.gaps = stats.gaps.saturating_add(1);
+                                    stats.resets = stats.resets.saturating_add(1);
+                                });
+                            }
+                        }
+                        return Some((Ok(value), Some((rx, owner, metrics, Some(revision)))));
                     }
                 }
                 owner.wait().await.err().map(|error| (Err(error), None))
@@ -855,7 +909,15 @@ impl<S: RuntimeFeature> Engine<S> {
         )
     }
     pub fn facts(&self, after: u64) -> Option<BoxStream<'static, Event<S::Fact>>> {
-        self.events.as_ref().map(|log| log.after(after))
+        let metrics = self.metrics.clone();
+        let stream = self.events.as_ref()?.after(after);
+        Some(Box::pin(stream.inspect(move |event| {
+            if matches!(event, Event::Gap { .. }) {
+                if let Some(permit) = metrics.permit() {
+                    metrics.count(&permit, |stats| stats.gaps = stats.gaps.saturating_add(1));
+                }
+            }
+        })))
     }
     pub fn enable_metrics(&self, enabled: bool) {
         self.metrics.set_enabled(enabled);
@@ -865,6 +927,10 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     pub fn drain_metrics(&self) -> Batch<S::Metric> {
         self.metrics.drain()
+    }
+    /// Destructive read by the designated metrics exporter. Never drains product events.
+    pub fn drain_counters(&self) -> crate::RuntimeCounters {
+        self.metrics.take_counters()
     }
     pub async fn finish_recording(&self) -> Result<Option<Recording<S>>, ActorError> {
         let Some(slot) = &self.recording else {

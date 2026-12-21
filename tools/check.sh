@@ -16,6 +16,11 @@ cargo test --locked
 cargo test --locked --features serde
 cargo test --locked --features runtime
 cargo test --locked --all-features
+cargo +1.85.0 check --locked --all-targets --all-features --target-dir "$CARGO_TARGET_DIR/msrv"
+node tools/qa-golden.mjs
+for example in host_lease shared_request serial_write lagging_reader; do
+  cargo run -q --locked --features runtime --example "$example"
+done
 cargo clippy --locked --all-targets --all-features -- -D warnings
 
 cargo tree --locked --manifest-path "$demo" -e normal -i rust-runtime

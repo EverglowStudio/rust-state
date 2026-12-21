@@ -2,6 +2,19 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// Session-local counters share the consent generation of product metrics.
+/// They contain no message, task identifiers, keys or wall-clock samples.
+#[cfg(feature = "runtime")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeCounters {
+    pub rejected: u64,
+    pub withdrawn: u64,
+    pub peak_draining: usize,
+    pub queue_full: u64,
+    pub gaps: u64,
+    pub resets: u64,
+}
+
 /// A bounded, opt-in buffer for a product's allowlisted metric enum.
 pub struct Metrics<M> {
     enabled: bool,
@@ -9,6 +22,8 @@ pub struct Metrics<M> {
     limit: NonZeroUsize,
     dropped: u64,
     queue: VecDeque<M>,
+    #[cfg(feature = "runtime")]
+    counters: RuntimeCounters,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,6 +47,8 @@ impl<M> Metrics<M> {
             limit,
             dropped: 0,
             queue: VecDeque::new(),
+            #[cfg(feature = "runtime")]
+            counters: RuntimeCounters::default(),
         }
     }
 
@@ -48,6 +65,10 @@ impl<M> Metrics<M> {
         if !enabled {
             self.queue.clear();
             self.dropped = 0;
+            #[cfg(feature = "runtime")]
+            {
+                self.counters = RuntimeCounters::default();
+            }
         }
     }
 
@@ -142,6 +163,10 @@ impl<M> SharedMetrics<M> {
         buffer.enabled = enabled;
         if !enabled {
             buffer.dropped = 0;
+            #[cfg(feature = "runtime")]
+            {
+                buffer.counters = RuntimeCounters::default();
+            }
             let discarded = std::mem::take(&mut buffer.queue);
             drop(buffer);
             drop(discarded);
@@ -151,6 +176,19 @@ impl<M> SharedMetrics<M> {
     pub fn permit(&self) -> Option<MetricPermit> {
         let buffer = self.lock();
         buffer.enabled.then(|| MetricPermit(buffer.epoch.clone()))
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn count(&self, permit: &MetricPermit, update: impl FnOnce(&mut RuntimeCounters)) {
+        let mut buffer = self.lock();
+        if buffer.enabled && Arc::ptr_eq(&buffer.epoch, &permit.0) {
+            update(&mut buffer.counters);
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn take_counters(&self) -> RuntimeCounters {
+        std::mem::take(&mut self.lock().counters)
     }
 
     /// Event destructors must be able to reenter the buffer.
