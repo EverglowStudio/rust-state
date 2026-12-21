@@ -101,6 +101,13 @@ pub struct Calls<S: RuntimeFeature, T, P = ()> {
     pub metrics: Metrics<S::Metric>,
 }
 
+impl<S: RuntimeFeature, T, P> Drop for Calls<S, T, P> {
+    fn drop(&mut self) {
+        self.health.error.get_or_init(|| CallFault::Closed);
+        self.health.stop.cancel();
+    }
+}
+
 impl<S: RuntimeFeature + Default, T, P> Default for Calls<S, T, P> {
     fn default() -> Self {
         Self::new(S::default())
@@ -171,6 +178,15 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
     }
     pub fn attachment(&self, id: TaskId) -> Option<&P> {
         self.jobs.get(&id).and_then(|job| job.private.as_ref())
+    }
+    /// Retire this registry permanently. Wake all waiters immediately and hand
+    /// private attachments to the caller for destruction outside the account lock.
+    pub fn retire(&mut self) -> Vec<P> {
+        self.stop(CallFault::Closed);
+        std::mem::take(&mut self.jobs)
+            .into_values()
+            .filter_map(|job| job.private)
+            .collect()
     }
     pub fn fault(&self) -> Option<CallFault> {
         self.health.error.get().copied()
