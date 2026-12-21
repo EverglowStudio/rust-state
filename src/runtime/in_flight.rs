@@ -317,7 +317,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
     pub fn settle(
         &mut self,
         end: Completion<'_, T>,
-        reply: &impl Fn(&T) -> S::Reply,
+        reply: &mut impl FnMut(&T) -> S::Reply,
         withdraw: &impl Fn(TaskId) -> S::Intent,
     ) -> Result<Settlement<P>, CallFault>
     where

@@ -64,7 +64,7 @@ fn admit(
         let result = registry
             .lock()
             .unwrap()
-            .settle(end, &|reply| *reply, &Intent::Withdraw);
+            .settle(end, &mut |reply| *reply, &Intent::Withdraw);
         // The caller owns a retired attachment only after releasing its lock.
         if let Ok(Settlement::Retired(Some(private))) = result {
             drop(private);
@@ -357,7 +357,7 @@ fn unused_run_and_report_may_both_reenter_after_rejection_or_join() {
             registry
                 .lock()
                 .unwrap()
-                .settle(end, &|r| *r, &Intent::Withdraw)
+                .settle(end, &mut |r| *r, &Intent::Withdraw)
                 .unwrap();
         });
         let mut run = move |_: &Request, _| {
@@ -394,7 +394,7 @@ fn incorrect_withdrawal_cannot_start_replacement_work() {
     let mut report = Some(move |end: rust_state::Completion<'_, Reply>| {
         let mut calls = registry.lock().unwrap();
         assert!(matches!(
-            calls.settle(end, &|r| *r, &|_| Intent::Start(8)),
+            calls.settle(end, &mut |r| *r, &|_| Intent::Start(8)),
             Err(CallFault::Terminal)
         ));
         assert!(calls.is_idle());

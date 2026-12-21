@@ -103,7 +103,7 @@ fn settle(owner: &Registry, end: Completion<'_, Response>) {
     owner
         .try_lock()
         .expect("callback must run outside lock")
-        .settle(end, &Response::is_ok, &Intent::Withdraw)
+        .settle(end, &mut Response::is_ok, &Intent::Withdraw)
         .unwrap();
 }
 

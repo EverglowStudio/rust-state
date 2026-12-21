@@ -82,7 +82,7 @@ fn fetch(owner: &Owner, source: Option<oneshot::Receiver<u32>>) -> CallTicket<'s
         registry
             .lock()
             .unwrap()
-            .settle(end, &|value| *value, &Intent::Withdraw)
+            .settle(end, &mut |value| *value, &Intent::Withdraw)
             .unwrap();
     });
     owner

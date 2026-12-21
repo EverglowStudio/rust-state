@@ -12,7 +12,7 @@ fn report(owner: &Owner, completion: Completion<'_, Work>) {
     let mut calls = owner.lock().unwrap();
     #[cfg(candidate)]
     calls
-        .settle(completion, &|work| *work, &Intent::Withdraw)
+        .settle(completion, &mut |work| *work, &Intent::Withdraw)
         .unwrap();
     #[cfg(not(candidate))]
     calls.settle(completion, |work| *work, Intent::Withdraw);
