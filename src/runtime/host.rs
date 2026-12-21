@@ -43,19 +43,33 @@ impl<W> Default for Pending<W> {
     }
 }
 
-type Capture<W> = fn(&W) -> W;
-type Matches<R> = fn(&R, &R) -> bool;
+/// Erase the Sync bound at the external boundary. An engine with only
+/// internal futures still accepts private, non-Clone and non-Sync payloads.
+pub(super) trait Retained<T>: SendOutsideWasm + SyncOutsideWasm {
+    fn value(&self) -> &T;
+}
+impl<T: SendOutsideWasm + SyncOutsideWasm> Retained<T> for T {
+    fn value(&self) -> &T {
+        self
+    }
+}
+
+type Held<T> = Arc<dyn Retained<T>>;
+type Capture<T> = fn(&T) -> Held<T>;
 pub(super) struct Policy<W, R> {
     pub session: u64,
     pub generation: fn(&W) -> Option<u64>,
-    pub copy: Capture<W>,
-    pub copy_reply: Capture<R>,
-    pub same: Matches<R>,
+    pub keep_work: Capture<W>,
+    pub copy: fn(&W) -> W,
+    pub keep_reply: Capture<R>,
+    pub same: fn(&R, &R) -> bool,
     pub capacity: usize,
 }
+
 pub(super) struct Book<W, R> {
-    pub pending: Pending<W>,
-    pub accepted: BTreeMap<TaskRef, R>,
+    pub pending: Pending<Held<W>>,
+    pub accepted: BTreeMap<TaskRef, Held<R>>,
+    pub session: Option<u64>,
 }
 
 impl<W, R> Default for Book<W, R> {
@@ -63,12 +77,32 @@ impl<W, R> Default for Book<W, R> {
         Self {
             pending: Pending::default(),
             accepted: BTreeMap::new(),
+            session: None,
         }
     }
 }
 
-impl<W, R> Book<W, R> {
+impl<W: 'static> Pending<Held<W>> {
+    pub fn materialize(self, copy: fn(&W) -> W) -> Pending<W> {
+        Pending {
+            revision: self.revision,
+            tasks: self.tasks,
+            work: self
+                .work
+                .into_iter()
+                .map(|(id, value)| (id, copy(value.as_ref().value())))
+                .collect(),
+        }
+    }
+}
+
+/// Acknowledgement and eviction never run a product comparison, clone or
+/// destructor under the registry mutex, even for a reentrant host attachment.
+impl<W: 'static, R: 'static> Book<W, R> {
     pub fn disposition(&self, task: TaskRef) -> Disposition {
+        if self.session != Some(task.session) {
+            return Disposition::WrongSource;
+        }
         if self.accepted.contains_key(&task) {
             return Disposition::Accepted;
         }
@@ -79,40 +113,59 @@ impl<W, R> Book<W, R> {
         }
     }
 
-    pub fn inspect(&self, task: TaskRef, reply: &R, policy: &Policy<W, R>) -> Disposition {
-        if task.session != policy.session {
-            return Disposition::WrongSource;
-        }
-        if let Some(prior) = self.accepted.get(&task) {
-            return if (policy.same)(prior, reply) {
+    pub fn inspect(
+        shared: &Mutex<Self>,
+        task: TaskRef,
+        reply: &R,
+        policy: &Policy<W, R>,
+    ) -> (Disposition, u64) {
+        let (mut result, accepted, revision) = {
+            let book = shared.lock().unwrap();
+            let mut disposition = book.disposition(task);
+            if disposition == Disposition::Outstanding && book.accepted.len() >= policy.capacity {
+                disposition = Disposition::Busy;
+            }
+            (
+                disposition,
+                book.accepted.get(&task).cloned(),
+                book.pending.revision,
+            )
+        };
+        if let Some(prior) = accepted {
+            result = if (policy.same)(prior.as_ref().value(), reply) {
                 Disposition::Duplicate
             } else {
                 Disposition::Conflict
             };
         }
-        let result = self.disposition(task);
-        if result == Disposition::Outstanding && self.accepted.len() >= policy.capacity {
-            return Disposition::Busy;
-        }
-        result
+        (result, revision)
     }
 
+    /// Only the actor changes pending work. Readers and acknowledgements may
+    /// run between preparing the next immutable set and committing it.
     pub fn publish<S: Feature<Work = W, Reply = R>>(
-        &mut self,
+        shared: &Mutex<Self>,
         tx: &DispatchBatch<S>,
         policy: &Policy<W, R>,
         hub: &Hub<S>,
-    ) -> bool {
+        host: Option<TaskRef>,
+    ) -> (Pending<Held<W>>, bool) {
+        let mut next = shared.lock().unwrap().pending.clone();
+        if tx.step.admission != Admission::Applied {
+            return (next, false);
+        }
         let mut changed = false;
-        if let Input::Receive { id, .. } = tx.input {
-            changed = self.pending.tasks.remove(&id).is_some();
-            self.pending.work.remove(&id);
+        let mut receipt = None;
+        if let (Some(task), Input::Receive { reply, .. }) = (host, &tx.input) {
+            changed = next.tasks.remove(&task.id).is_some();
+            next.work.remove(&task.id);
+            receipt = Some((task, (policy.keep_reply)(reply)));
         }
         for effect in &tx.step.effects {
             match effect {
                 Effect::Cancel { id } => {
-                    changed |= self.pending.tasks.remove(id).is_some();
-                    self.pending.work.remove(id);
+                    changed |= next.tasks.remove(id).is_some();
+                    next.work.remove(id);
                 }
                 Effect::Run { id, work } if hub.pending().contains(id) => {
                     if let Some(generation) = (policy.generation)(work) {
@@ -121,8 +174,8 @@ impl<W, R> Book<W, R> {
                             generation,
                             id: *id,
                         };
-                        self.pending.tasks.insert(*id, task);
-                        self.pending.work.insert(*id, (policy.copy)(work));
+                        next.tasks.insert(*id, task);
+                        next.work.insert(*id, (policy.keep_work)(work));
                         changed = true;
                     }
                 }
@@ -130,12 +183,17 @@ impl<W, R> Book<W, R> {
             }
         }
         if changed {
-            self.pending.revision = self
-                .pending
+            next.revision = next
                 .revision
                 .checked_add(1)
                 .expect("pending revision exhausted");
+            let previous = {
+                let mut book = shared.lock().unwrap();
+                let replaced = receipt.and_then(|(task, value)| book.accepted.insert(task, value));
+                (std::mem::replace(&mut book.pending, next.clone()), replaced)
+            };
+            drop(previous);
         }
-        changed
+        (next, changed)
     }
 }

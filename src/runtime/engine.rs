@@ -38,8 +38,23 @@ pub struct Publication<'a, S: RuntimeFeature> {
     pub pending_changed: bool,
 }
 
+/// A one-shot executor cannot correct a malformed reply. These values never
+/// include the request, its result or a free-form driver error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverFailure {
+    Invalid(Admission),
+    Interrupted(ActorError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverFault {
+    pub id: TaskId,
+    pub failure: DriverFailure,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloseReport {
+    pub first_failure: Option<DriverFault>,
     pub outcome: Result<(), ActorError>,
     pub cancelled: usize,
     pub draining: usize,
@@ -49,6 +64,7 @@ pub struct CloseReport {
 impl CloseReport {
     pub fn is_clean(&self) -> bool {
         self.outcome.is_ok()
+            && self.first_failure.is_none()
             && self.draining == 0
             && self.outstanding == 0
             && self.unacknowledged == 0
@@ -60,6 +76,7 @@ type RecordingSlot<S> = Arc<Mutex<Option<Recording<S>>>>;
 type HostBook<S> = Arc<Mutex<Book<<S as Feature>::Work, <S as Feature>::Reply>>>;
 type SessionPolicy<S> = Policy<<S as Feature>::Work, <S as Feature>::Reply>;
 type ClockRef = Arc<dyn Clock>;
+type FailureReply<S> = fn(DriverFault, &<S as Feature>::ExpectedReply) -> <S as Feature>::Reply;
 
 trait Observer<S: RuntimeFeature>: SendOutsideWasm {
     fn publish(&mut self, frame: Publication<'_, S>) -> Result<(), ActorError>;
@@ -110,6 +127,8 @@ struct Writer<S: RuntimeFeature> {
     events: Option<EventLog<S::Fact>>,
     retain_terminal_view: bool,
     policy: Option<SessionPolicy<S>>,
+    failure_reply: Option<FailureReply<S>>,
+    reserve: fn(&S, &S::Intent) -> usize,
     host: HostBook<S>,
     report: Arc<Mutex<CloseReport>>,
 }
@@ -194,6 +213,25 @@ impl<S: RuntimeFeature> Message for Dispatch<S> {
     type Reply = ResultOf<S>;
 }
 
+struct Finished<S: RuntimeFeature> {
+    address: ActorRef<Writer<S>>,
+    id: TaskId,
+    result: Result<S::Reply, ActorError>,
+}
+impl<S: RuntimeFeature> Message for Finished<S> {
+    type Reply = ();
+}
+
+impl<S: RuntimeFeature> Handler<Finished<S>> for Writer<S> {
+    type Future<'a> = std::future::Ready<()>;
+    fn handle(&mut self, msg: Finished<S>, ctx: ActorContext) -> Self::Future<'_> {
+        if let Err(error) = self.finish_driver(msg, &ctx) {
+            ctx.fail(error);
+        }
+        std::future::ready(())
+    }
+}
+
 struct Submit<S: RuntimeFeature> {
     address: ActorRef<Writer<S>>,
     intent: S::Intent,
@@ -227,6 +265,43 @@ impl<S: RuntimeFeature> Handler<Submit<S>> for Writer<S> {
 }
 
 impl<S: RuntimeFeature> Writer<S> {
+    fn finish_driver(&mut self, msg: Finished<S>, ctx: &ActorContext) -> Result<(), ActorError> {
+        let id = msg.id;
+        self.jobs.remove(&id);
+        let dispatch = |reply| Dispatch {
+            address: msg.address.clone(),
+            origin: Origin::Driver,
+            input: Input::Receive { id, reply },
+        };
+        let failure = match msg.result {
+            Ok(reply) => match self.apply(dispatch(reply), ctx)?.admission {
+                Admission::Applied | Admission::Stale => return Ok(()),
+                other => DriverFailure::Invalid(other),
+            },
+            Err(_) if !self.hub.pending().contains(&id) => return Ok(()),
+            Err(error) => DriverFailure::Interrupted(error),
+        };
+        let fault = DriverFault { id, failure };
+        self.report
+            .lock()
+            .unwrap()
+            .first_failure
+            .get_or_insert(fault);
+        if let (Some(recover), Some(expected)) = (self.failure_reply, self.hub.store().expected(id))
+        {
+            let reply = recover(fault, expected);
+            if self.apply(dispatch(reply), ctx)?.admission == Admission::Applied {
+                return Ok(());
+            }
+        }
+        // No execution source remains. Never leave this writer accepting
+        // more business while a task has no possible terminal input.
+        Err(match failure {
+            DriverFailure::Invalid(_) => ActorError::ExecutorStopped,
+            DriverFailure::Interrupted(error) => error,
+        })
+    }
+
     fn commit(&mut self, msg: Dispatch<S>, ctx: &ActorContext) -> ResultOf<S> {
         let result = self.apply(msg, ctx);
         if let Err(error) = result {
@@ -237,10 +312,12 @@ impl<S: RuntimeFeature> Writer<S> {
 
     fn apply(&mut self, msg: Dispatch<S>, ctx: &ActorContext) -> ResultOf<S> {
         let host_ref = match (&msg.input, msg.origin) {
-            (Input::Send(_), Origin::Intent) if self.policy.is_some() => {
+            (Input::Send(intent), Origin::Intent) if self.policy.is_some() => {
+                let slots = (self.reserve)(self.hub.state(), intent);
                 let book = self.host.lock().unwrap();
                 if self.policy.as_ref().is_some_and(|policy| {
-                    book.pending.work.len() + book.accepted.len() >= policy.capacity
+                    let used = book.pending.tasks.len() + book.accepted.len();
+                    slots > policy.capacity.saturating_sub(used)
                 }) {
                     return Ok(Decision {
                         sequence: self.hub.store().sequence(),
@@ -254,12 +331,11 @@ impl<S: RuntimeFeature> Writer<S> {
                 None
             }
             (Input::Receive { reply, .. }, Origin::Host(task)) => {
-                let book = self.host.lock().unwrap();
-                let disposition = self
+                let (disposition, revision) = self
                     .policy
                     .as_ref()
-                    .map_or(Disposition::WrongSource, |policy| {
-                        book.inspect(task, reply, policy)
+                    .map_or((Disposition::WrongSource, 0), |policy| {
+                        Book::inspect(&self.host, task, reply, policy)
                     });
                 if disposition != Disposition::Outstanding {
                     let admission = match disposition {
@@ -271,7 +347,7 @@ impl<S: RuntimeFeature> Writer<S> {
                         admission,
                         facts: Vec::new(),
                         revision: self.hub.revision(),
-                        pending_revision: book.pending.revision,
+                        pending_revision: revision,
                         disposition: Some(disposition),
                     });
                 }
@@ -293,34 +369,14 @@ impl<S: RuntimeFeature> Writer<S> {
                 .commit(permit, std::mem::take(&mut batch.metrics));
         }
 
-        if let Input::Receive { id, .. } = &batch.input {
-            if host_ref.is_none() {
-                self.jobs.remove(id);
-                // There is no future left to correct a broken one-shot reply.
-                if !matches!(admission, Admission::Applied | Admission::Stale) {
-                    return Err(ActorError::ExecutorStopped);
-                }
-            }
-        }
         let mut pending = Pending::default();
         let mut pending_changed = false;
         if let Some(policy) = &self.policy {
-            let mut book = self.host.lock().unwrap();
-            if admission == Admission::Applied {
-                pending_changed = book.publish(&batch, policy, &self.hub);
-                if let (Some(task), Input::Receive { reply, .. }) = (host_ref, &batch.input) {
-                    book.accepted.insert(task, (policy.copy_reply)(reply));
-                }
-            }
-            pending.revision = book.pending.revision;
+            let (next, changed) = Book::publish(&self.host, &batch, policy, &self.hub, host_ref);
+            pending_changed = changed;
+            pending.revision = next.revision;
             if self.observe.is_some() {
-                pending.tasks.clone_from(&book.pending.tasks);
-                pending.work = book
-                    .pending
-                    .work
-                    .iter()
-                    .map(|(k, w)| (*k, (policy.copy)(w)))
-                    .collect();
+                pending = next.materialize(policy.copy);
             }
         }
         if batch.changed {
@@ -375,15 +431,15 @@ impl<S: RuntimeFeature> Writer<S> {
                         let reply = tokio::select! {biased;
                             _=managed.cancelled()=>{token.cancel();return Ok(());},
                             _=token.cancelled()=>return Ok(()),
-                            reply=future=>reply?,
+                            reply=future=>reply,
                         };
                         managed
                             .send(
                                 &address,
-                                Dispatch {
+                                Finished {
                                     address: address.clone(),
-                                    origin: Origin::Driver,
-                                    input: Input::Receive { id, reply },
+                                    id,
+                                    result: reply,
                                 },
                             )
                             .await
@@ -391,8 +447,20 @@ impl<S: RuntimeFeature> Writer<S> {
                         Ok(()) => {
                             self.jobs.insert(id, cancel);
                         }
-                        Err(ActorError::Closed) => break,
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            // The step committed. Account for a spawn refusal as
+                            // an explicit failure instead of silently dropping work.
+                            let fault = DriverFault {
+                                id,
+                                failure: DriverFailure::Interrupted(error),
+                            };
+                            self.report
+                                .lock()
+                                .unwrap()
+                                .first_failure
+                                .get_or_insert(fault);
+                            return Err(error);
+                        }
                     }
                 }
             }
@@ -413,6 +481,8 @@ pub struct EngineBuilder<S: RuntimeFeature> {
     capacity: usize,
     clock: ClockRef,
     policy: Option<SessionPolicy<S>>,
+    failure_reply: Option<FailureReply<S>>,
+    reserve: fn(&S, &S::Intent) -> usize,
     observer: Option<Box<dyn Observer<S>>>,
     capture: Option<Capture<S>>,
     events: Option<EventLog<S::Fact>>,
@@ -425,6 +495,8 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             capacity: 32,
             clock: Arc::new(MonotonicClock::default()),
             policy: None,
+            failure_reply: None,
+            reserve: |_, _| 1,
             observer: None,
             capture: None,
             events: None,
@@ -461,6 +533,22 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         self.observer = Some(Box::new(observer));
         self
     }
+    /// Map an executor failure to one independent, typed terminal reply.
+    /// Without a mapper, or if that reply also violates the credential, the
+    /// writer stops and exposes the first protocol fault in its close report.
+    /// Corrections submitted by an external owner never take this path.
+    pub fn on_driver_failure(mut self, reply: FailureReply<S>) -> Self {
+        self.failure_reply = Some(reply);
+        self
+    }
+
+    /// Reserve host handoffs before reducing a normal intent. A single-slot
+    /// producer needs no custom rule. Fan-out producers supply a conservative
+    /// upper bound for that input. Cleanup and completion retain their own path.
+    pub fn reserve_host(mut self, reserve: fn(&S, &S::Intent) -> usize) -> Self {
+        self.reserve = reserve;
+        self
+    }
     /// Select only work assigned to the host. Return its owning generation.
     /// Receipt capacity is a hard bound. At capacity, ack existing receipts
     /// before retrying completion; no existing receipt is evicted.
@@ -471,14 +559,15 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         capacity: NonZeroUsize,
     ) -> Self
     where
-        S::Work: Clone,
-        S::Reply: Clone + PartialEq,
+        S::Work: Clone + SyncOutsideWasm,
+        S::Reply: Clone + PartialEq + SyncOutsideWasm,
     {
         self.policy = Some(Policy {
             session,
             generation: select,
+            keep_work: |work| Arc::new(work.clone()),
             copy: Clone::clone,
-            copy_reply: Clone::clone,
+            keep_reply: |reply| Arc::new(reply.clone()),
             same: PartialEq::eq,
             capacity: capacity.get(),
         });
@@ -511,9 +600,13 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         let recording = capture
             .as_ref()
             .map(|(_, slot): &(_, RecordingSlot<S>)| slot.clone());
-        let host: HostBook<S> = Arc::default();
+        let host: HostBook<S> = Arc::new(Mutex::new(Book {
+            session: self.policy.as_ref().map(|policy| policy.session),
+            ..Book::default()
+        }));
         let report = Arc::new(Mutex::new(CloseReport {
             outcome: Ok(()),
+            first_failure: None,
             cancelled: 0,
             draining: 0,
             outstanding: 0,
@@ -532,6 +625,8 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             events: self.events.clone(),
             retain_terminal_view: self.retain_terminal_view,
             policy: self.policy,
+            failure_reply: self.failure_reply,
+            reserve: self.reserve,
             host: host.clone(),
             report: report.clone(),
         };
@@ -722,7 +817,8 @@ impl<S: RuntimeFeature> Engine<S> {
     where
         S::Work: Clone,
     {
-        self.host.lock().unwrap().pending.clone()
+        let pending = self.host.lock().unwrap().pending.clone();
+        pending.materialize(Clone::clone)
     }
     pub fn disposition(&self, task: TaskRef) -> Disposition {
         self.host.lock().unwrap().disposition(task)
@@ -763,6 +859,9 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     pub fn enable_metrics(&self, enabled: bool) {
         self.metrics.set_enabled(enabled);
+    }
+    pub fn first_driver_failure(&self) -> Option<DriverFault> {
+        self.report.lock().unwrap().first_failure
     }
     pub fn drain_metrics(&self) -> Batch<S::Metric> {
         self.metrics.drain()

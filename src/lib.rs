@@ -153,7 +153,8 @@ pub trait Feature: Sized {
 
     /// Validate a still-active task before consuming it. A rejection leaves the
     /// task active in a Store. An Engine driver only replies once, so a rejected
-    /// reply stops its writer. Model expected failures as valid replies.
+    /// reply requires a separate failure reply or a terminal writer failure.
+    /// Model expected business failures as valid replies.
     fn accepts(&self, id: TaskId, expected: &Self::ExpectedReply, reply: &Self::Reply) -> bool;
 
     /// Optional product invariant shared by deterministic tests and replay.
