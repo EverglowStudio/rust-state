@@ -1,5 +1,6 @@
 use rust_state::{Context, Feature, Input, TaskId, TestStore};
 
+#[cfg_attr(feature = "qa", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Lookup {
     pending: Option<TaskId>,
@@ -9,8 +10,8 @@ impl Feature for Lookup {
     type ExpectedReply = ();
     fn expected(_: &Self::Work) {}
     const SCHEMA: &'static str = "lookup/v1";
-    type Intent = &'static str;
-    type Work = &'static str;
+    type Intent = String;
+    type Work = String;
     type Reply = bool;
     type View = bool;
     type Fact = ();
@@ -24,11 +25,11 @@ impl Feature for Lookup {
         *valid
     }
 
-    fn reduce(&mut self, input: &Input<&'static str, bool>, cx: &mut Context<&'static str, ()>) {
+    fn reduce(&mut self, input: &Input<String, bool>, cx: &mut Context<String, ()>) {
         match input {
-            Input::Send("") => cx.cancel_slot(&mut self.pending),
+            Input::Send(value) if value.is_empty() => cx.cancel_slot(&mut self.pending),
             Input::Send(query) => {
-                cx.run_latest(&mut self.pending, query);
+                cx.run_latest(&mut self.pending, query.clone());
             }
             Input::Receive { .. } => self.pending = None,
         }
@@ -38,20 +39,20 @@ impl Feature for Lookup {
 #[test]
 fn clearing_the_query_cancels_once_and_ignores_a_late_reply() {
     let mut store = TestStore::new(Lookup::default(), false);
-    let id = store.send("rust", |e| {
+    let id = store.send("rust".into(), |e| {
         *e.view = true;
-        e.run_latest(|s| &mut s.pending, "rust")
+        e.run_latest(|s| &mut s.pending, "rust".into())
     });
-    store.send("", |e| {
+    store.send("".into(), |e| {
         e.cancel_slot(|s| &mut s.pending);
         *e.view = false;
     });
-    store.send("", |_| {});
+    store.send("".into(), |_| {});
     store.late(id, true);
     store.finish();
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "runtime", feature = "qa", not(target_arch = "wasm32")))]
 mod engine {
     use super::*;
     use futures_util::{FutureExt, StreamExt, TryStreamExt, poll};
@@ -59,15 +60,24 @@ mod engine {
     use std::{num::NonZeroUsize, time::Duration};
     use tokio::{sync::oneshot, time::timeout};
 
-    const LIMIT: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+    const LIMIT: rust_state::QaLimits = rust_state::QaLimits::new(
+        NonZeroUsize::new(4).unwrap(),
+        NonZeroUsize::new(65536).unwrap(),
+    );
 
     #[test]
     fn native_caller_can_drive_a_recording_without_entering_tokio() {
         assert!(tokio::runtime::Handle::try_current().is_err());
         futures_executor::block_on(async {
-            let engine = Engine::record(Lookup::default(), |_| async { true }, LIMIT).unwrap();
+            let engine = Engine::record(
+                Lookup::default(),
+                |_| async { true },
+                rust_state::QaMode::Full,
+                LIMIT,
+            )
+            .unwrap();
             let mut stream = engine.updates();
-            engine.dispatch("rust").await.unwrap();
+            engine.dispatch("rust".into()).await.unwrap();
             while stream.next().await.unwrap().unwrap().view {}
             let recording = engine.finish_recording().await.unwrap().unwrap();
             assert_eq!(recording.steps(), 2);
@@ -88,13 +98,15 @@ mod engine {
         };
         // Start the writer outside this single-threaded runtime so the reader
         // can close it while the driver is still constructing its future.
-        let engine = std::thread::spawn(move || Engine::record(Lookup::default(), driver, LIMIT))
-            .join()
-            .unwrap()
-            .unwrap();
+        let engine = std::thread::spawn(move || {
+            Engine::record(Lookup::default(), driver, rust_state::QaMode::Full, LIMIT)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
         timeout(Duration::from_secs(2), async {
             let mut stream = engine.updates();
-            let mut dispatch = std::pin::pin!(engine.dispatch("rust"));
+            let mut dispatch = std::pin::pin!(engine.dispatch("rust".into()));
             assert!(poll!(&mut dispatch).is_pending());
             started.await.unwrap();
             assert!(stream.next().await.unwrap().unwrap().view);
@@ -106,7 +118,7 @@ mod engine {
             assert_eq!(dispatch.await, Err(ActorError::Cancelled));
             assert_eq!(recording.steps(), 1);
             assert_eq!(
-                recording.verify().unwrap_err().mismatch,
+                recording.replay().unwrap_err().mismatch,
                 Mismatch::Unfinished(1)
             );
             assert!(
@@ -127,7 +139,7 @@ mod engine {
     async fn a_live_engine_stays_open_when_asked_for_a_recording() {
         let engine = Engine::start(Lookup::default(), |_| async { true }).unwrap();
         assert!(engine.finish_recording().await.unwrap().is_none());
-        engine.dispatch("rust").await.unwrap();
+        engine.dispatch("rust".into()).await.unwrap();
         engine.shutdown().await.unwrap();
     }
 
@@ -145,11 +157,12 @@ mod engine {
                         std::future::pending().await
                     }
                 },
+                rust_state::QaMode::Full,
                 LIMIT,
             )
             .unwrap();
             let mut stream: BoxStream<'_, Result<Published<bool>, ActorError>> = engine.updates();
-            engine.dispatch("rust").await.unwrap();
+            engine.dispatch("rust".into()).await.unwrap();
             assert!(stream.next().await.unwrap().unwrap().view);
 
             // On this single-threaded runtime the actor cannot stop in the first poll.
@@ -163,7 +176,7 @@ mod engine {
             assert!(dropped.await.is_err());
             assert!(stream.next().await.is_none());
             assert_eq!(
-                recording.verify().unwrap_err().mismatch,
+                recording.replay().unwrap_err().mismatch,
                 Mismatch::Unfinished(1)
             );
             assert!(
@@ -181,14 +194,26 @@ mod engine {
     #[tokio::test]
     async fn a_failed_writer_never_returns_a_successful_recording() {
         timeout(Duration::from_secs(2), async {
-            let engine = Engine::record(Lookup::default(), |_| async { false }, LIMIT).unwrap();
+            let engine = Engine::record(
+                Lookup::default(),
+                |_| async { false },
+                rust_state::QaMode::Full,
+                LIMIT,
+            )
+            .unwrap();
             let mut stream = engine.updates();
-            engine.dispatch("rust").await.unwrap();
+            engine.dispatch("rust".into()).await.unwrap();
             let error = stream.by_ref().try_collect::<Vec<_>>().await.unwrap_err();
             assert_eq!(error, ActorError::ExecutorStopped);
             assert!(stream.next().await.is_none());
-            assert_eq!(engine.finish_recording().await.unwrap_err(), error);
-            assert_eq!(engine.finish_recording().await.unwrap_err(), error);
+            assert_eq!(
+                engine.finish_recording().await.unwrap_err(),
+                rust_state::RecordingError::Runtime(error)
+            );
+            assert_eq!(
+                engine.finish_recording().await.unwrap_err(),
+                rust_state::RecordingError::Runtime(error)
+            );
         })
         .await
         .unwrap();

@@ -5,7 +5,9 @@ mod session;
 
 #[cfg(candidate)]
 use rust_state::{QaLimits, QaMode, QaRecorder, QaTape};
-use rust_state::{Recorder, Recording, Store, TransitionOf};
+#[cfg(not(candidate))]
+use rust_state::{Recorder, Recording};
+use rust_state::{Store, TransitionOf};
 use serde::Serialize;
 use session::*;
 use std::{num::NonZeroUsize, time::Instant};
@@ -66,12 +68,14 @@ struct Config {
 
 enum Driver {
     Live(Store<Session>),
+    #[cfg(not(candidate))]
     Full(Recorder<Session>),
     #[cfg(candidate)]
     Qa(QaRecorder<Session>),
 }
 
 enum Tape {
+    #[cfg(not(candidate))]
     Full(Recording<Session>),
     #[cfg(candidate)]
     Qa(QaTape<Session>),
@@ -82,10 +86,11 @@ impl Driver {
         let initial = Session::default();
         match c.mode.as_str() {
             "live" => Self::Live(Store::new(initial)),
+            #[cfg(not(candidate))]
             "full" => Self::Full(Recorder::new(initial, c.frames)),
             #[cfg(candidate)]
-            "qa-full" | "compact" => {
-                let mode = if c.mode == "qa-full" {
+            "full" | "compact" => {
+                let mode = if c.mode == "full" {
                     QaMode::Full
                 } else {
                     QaMode::Compact
@@ -99,6 +104,7 @@ impl Driver {
     fn dispatch(&mut self, time: u64, input: Event) -> TransitionOf<Session> {
         match self {
             Self::Live(store) => store.dispatch_at(time, input),
+            #[cfg(not(candidate))]
             Self::Full(recorder) => recorder.dispatch_at(time, input),
             #[cfg(candidate)]
             Self::Qa(recorder) => recorder.dispatch_at(time, input).unwrap(),
@@ -108,6 +114,7 @@ impl Driver {
     fn store(&self) -> &Store<Session> {
         match self {
             Self::Live(store) => store,
+            #[cfg(not(candidate))]
             Self::Full(recorder) => recorder.store(),
             #[cfg(candidate)]
             Self::Qa(recorder) => recorder.store(),
@@ -117,6 +124,7 @@ impl Driver {
     fn finish(self) -> Option<Tape> {
         match self {
             Self::Live(_) => None,
+            #[cfg(not(candidate))]
             Self::Full(recorder) => Some(Tape::Full(recorder.finish())),
             #[cfg(candidate)]
             Self::Qa(recorder) => Some(Tape::Qa(recorder.finish().unwrap())),
@@ -133,6 +141,7 @@ fn timed<T>(f: impl FnOnce() -> T) -> (T, u64) {
 impl Sample {
     fn replay(&mut self, c: &Config, tape: Tape) {
         let (state, bytes, encode, decode, replay) = match tape {
+            #[cfg(not(candidate))]
             Tape::Full(raw) => {
                 self.frames = raw.steps();
                 self.start_seq = raw.checkpoint_seq();
@@ -187,9 +196,8 @@ fn sample(c: &Config) -> Sample {
     let start = Instant::now();
     let ((outcome, drain_ns, tape), dispatch_ns) = timed(|| {
         if c.case == "calls" {
-            assert!(matches!(c.mode.as_str(), "live" | "full"));
-            let (outcome, recording) = calls::run(c.cycles, (c.mode == "full").then_some(c.frames));
-            (outcome, None, recording.map(Tape::Full))
+            let (outcome, recording) = calls::run(c);
+            (outcome, None, recording)
         } else {
             let mut driver = Driver::new(c);
             let (outcome, drain) = script::Script::new(&mut driver).run(&c.case, c.rows, c.cycles);

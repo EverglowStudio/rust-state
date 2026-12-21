@@ -20,7 +20,6 @@ fn sample(capacity: usize) -> Recorder<Search> {
 fn first_divergence_is_reported_with_no_raw_payload() {
     let valid = serde_json::to_value(sample(4).finish()).unwrap();
     for (pointer, replacement, error, path) in [
-        ("/format", json!(1), Mismatch::Format, "format"),
         ("/schema", json!("other/v1"), Mismatch::Schema, "schema"),
         ("/end_seq", json!(3), Mismatch::Incomplete, "end_seq"),
         (

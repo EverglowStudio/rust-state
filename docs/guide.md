@@ -42,7 +42,7 @@ fn save_after_idle() {
 
 `e.run_latest` 按预期状态里的槽位断言旧任务取消和新任务启动，返回新编号。`e.cancel_slot` 要求槽位有任务且确实取消。再次取消应无变化时用 `|_| {}`。正常回包仍须显式清空槽位。`e.now_ms()` 读取由测试推进的时间。
 
-需要同时验证回放时，用 `TestStore::record` 包住同样的断言。闭包结束时自动检查未完成任务。超出步数上限会立即报告所在步骤，保证测试的所有输入都能回放。需要滚动保留最近几步时用 `Recorder`。只给录制使用可公开的测试数据。
+需要同时验证回放时，用 `TestStore::record` 包住同样的断言。闭包结束时自动检查未完成任务。超出步数上限会立即报告所在步骤，保证测试的所有输入都能回放。需要在内存中滚动保留最近几步时用 `Recorder`。这两种测试入口只限制步骤数，持久化合成录制使用双预算的 `QaRecorder`。只给录制使用可公开的测试数据。
 
 ```rust
 use autosave_consumer::{Draft, SaveRequested, WaitMs};
@@ -87,7 +87,7 @@ cargo add rust-state --git "$url" --rev "$rev"
 | 多次提交、取消与跨端订阅 | 启用 `runtime` 后使用 [Engine](../src/runtime/mod.rs) | 提交确认接纳，业务结果通过快照流返回。退出时关闭会话 |
 | 测试、回放、打点 | [TestStore、Recording 和 Metrics](design.md) | 最终无在途任务，离线回放只校验决策 |
 
-`serde` 可以独立开启，为转换和录制提供序列化支持。业务类型需自行实现相应的序列化与反序列化。`runtime` 提供共享调用和异步会话。两者都需要时，在添加依赖的命令上加 `--features runtime,serde`。
+`serde` 可以独立开启，为转换和内存断言提供序列化支持。业务类型需自行实现相应的序列化与反序列化。`runtime` 提供共享调用和异步会话。异步录制需要 `--features runtime,qa`，其中 `qa` 会开启 `serde`。
 
 使用 `Engine` 或 `Calls` 的业务代码可以从 `rust_state` 导入签名所需的 `ActorError`、`BoxStream`、`BoxFuture`、`SendOutsideWasm` 和 `SyncOutsideWasm`。只有直接使用运行时计时器等其他能力时才需要额外声明 `rust-runtime`，请沿用[根清单](../Cargo.toml)中的 Git 地址和提交号。在最终应用中用 `cargo tree --locked -e normal -i rust-runtime` 确认调用方、状态层与 UniFFI 共享一份运行时。
 
@@ -97,7 +97,7 @@ cargo add rust-state --git "$url" --rev "$rev"
 - `accepts` 只检查任务与回复是否匹配。同一规则管理多个面板时，若回复携带目标，应像[双通道测试](../tests/parallel.rs)那样同时核对目标与任务号。手动驱动的 `Store` 遇到不匹配的回复会保留任务。`Engine` 的驱动只回复一次，违反此契约会终止写入并报告 `ExecutorStopped`。
 - `updates()` 在第一次取值时返回最新视图。慢读者可能跳过“正在加载”。等待可持续观察的结果，例如当前目录的目标页已经出现。一次性确认保存在状态或业务回执中。
 - 停止订阅只影响当前读者。若要单独中止某个面板的请求，给它独立的槽位，由规则调用 `cancel_slot`。见[两个页面共用搜索](platforms.md#两个页面如何共用搜索)。
-- 退出时由会话所有者等待 `shutdown()` 并处理清理错误。录制会话用 `finish_recording()` 一次完成关闭与领取。退出时可以中断在途请求，这时只能用 `replay_prefix()` 检查已经发生的步骤。参见[关闭时仍有工作](../tests/lookup.rs)。
+- 退出时由会话所有者等待 `shutdown()` 并处理清理错误。录制会话用 `finish_recording()` 一次完成关闭与领取。退出时可以中断在途请求，这时只能用 `replay_prefix(active, draining)` 检查已经发生的步骤。参见[关闭时仍有工作](../tests/lookup.rs)。
 
 ## 运行异步搜索和回放
 
@@ -113,14 +113,14 @@ tools/check.sh
 
 ```sh
 dir=$(mktemp -d)
-cargo run --locked --manifest-path demo/Cargo.toml --example replay -- record "$dir/qa.json"
-cargo run --locked --manifest-path demo/Cargo.toml --example replay -- inspect "$dir/qa.json"
-cargo run --locked --manifest-path demo/Cargo.toml --example replay -- verify "$dir/qa.json"
+cargo run --locked --manifest-path demo/Cargo.toml --features qa --example replay -- record "$dir/qa.rsta"
+cargo run --locked --manifest-path demo/Cargo.toml --features qa --example replay -- inspect "$dir/qa.rsta"
+cargo run --locked --manifest-path demo/Cargo.toml --features qa --example replay -- verify "$dir/qa.rsta"
 ```
 
 `inspect` 显示步骤、接纳结果和计数。`record` 和 `verify` 都应输出 `replayed 7 steps, 44 rows`。只有录制命令启动 Actor。验证命令从检查点重算决策，不执行请求，也不写入打点队列。录制文件包含原始输入和状态，只能使用可信的合成数据。
 
-用 `Engine::record` 创建异步录制会话。要验证完整流程，等业务任务全部结清后调用 `engine.finish_recording().await?`。只有一个调用方能拿到 `Some(tape)`，用 `tape.replay()?` 验证。未开启录制或已领取时返回 `None`。若提前关闭时仍有任务，完整验证会返回 `Unfinished`。只想查看中断前的状态时，显式调用 `tape.replay_prefix()?`。两种方法都会检查每个已录步骤，均不会重启任务。异常关闭会返回错误。详见[收尾与回放](design.md#打点与回放的边界)。
+用 `Engine::record(initial, driver, mode, limits)` 创建异步录制会话。传入 `QaMode::Full` 或 `QaMode::Compact`，用 `QaLimits::new(frames, bytes)` 设定保留窗口的帧数和编码字节上限。要验证完整流程，等业务任务全部结清后调用 `engine.finish_recording().await?`。只有一个调用方能拿到 `Some(tape)`，用 `tape.replay()?` 验证。未开启录制或已领取时返回 `None`。若提前关闭时仍有任务，完整验证会返回 `Unfinished`。只想查看中断前的状态时，显式调用 `tape.replay_prefix(active, draining)?` 并列出预期的活动任务号和排空任务号。两种方法都会检查每个已录步骤，均不会重启任务。异常关闭会返回错误。详见[收尾与回放](design.md#打点与回放的边界)。
 
 [检查脚本](../tools/check.sh)覆盖默认、`serde`、`runtime`、全功能、独立消费者和搜索示例。安装 Wasm 目标后也可单独检查两个工作区。
 

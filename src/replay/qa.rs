@@ -1,5 +1,5 @@
 //! Synthetic-data recording with exact encoded byte and frame budgets.
-//! This recorder is deliberately separate from live Store dispatch.
+//! One writer handles explicit synthetic scripts and both runtime drivers.
 mod canonical;
 mod wire;
 
@@ -27,6 +27,18 @@ pub struct QaLimits {
     pub checkpoint_every: NonZeroUsize,
 }
 
+impl QaLimits {
+    /// Start with a checkpoint every 16 frames. A smaller window or byte
+    /// limit can create an earlier boundary. Override checkpoint_every to tune it.
+    pub const fn new(frames: NonZeroUsize, bytes: NonZeroUsize) -> Self {
+        Self {
+            frames,
+            bytes,
+            checkpoint_every: NonZeroUsize::new(16).unwrap(),
+        }
+    }
+}
+
 /// A rolling v3 window. Only the retained checkpoints and frames are kept;
 /// Compact frames never retain a copy of the post-step private state.
 pub struct QaTape<S: Feature> {
@@ -49,25 +61,44 @@ impl<S: Feature> fmt::Debug for QaTape<S> {
     }
 }
 
+enum Boundary {
+    Initial,
+    Full { offset: usize },
+    Compact(Vec<u8>),
+}
+
 impl<S: Feature> QaTape<S> {
+    fn periodic(&self, limits: QaLimits) -> bool {
+        self.segments.back().unwrap().frames.len() >= limits.checkpoint_every.get()
+    }
+
+    fn needs_room(&self, limits: QaLimits, frame_size: usize) -> bool {
+        self.steps() >= limits.frames.get() || frame_size > limits.bytes.get() - self.size
+    }
+
     fn append(
         &mut self,
         limits: QaLimits,
         at: Location,
-        prior: Vec<u8>,
+        prior: Boundary,
         frame: Block,
     ) -> Result<(), Divergence> {
         // Establish the new boundary before discarding any previous frames.
-        let periodic = self.segments.back().unwrap().frames.len() >= limits.checkpoint_every.get();
-        let needs_room = |tape: &Self| {
-            tape.steps() >= limits.frames.get() || frame.size() > limits.bytes.get() - tape.size
-        };
+        let needs_room = |tape: &Self| tape.needs_room(limits, frame.size());
         while self.segments.len() > 1 && needs_room(self) {
             self.evict();
         }
-        if periodic || needs_room(self) {
+        if self.periodic(limits) || needs_room(self) {
+            let checkpoint = match prior {
+                Boundary::Initial => return Err(at.error(Mismatch::Budget, "frame.bytes")),
+                Boundary::Full { offset } => {
+                    let last = self.segments.back().unwrap().frames.last().unwrap();
+                    last.bytes[offset..].to_vec()
+                }
+                Boundary::Compact(bytes) => bytes,
+            };
             let segment = Segment {
-                checkpoint: Block::checkpoint(prior),
+                checkpoint: Block::checkpoint(checkpoint),
                 frames: Vec::new(),
             };
             let overhead = Self::header_size() + segment.size();
@@ -97,31 +128,25 @@ impl<S: Feature> QaTape<S> {
     }
 }
 
-/// Explicit recording for synthetic, canonically serializable fixtures.
-/// An encoding, invariant or budget failure permanently interrupts the
-/// recording. Neither further dispatches nor finish can return a partial tape.
-pub struct QaRecorder<S: Feature> {
-    store: Store<S>,
+/// The only retained data between calls are the encoded segments. Prepare
+/// Compact inputs before mutation so the exact frame size is known. Full
+/// keeps the offset of the previous post-state in its final encoded frame.
+/// A failure drops all segments and stays terminal.
+pub(crate) struct Window<S: Feature> {
     limits: QaLimits,
-    tape: QaTape<S>,
-    interrupted: Option<Divergence>,
+    tape: Result<QaTape<S>, Divergence>,
+    prior: Boundary,
+    timed_input: Vec<u8>,
 }
 
-impl<S: Feature> QaRecorder<S>
-where
-    Store<S>: Serialize,
-    TransitionOf<S>: Serialize,
-    S::Intent: Serialize,
-    S::Reply: Serialize,
-{
-    pub fn new(initial: S, mode: QaMode, limits: QaLimits) -> Result<Self, Divergence> {
-        Self::from_store(Store::new(initial), mode, limits)
-    }
-
-    pub fn from_store(store: Store<S>, mode: QaMode, limits: QaLimits) -> Result<Self, Divergence> {
-        verify_checkpoint(&store)?;
-        let at = Location::of(&store);
-        let checkpoint = encode(&store).map_err(|_| at.error(Mismatch::Encoding, "checkpoint"))?;
+impl<S: Feature> Window<S> {
+    pub(crate) fn new(store: &Store<S>, mode: QaMode, limits: QaLimits) -> Result<Self, Divergence>
+    where
+        Store<S>: Serialize,
+    {
+        verify_checkpoint(store)?;
+        let at = Location::of(store);
+        let checkpoint = encode(store).map_err(|_| at.error(Mismatch::Encoding, "checkpoint"))?;
         let segment = Segment {
             checkpoint: Block::checkpoint(checkpoint),
             frames: Vec::new(),
@@ -139,10 +164,110 @@ where
             marker: PhantomData,
         };
         Ok(Self {
-            store,
             limits,
-            tape,
-            interrupted: None,
+            tape: Ok(tape),
+            prior: Boundary::Initial,
+            timed_input: Vec::new(),
+        })
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        store: &Store<S>,
+        time_ms: u64,
+        input: &Input<S::Intent, S::Reply>,
+    ) -> bool
+    where
+        Store<S>: Serialize,
+        S::Intent: Serialize,
+        S::Reply: Serialize,
+    {
+        let Ok(tape) = &self.tape else { return false };
+        let mut at = Location::of(store);
+        if at.seq == u64::MAX {
+            self.tape = Err(at.error(Mismatch::Sequence(at.seq), "step.seq"));
+            return false;
+        }
+        if tape.mode == QaMode::Compact {
+            at.seq += 1;
+            let Ok(bytes) = encode(&(time_ms, input)) else {
+                self.tape = Err(at.error(Mismatch::Encoding, "input"));
+                return false;
+            };
+            if tape.steps() > 0
+                && (tape.periodic(self.limits)
+                    || tape.needs_room(self.limits, Block::encoded_size(bytes.len())))
+            {
+                let Ok(checkpoint) = encode(store) else {
+                    self.tape = Err(at.error(Mismatch::Encoding, "checkpoint"));
+                    return false;
+                };
+                self.prior = Boundary::Compact(checkpoint);
+            }
+            self.timed_input = bytes;
+        }
+        true
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        store: &Store<S>,
+        step: &crate::Step<S::Work, S::Fact>,
+        transition: &impl Serialize,
+    ) where
+        Store<S>: Serialize,
+    {
+        let Ok(tape) = &mut self.tape else { return };
+        let prior = std::mem::replace(&mut self.prior, Boundary::Initial);
+        let timed = std::mem::take(&mut self.timed_input);
+        let at = Location::of(store);
+        let capture = || {
+            check(store, step, None).map_err(|path| at.error(Mismatch::State(at.seq), path))?;
+            let (full, offset) = canonical::frame(transition, store)
+                .map_err(|_| at.error(Mismatch::Encoding, "frame"))?;
+            let hash = digest(&full);
+            let bytes = match tape.mode {
+                QaMode::Full => full,
+                QaMode::Compact => timed,
+            };
+            tape.append(self.limits, at, prior, Block { bytes, hash })?;
+            Ok(offset)
+        };
+        match capture() {
+            Ok(offset) if tape.mode == QaMode::Full => self.prior = Boundary::Full { offset },
+            Ok(_) => {}
+            Err(error) => self.tape = Err(error),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<QaTape<S>, Divergence> {
+        self.tape
+    }
+}
+
+/// Explicit recording for synthetic, canonically serializable fixtures.
+/// A failure permanently interrupts capture. Finish cannot return a prefix
+/// disguised as a successful recording.
+pub struct QaRecorder<S: Feature> {
+    store: Store<S>,
+    window: Window<S>,
+}
+
+impl<S: Feature> QaRecorder<S>
+where
+    Store<S>: Serialize,
+    TransitionOf<S>: Serialize,
+    S::Intent: Serialize,
+    S::Reply: Serialize,
+{
+    pub fn new(initial: S, mode: QaMode, limits: QaLimits) -> Result<Self, Divergence> {
+        Self::from_store(Store::new(initial), mode, limits)
+    }
+
+    pub fn from_store(store: Store<S>, mode: QaMode, limits: QaLimits) -> Result<Self, Divergence> {
+        Ok(Self {
+            window: Window::new(&store, mode, limits)?,
+            store,
         })
     }
 
@@ -155,49 +280,17 @@ where
         time_ms: u64,
         input: Input<S::Intent, S::Reply>,
     ) -> Result<TransitionOf<S>, Divergence> {
-        if let Some(error) = &self.interrupted {
-            return Err(error.clone());
+        if !self.window.prepare(&self.store, time_ms, &input) {
+            return Err(self.window.tape.as_ref().unwrap_err().clone());
         }
-        let result = self.record(time_ms, input);
-        if let Err(error) = &result {
-            self.interrupted = Some(error.clone());
-        }
-        result
-    }
-
-    fn record(
-        &mut self,
-        time_ms: u64,
-        input: Input<S::Intent, S::Reply>,
-    ) -> Result<TransitionOf<S>, Divergence> {
-        let at = Location::of(&self.store);
-        if at.seq == u64::MAX {
-            return Err(at.error(Mismatch::Sequence(at.seq), "step.seq"));
-        }
-        let prior = encode(&self.store).map_err(|_| at.error(Mismatch::Encoding, "checkpoint"))?;
         let tx = self.store.dispatch_at(time_ms, input);
-        let at = Location::of(&self.store);
-        check(&self.store, &tx.step, None)
-            .map_err(|path| at.error(Mismatch::State(at.seq), path))?;
-        let full =
-            encode(&(&tx, &self.store)).map_err(|_| at.error(Mismatch::Encoding, "frame"))?;
-        let hash = digest(&full);
-        let bytes = match self.tape.mode {
-            QaMode::Full => full,
-            QaMode::Compact => {
-                encode(&(time_ms, &tx.input)).map_err(|_| at.error(Mismatch::Encoding, "input"))?
-            }
-        };
-        self.tape
-            .append(self.limits, at, prior, Block { bytes, hash })?;
+        self.window.append(&self.store, &tx.step, &tx);
+        self.window.tape.as_ref().map_err(Clone::clone)?;
         Ok(tx)
     }
 
     pub fn finish(self) -> Result<QaTape<S>, Divergence> {
-        match self.interrupted {
-            Some(error) => Err(error),
-            None => Ok(self.tape),
-        }
+        self.window.finish()
     }
 }
 
@@ -290,12 +383,37 @@ where
         verify_end(store, self.steps() == 0, active, draining)
     }
 
+    /// Decode an explicitly requested, byte-bounded Full tape into the
+    /// in-memory test oracle for typed comparisons and fault injection.
+    /// This allocates the private snapshots. Live capture never does so.
+    pub fn full_oracle(&self) -> Result<super::Recording<S>, Divergence> {
+        let checkpoint = self.initial()?;
+        let mut frames = VecDeque::new();
+        self.visit_full(|frame| {
+            frames.push_back(frame);
+            Ok(())
+        })?;
+        Ok(super::Tape {
+            schema: S::SCHEMA.into(),
+            checkpoint,
+            end_seq: self.end,
+            frames,
+        })
+    }
+
     /// Inspect decoded Full observations without executing application code.
     /// Supply independent expectations and return only a static field path
     /// for the first difference. The callback sees sensitive fixture values.
     pub fn inspect_full(
         &self,
         mut inspect: impl FnMut(&TransitionOf<S>, &Store<S>) -> Result<(), &'static str>,
+    ) -> Result<(), Divergence> {
+        self.visit_full(|frame| inspect(&frame.transition, &frame.after))
+    }
+
+    fn visit_full(
+        &self,
+        mut inspect: impl FnMut(Frame<S, TransitionOf<S>>) -> Result<(), &'static str>,
     ) -> Result<(), Divergence> {
         let mut at = Location {
             schema: S::SCHEMA,
@@ -316,7 +434,11 @@ where
             if digest(&block.bytes) != block.hash {
                 return Err(at.error(Mismatch::Digest(at.seq), "frame.digest"));
             }
-            inspect(&tx, &after).map_err(|path| at.error(Mismatch::Expectation(at.seq), path))?;
+            inspect(Frame {
+                transition: tx,
+                after,
+            })
+            .map_err(|path| at.error(Mismatch::Expectation(at.seq), path))?;
         }
         Ok(())
     }
@@ -335,7 +457,7 @@ where
             let (time, input): TimedInput<S> =
                 decode(&block.bytes).map_err(|_| at.error(Mismatch::Encoding, "input"))?;
             let _ = recorder.dispatch_at(time, input)?;
-            if recorder.tape.start != self.start {
+            if recorder.window.tape.as_ref().map_err(Clone::clone)?.start != self.start {
                 return Err(at.error(Mismatch::Budget, "window"));
             }
         }

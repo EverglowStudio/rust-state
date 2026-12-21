@@ -183,8 +183,14 @@ def process(args, exe, key, prefix):
         if mode == "live":
             if sample["bytes"] or sample["frames"] or sample["state_clones"]:
                 raise ValueError(f"unexpected live recording at {path} sample {i}")
-        elif mode == "full" and sample["frames"] != min(oracle["steps"], args.frames):
+        elif side == "old" and mode == "full" and sample["frames"] != min(oracle["steps"], args.frames):
             raise ValueError(f"unexpected Full suffix at {path} sample {i}")
+        if side == "new" and mode != "live":
+            if (sample["state_clones"] or sample["retained_states"]
+                    or not 0 < sample["bytes"] <= args.bytes
+                    or not 0 < sample["frames"] <= args.frames
+                    or sample["start_seq"] + sample["frames"] != oracle["steps"]):
+                raise ValueError(f"unexpected bounded QA window at {path} sample {i}: {sample}")
         if sample["frames"]:
             sample["ns_per_replayed_frame"] = sample["replay_ns"] / sample["frames"]
         sample["ns_per_step"] = sample["dispatch_ns"] / oracle["steps"]
@@ -260,11 +266,8 @@ def collect(args, binaries):
                 if any(item["investigate"] for item in comparisons.values()):
                     record["repeat"] = paired(case, rows, mode, "repeat")
                 results.append(record)
-            if case != "calls":
-                for pair in range(1, args.pairs + 1):
-                    modes = ["qa-full", "compact"]
-                    for mode in modes if pair % 2 else reversed(modes):
-                        run(case, rows, mode, "new", "absolute", pair)
+            for pair in range(1, args.pairs + 1):
+                run(case, rows, "compact", "new", "absolute", pair)
             save(args.out / "paired.json", results)
             (args.out / "summary.md").write_text("\n".join(table) + "\n")
 

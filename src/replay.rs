@@ -1,4 +1,6 @@
-//! Bounded QA recordings. No disk access, executors or telemetry sinks.
+//! Frame-limited, typed test oracles. The optional serde representation lets
+//! tests mutate individual fields in memory. It has no wire version or byte
+//! budget. Use the qa feature's QaTape for bounded, persistent synthetic data.
 use super::{
     Admission, Check, Effect, Feature, Input, Store, TaskId, Transition, TransitionOf, check,
     testing::{Location, declared},
@@ -9,8 +11,6 @@ use std::{collections::VecDeque, fmt, num::NonZeroUsize};
 pub mod qa;
 #[cfg(test)]
 mod tests;
-
-pub(crate) const FORMAT: u32 = 3;
 
 #[derive(Clone)]
 #[cfg_attr(
@@ -29,7 +29,8 @@ struct Frame<S: Feature, T> {
     after: Store<S>,
 }
 
-/// Contains raw inputs and full private state. Only for trusted synthetic QA data.
+/// Typed test assertions containing raw inputs and full private state.
+/// The serde projection is only for in-memory fault injection.
 #[derive(Clone)]
 #[cfg_attr(
     feature = "serde",
@@ -43,7 +44,6 @@ struct Frame<S: Feature, T> {
     )
 )]
 pub struct Tape<S: Feature, T> {
-    format: u32,
     schema: String,
     checkpoint: Store<S>,
     end_seq: u64,
@@ -160,7 +160,9 @@ impl std::error::Error for Divergence {}
 
 pub type Recording<S> = Tape<S, TransitionOf<S>>;
 
-/// Explicit QA wrapper. Normal Store dispatch never clones the full state.
+/// Programmatic test oracle for small synthetic cases, including features
+/// without a codec. Keeps full typed snapshots for field-by-field assertions.
+/// Use QaRecorder with the qa feature when recording a bounded wire window.
 pub struct Recorder<S: Feature> {
     store: Store<S>,
     limit: NonZeroUsize,
@@ -170,7 +172,6 @@ pub struct Recorder<S: Feature> {
 impl<S: Feature + Clone> Recording<S> {
     pub(crate) fn start(store: &Store<S>) -> Self {
         Self {
-            format: FORMAT,
             schema: S::SCHEMA.to_owned(),
             checkpoint: store.clone(),
             end_seq: store.seq,
@@ -354,9 +355,6 @@ where
         property: Option<Check<S>>,
     ) -> Result<S, Divergence> {
         let at = Location::of(&self.checkpoint);
-        if self.format != FORMAT {
-            return Err(at.error(Mismatch::Format, "format"));
-        }
         if self.schema != S::SCHEMA {
             return Err(at.error(Mismatch::Schema, "schema"));
         }

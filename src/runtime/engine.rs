@@ -1,8 +1,9 @@
 //! Single writer execution on rust-runtime. Delivery cursors, ordinary calls,
 //! durable host requests and cleanup are deliberately independent.
-use super::capture::Capture;
 use super::host::{Book, Policy};
 use super::*;
+#[cfg(feature = "qa")]
+use crate::{Divergence, QaLimits, QaMode, QaTape, runtime::capture::Capture};
 use futures_util::{StreamExt, stream};
 use rust_runtime::actor::{
     self, Actor, ActorContext, ActorOwner, ActorRef, Handler, Message, TrySendError,
@@ -81,7 +82,8 @@ impl CloseReport {
 }
 
 type ResultOf<S> = Result<Decision<<S as Feature>::Fact>, ActorError>;
-type RecordingSlot<S> = Arc<Mutex<Option<Recording<S>>>>;
+#[cfg(feature = "qa")]
+type RecordingSlot<S> = Arc<Mutex<Option<Result<QaTape<S>, Divergence>>>>;
 type HostBook<S> = Arc<Mutex<Book<<S as Feature>::Work, <S as Feature>::Reply>>>;
 type SessionPolicy<S> = Policy<<S as Feature>::Work, <S as Feature>::Reply>;
 type ClockRef = Arc<dyn Clock>;
@@ -135,6 +137,7 @@ struct Writer<S: RuntimeFeature> {
     epoch: u64,
     metrics: SharedMetrics<S::Metric>,
     views: watch::Sender<Option<Published<S::View>>>,
+    #[cfg(feature = "qa")]
     capture: Option<(Capture<S>, RecordingSlot<S>)>,
     observe: Option<Box<dyn Observer<S>>>,
     events: Option<EventLog<S::Fact>>,
@@ -167,8 +170,9 @@ impl<S: RuntimeFeature> Drop for Writer<S> {
         if let Some(events) = &self.events {
             events.close();
         }
+        #[cfg(feature = "qa")]
         if let Some((capture, slot)) = self.capture.take() {
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture.tape);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture.finish());
         }
     }
 }
@@ -409,9 +413,15 @@ impl<S: RuntimeFeature> Writer<S> {
                 });
             }
         }
-        self.hub
-            .enable_metrics(permit.is_some() || self.capture.is_some());
         let now = self.epoch.saturating_add(self.clock.now_ms());
+        let collect = permit.is_some();
+        #[cfg(feature = "qa")]
+        let collect = self
+            .capture
+            .as_mut()
+            .is_some_and(|(capture, _)| capture.prepare(self.hub.store(), now, &msg.input))
+            || collect;
+        self.hub.enable_metrics(collect);
         let mut batch = self.hub.apply(msg.input, now);
         let admission = batch.step.admission;
         let mut pending = Pending::default();
@@ -452,6 +462,7 @@ impl<S: RuntimeFeature> Writer<S> {
                 pending = next.materialize(policy.copy);
             }
         }
+        #[cfg(feature = "qa")]
         if let Some((capture, _)) = &mut self.capture {
             capture.append(self.hub.store(), &batch);
         }
@@ -583,6 +594,7 @@ pub struct EngineBuilder<S: RuntimeFeature> {
     followups: fn(&S, &S::Reply) -> usize,
     private: fn(&S::Work) -> usize,
     observer: Option<Box<dyn Observer<S>>>,
+    #[cfg(feature = "qa")]
     capture: Option<Capture<S>>,
     events: Option<EventLog<S::Fact>>,
     retain_terminal_view: bool,
@@ -599,6 +611,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             followups: |_, _| 0,
             private: |_| 0,
             observer: None,
+            #[cfg(feature = "qa")]
             capture: None,
             events: None,
             retain_terminal_view: false,
@@ -694,16 +707,15 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         });
         self
     }
-    pub fn record(mut self, limit: NonZeroUsize) -> Self
+    /// Capture synthetic dispatches, including host completions, under both
+    /// budgets. Reject an oversize initial checkpoint before starting a writer.
+    #[cfg(feature = "qa")]
+    pub fn record(mut self, mode: QaMode, limits: QaLimits) -> Result<Self, Divergence>
     where
-        S: Clone,
-        S::Intent: Clone,
-        S::Reply: Clone,
-        S::Work: Clone,
-        S::Metric: Clone,
+        S: Recordable,
     {
-        self.capture = Some(Capture::new(self.hub.store(), limit));
-        self
+        self.capture = Some(Capture::new(self.hub.store(), mode, limits)?);
+        Ok(self)
     }
     pub fn start<Fut>(
         self,
@@ -717,7 +729,9 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             view: self.hub.view().clone(),
         }));
         let metrics = SharedMetrics::default();
+        #[cfg(feature = "qa")]
         let capture = self.capture.map(|capture| (capture, Arc::default()));
+        #[cfg(feature = "qa")]
         let recording = capture
             .as_ref()
             .map(|(_, slot): &(_, RecordingSlot<S>)| slot.clone());
@@ -743,6 +757,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             clock: self.clock,
             metrics: metrics.clone(),
             views: tx,
+            #[cfg(feature = "qa")]
             capture,
             observe: self.observer,
             events: self.events.clone(),
@@ -767,6 +782,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             inbox,
             views,
             metrics,
+            #[cfg(feature = "qa")]
             recording,
             host,
             events: self.events,
@@ -854,6 +870,7 @@ pub struct Engine<S: RuntimeFeature> {
     inbox: Inbox<S>,
     views: watch::Receiver<Option<Published<S::View>>>,
     metrics: SharedMetrics<S::Metric>,
+    #[cfg(feature = "qa")]
     recording: Option<RecordingSlot<S>>,
     events: Option<EventLog<S::Fact>>,
     host: HostBook<S>,
@@ -884,25 +901,24 @@ impl<S: RuntimeFeature> Engine<S> {
             async move { Ok(reply.await) }
         })
     }
+    /// Start an actor with an explicit synthetic QA window.
+    #[cfg(feature = "qa")]
     pub fn record<Fut>(
         initial: S,
         mut driver: impl FnMut(S::Work) -> Fut + SendOutsideWasm + 'static,
-        limit: NonZeroUsize,
-    ) -> Result<Self, ActorError>
+        mode: QaMode,
+        limits: QaLimits,
+    ) -> Result<Self, RecordingError>
     where
-        S: Clone,
-        S::Intent: Clone,
-        S::Reply: Clone,
-        S::Work: Clone,
-        S::Metric: Clone,
+        S: Recordable,
         Fut: Future<Output = S::Reply> + SendOutsideWasm + 'static,
     {
-        Self::builder(initial)
-            .record(limit)
+        Ok(Self::builder(initial)
+            .record(mode, limits)?
             .start(move |_, work, _| {
                 let reply = driver(work);
                 async move { Ok(reply.await) }
-            })
+            })?)
     }
     pub fn inbox(&self) -> Inbox<S> {
         self.inbox.clone()
@@ -1081,12 +1097,15 @@ impl<S: RuntimeFeature> Engine<S> {
         }
     }
 
-    pub async fn finish_recording(&self) -> Result<Option<Recording<S>>, ActorError> {
+    /// Stop the writer and take the designated reader's result exactly once.
+    /// An interrupted capture returns its first failure, never a partial tape.
+    #[cfg(feature = "qa")]
+    pub async fn finish_recording(&self) -> Result<Option<QaTape<S>>, RecordingError> {
         let Some(slot) = &self.recording else {
             return Ok(None);
         };
         self.shutdown().await?;
-        Ok(slot.lock().unwrap().take())
+        Ok(slot.lock().unwrap().take().transpose()?)
     }
     /// Freeze new normal admissions. Host completions and the final sequence
     /// of product-defined cleanup inputs remain available until wait().

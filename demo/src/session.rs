@@ -1,7 +1,9 @@
 use crate::{Intent, Metric, Search, SearchView, catalog};
 use futures_util::StreamExt;
-use rust_state::{ActorError, BoxStream, Engine, Published, Recording};
-use std::{num::NonZeroUsize, sync::Arc};
+use rust_state::{ActorError, BoxStream, Engine, Published};
+#[cfg(feature = "qa")]
+use rust_state::{QaLimits, QaMode, QaTape, RecordingError};
+use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum SessionError {
@@ -94,14 +96,15 @@ impl Session {
     }
 }
 
+#[cfg(feature = "qa")]
 impl Session {
     /// Intentionally absent from generated bindings.
-    pub fn record_for_qa(limit: NonZeroUsize) -> Result<Arc<Self>, SessionError> {
-        let engine = Engine::record(Search::default(), catalog::execute, limit)?;
+    pub fn record_for_qa(mode: QaMode, limits: QaLimits) -> Result<Arc<Self>, RecordingError> {
+        let engine = Engine::record(Search::default(), catalog::execute, mode, limits)?;
         Ok(Arc::new(Self { engine }))
     }
 
-    pub async fn finish_recording(&self) -> Result<Option<Recording<Search>>, SessionError> {
-        Ok(self.engine.finish_recording().await?)
+    pub async fn finish_recording(&self) -> Result<Option<QaTape<Search>>, RecordingError> {
+        self.engine.finish_recording().await
     }
 }

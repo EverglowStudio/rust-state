@@ -1,6 +1,9 @@
 //! Share in-flight work or run a long-lived actor on the caller's executor.
 mod call_feature;
+#[cfg(feature = "qa")]
 mod capture;
+#[cfg(feature = "qa")]
+pub use capture::{Recordable, RecordingError};
 mod clock;
 mod engine;
 mod events;
@@ -8,8 +11,7 @@ mod host;
 mod in_flight;
 
 use crate::{
-    Admission, Batch, DispatchBatch, Effect, Feature, Hub, Input, Recording, SharedMetrics, Store,
-    TaskId,
+    Admission, Batch, DispatchBatch, Effect, Feature, Hub, Input, SharedMetrics, Store, TaskId,
 };
 use rust_runtime::{
     BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SyncOutsideWasm, actor::ActorError,

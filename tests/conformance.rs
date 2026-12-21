@@ -8,6 +8,7 @@ mod drivers;
 
 use rust_state::{Context, Feature, Input, Step, TaskId};
 
+#[cfg_attr(feature = "qa", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Intent {
     Start(u8),
@@ -20,6 +21,7 @@ enum Intent {
     Missing,
 }
 
+#[cfg_attr(feature = "qa", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fact {
     Join(TaskId),
@@ -30,6 +32,7 @@ enum Fact {
     Withdrawn,
 }
 
+#[cfg_attr(feature = "qa", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Reply {
     key: u8,
@@ -45,6 +48,7 @@ const WRONG: Reply = Reply {
     accepted: true,
 };
 
+#[cfg_attr(feature = "qa", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Request {
     active: Option<(TaskId, u8, u64)>,
@@ -144,4 +148,9 @@ impl Feature for Request {
             _ => rust_state::reduce_call(self, input, cx),
         }
     }
+}
+
+#[cfg(feature = "qa")]
+fn limits(frames: usize) -> rust_state::QaLimits {
+    rust_state::QaLimits::new(frames.try_into().unwrap(), 65536usize.try_into().unwrap())
 }

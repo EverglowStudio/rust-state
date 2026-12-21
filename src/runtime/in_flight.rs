@@ -1,14 +1,15 @@
-use super::{Clock, MonotonicClock, RuntimeFeature, capture::Capture};
+use super::{Clock, MonotonicClock, RuntimeFeature};
 use crate::{
-    Admission, CallFeature, DispatchBatch, Effect, Hub, Input, Metrics, Recording, Store, TaskId,
-    reduce_call,
+    Admission, CallFeature, DispatchBatch, Effect, Hub, Input, Metrics, Store, TaskId, reduce_call,
 };
+#[cfg(feature = "qa")]
+use crate::{Divergence, QaLimits, QaMode, QaTape, Recordable, runtime::capture::Capture};
 use futures_util::{
     FutureExt,
     future::{Shared, WeakShared},
 };
 use rust_runtime::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::collections::BTreeMap;
 
 use rust_runtime::CancellationToken;
 use std::sync::{Arc, OnceLock};
@@ -97,6 +98,7 @@ struct Job<T, P> {
 /// Only the returned futures own the work. Poll and drop them outside the lock.
 pub struct Calls<S: RuntimeFeature, T, P = ()> {
     hub: Hub<S>,
+    #[cfg(feature = "qa")]
     qa: Option<Capture<S>>,
     clock: Box<dyn Clock>,
     jobs: BTreeMap<TaskId, Job<T, P>>,
@@ -121,6 +123,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
     pub fn new(initial: S) -> Self {
         Self {
             hub: Hub::new(initial),
+            #[cfg(feature = "qa")]
             qa: None,
             clock: Box::new(MonotonicClock::default()),
             jobs: BTreeMap::new(),
@@ -142,28 +145,37 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         self.jobs.is_empty() && self.hub.pending().is_empty() && self.hub.draining().is_empty()
     }
 
-    pub fn record(&mut self, limit: NonZeroUsize)
+    /// Begin an explicitly budgeted synthetic recording from the current Store.
+    #[cfg(feature = "qa")]
+    pub fn record(&mut self, mode: QaMode, limits: QaLimits) -> Result<(), Divergence>
     where
-        S: Clone,
-        S::Intent: Clone,
-        S::Reply: Clone,
-        S::Work: Clone,
-        S::Metric: Clone,
+        S: Recordable,
     {
-        self.qa = Some(Capture::new(self.store(), limit));
+        self.qa = Some(Capture::new(self.store(), mode, limits)?);
+        Ok(())
     }
 
-    pub fn finish_recording(&mut self) -> Option<Recording<S>> {
-        self.qa.take().map(|qa| qa.tape)
+    /// A failed capture never yields a partial window. Calls keep running.
+    #[cfg(feature = "qa")]
+    pub fn finish_recording(&mut self) -> Result<Option<QaTape<S>>, Divergence> {
+        self.qa.take().map(Capture::finish).transpose()
     }
 
     fn dispatch(&mut self, input: Input<S::Intent, S::Reply>) -> DispatchBatch<S>
     where
         S: CallFeature,
     {
-        self.hub
-            .enable_metrics(self.metrics.enabled() || self.qa.is_some());
-        let tx = self.hub.apply_with(input, self.clock.now_ms(), reduce_call);
+        let now = self.clock.now_ms();
+        let collect = self.metrics.enabled();
+        #[cfg(feature = "qa")]
+        let collect = self
+            .qa
+            .as_mut()
+            .is_some_and(|qa| qa.prepare(self.hub.store(), now, &input))
+            || collect;
+        self.hub.enable_metrics(collect);
+        let tx = self.hub.apply_with(input, now, reduce_call);
+        #[cfg(feature = "qa")]
         if let Some(qa) = &mut self.qa {
             qa.append(self.hub.store(), &tx);
         }

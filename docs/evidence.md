@@ -24,7 +24,7 @@
 | --- | --- |
 | crate 和功能开关 | `rust-state` 默认包含内核、TCA 式测试、回放与指标，`runtime` 功能开启异步会话，业务包定义具体 DTO |
 | 通用异步执行器 | [Engine](../src/runtime/mod.rs) 通过 rust-runtime 的 Actor 串行处理输入，在托管任务中执行可取消工作 |
-| 回放容量 | [录制器](../src/replay.rs)把移出帧的步后状态、时间和任务表作为检查点。[容量为 1 的测试](../demo/tests/replay.rs)从在途任务恢复 |
+| 回放容量 | [真实驱动](../tests/runtime_recording.rs)和合成脚本共用双预算录制窗口。另有[内存断言](../demo/tests/replay.rs)从在途任务恢复 |
 | 打点管线 | [纯指标映射](../demo/src/search.rs)与[授权缓冲](../src/metrics.rs)分开，回放校验映射但不采集 |
 | 多端绑定 | [会话接口](../demo/src/session.rs) 提供 `BoxStream`。[生成脚本](../tools/build-bindgen.sh)构建与演示版本相同的 UniFFI CLI，生成各端绑定 |
 

@@ -2,24 +2,26 @@
 use rust_state::{Context, Feature, Input, TaskId, TestStore};
 use std::num::NonZeroUsize;
 
+#[cfg_attr(feature = "qa", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Default, PartialEq)]
 struct Panes {
     tasks: [Option<TaskId>; 2],
     values: [u32; 2],
 }
 
+#[cfg_attr(feature = "qa", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy)]
 enum Edit {
     Load(usize),
     Cancel(usize),
 }
 
-// The live recorder keeps a copy before moving the command to the driver.
-// The pure test also compiles with a non-cloneable command.
-#[cfg_attr(feature = "runtime", derive(Clone))]
+// Capture borrows this command before transferring it to the driver.
+#[cfg_attr(feature = "qa", derive(serde::Serialize, serde::Deserialize))]
 #[derive(PartialEq)]
 struct Fetch(usize);
 
+#[cfg_attr(feature = "qa", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Loaded {
     pane: usize,
@@ -163,7 +165,7 @@ fn a_recorded_test_must_retain_every_step() {
 }
 
 /// The same feature can also run on a real mailbox and use a synthetic QA tape.
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "runtime", feature = "qa", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn live_panes_cancel_one_load_and_report_the_other_only_once() {
     use futures_util::StreamExt;
@@ -177,7 +179,16 @@ async fn live_panes_cancel_one_load_and_report_the_other_only_once() {
         let reply = calls[pane].take().unwrap();
         async move { (pane, reply.await.unwrap()) }
     };
-    let engine = Engine::record(Panes::default(), fetch, NonZeroUsize::new(4).unwrap()).unwrap();
+    let engine = Engine::record(
+        Panes::default(),
+        fetch,
+        rust_state::QaMode::Full,
+        rust_state::QaLimits::new(
+            NonZeroUsize::new(4).unwrap(),
+            NonZeroUsize::new(65536).unwrap(),
+        ),
+    )
+    .unwrap();
     engine.enable_metrics(true);
     let mut fast = engine.updates();
     let mut slow = engine.updates();
@@ -197,6 +208,13 @@ async fn live_panes_cancel_one_load_and_report_the_other_only_once() {
     assert!(fast.next().await.is_none());
     assert!(slow.next().await.is_none());
     assert_eq!(recording.replay().unwrap().values, visible.view);
-    assert_eq!(recording.metrics().collect::<Vec<_>>(), [(4, &1)]);
+    assert_eq!(
+        recording
+            .full_oracle()
+            .unwrap()
+            .metrics()
+            .collect::<Vec<_>>(),
+        [(4, &1)]
+    );
     assert!(engine.drain_metrics().events.is_empty());
 }

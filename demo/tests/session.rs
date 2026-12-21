@@ -1,7 +1,13 @@
 #![cfg(not(target_arch = "wasm32"))]
 use futures_util::StreamExt;
 use search_demo::{Intent, MetricKind::*, Session, SessionError};
-use std::num::NonZeroUsize;
+#[cfg(feature = "qa")]
+fn limits(frames: usize) -> rust_state::QaLimits {
+    rust_state::QaLimits::new(
+        frames.try_into().unwrap(),
+        (4usize * 1024 * 1024).try_into().unwrap(),
+    )
+}
 use tokio::time::{Duration, timeout};
 
 fn start(query: &str) -> Intent {
@@ -72,10 +78,11 @@ async fn dropping_the_last_owner_wakes_a_waiting_reader() {
     );
 }
 
+#[cfg(feature = "qa")]
 #[tokio::test]
 async fn live_and_replay_share_a_transition_but_only_live_records() {
     timeout(Duration::from_secs(3), async {
-        let session = Session::record_for_qa(NonZeroUsize::new(10).unwrap()).unwrap();
+        let session = Session::record_for_qa(rust_state::QaMode::Full, limits(10)).unwrap();
         let mut stream = session.updates();
         session.enable_metrics(true);
         session.dispatch(start("rust 45")).await.unwrap();
@@ -94,9 +101,11 @@ async fn live_and_replay_share_a_transition_but_only_live_records() {
         let json = serde_json::to_string(&events).unwrap();
         assert!(!json.contains("rust") && !json.contains("45") && !json.contains("query"));
         assert_eq!(tape.steps(), 3);
-        assert!(tape.transitions().last().unwrap().step.time_ms > 0);
+        let oracle = tape.full_oracle().unwrap();
+        assert!(oracle.transitions().last().unwrap().step.time_ms > 0);
         assert_eq!(
-            tape.transitions()
+            oracle
+                .transitions()
                 .flat_map(|t| t.metrics.iter().copied())
                 .collect::<Vec<_>>(),
             events
@@ -147,6 +156,7 @@ async fn malformed_terminal_reply_ends_the_stream_with_an_error() {
     .unwrap();
 }
 
+#[cfg(feature = "qa")]
 #[tokio::test]
 async fn superseding_an_in_flight_effect_drops_its_future_and_never_counts_a_result() {
     use rust_state::Engine;
@@ -167,7 +177,8 @@ async fn superseding_an_in_flight_effect_drops_its_future_and_never_counts_a_res
                 Reply::Candidates(vec![])
             }
         },
-        NonZeroUsize::new(5).unwrap(),
+        rust_state::QaMode::Compact,
+        limits(5),
     )
     .unwrap();
     timeout(Duration::from_secs(2), async {

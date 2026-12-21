@@ -24,12 +24,12 @@ done
 cargo clippy --locked --all-targets --all-features -- -D warnings
 
 cargo tree --locked --manifest-path "$demo" -e normal -i rust-runtime
-cargo clippy --locked --manifest-path "$demo" --all-targets -- -D warnings
-cargo test --locked --manifest-path "$demo"
+cargo clippy --locked --manifest-path "$demo" --features qa --all-targets -- -D warnings
+cargo test --locked --manifest-path "$demo" --features qa
 
 dir=$(mktemp -d "$PWD/target/check.XXXXXXXX")
 trap 'rm -rf "$dir"' EXIT
-cargo run -q --locked --manifest-path "$demo" --example replay -- record "$dir/qa.json"
-cargo run -q --locked --manifest-path "$demo" --example replay -- verify "$dir/qa.json" | grep -Fx 'replayed 7 steps, 44 rows'
-cargo run -q --locked --manifest-path "$demo" --example replay -- inspect "$dir/qa.json" | grep -Fx 'verified 7 steps'
+cargo run -q --locked --manifest-path "$demo" --features qa --example replay -- record "$dir/qa.rsta"
+cargo run -q --locked --manifest-path "$demo" --features qa --example replay -- verify "$dir/qa.rsta" | grep -Fx 'replayed 7 steps, 44 rows'
+cargo run -q --locked --manifest-path "$demo" --features qa --example replay -- inspect "$dir/qa.rsta" | grep -Fx 'verified 7 steps'
 cargo run -q --locked --manifest-path "$demo" --example operation | grep -Fx 'verified 3 steps, 2 live metrics, 0 replay metrics'

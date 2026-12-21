@@ -8,7 +8,6 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     convert::Infallible,
-    num::NonZeroUsize,
     sync::{Arc, Mutex},
 };
 use tokio::sync::oneshot;
@@ -16,12 +15,14 @@ use tokio::sync::oneshot;
 type Response = Result<String, String>;
 type Registry = Arc<Mutex<Calls<Saves, Response>>>;
 
+#[cfg_attr(feature = "qa", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone)]
 enum Intent {
     Save(u8),
     Withdraw(TaskId),
 }
 
+#[cfg_attr(feature = "qa", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Saves {
     pending: BTreeMap<u8, TaskId>,
@@ -81,7 +82,7 @@ impl Feature for Saves {
     type Work = u8;
     type Fact = TaskId;
     type View = ();
-    type Metric = &'static str;
+    type Metric = String;
 
     fn view(&self) {}
 
@@ -90,12 +91,15 @@ impl Feature for Saves {
     }
 
     fn metrics(&self, input: &Input<Intent, bool>, step: &Step<u8, TaskId>) -> Vec<Self::Metric> {
-        vec![match input {
-            Input::Send(Intent::Save(_)) if step.facts.is_empty() => "started",
-            Input::Send(Intent::Save(_)) => "joined",
-            Input::Send(Intent::Withdraw(_)) => "cancelled",
-            Input::Receive { .. } => "finished",
-        }]
+        vec![
+            match input {
+                Input::Send(Intent::Save(_)) if step.facts.is_empty() => "started",
+                Input::Send(Intent::Save(_)) => "joined",
+                Input::Send(Intent::Withdraw(_)) => "cancelled",
+                Input::Receive { .. } => "finished",
+            }
+            .to_owned(),
+        ]
     }
 }
 
@@ -233,6 +237,7 @@ fn an_old_caller_cannot_withdraw_a_replacement_with_the_same_id() {
     );
 }
 
+#[cfg(feature = "qa")]
 #[test]
 fn recording_uses_the_live_checkpoint_and_reduces_each_input_once() {
     let registry = Registry::default();
@@ -242,15 +247,31 @@ fn recording_uses_the_live_checkpoint_and_reduces_each_input_once() {
     registry
         .lock()
         .unwrap()
-        .record(NonZeroUsize::new(3).unwrap());
+        .record(
+            rust_state::QaMode::Full,
+            rust_state::QaLimits::new(
+                std::num::NonZeroUsize::new(3).unwrap(),
+                std::num::NonZeroUsize::new(65536).unwrap(),
+            ),
+        )
+        .unwrap();
     let second = join(&registry, 1);
     drop(first);
     drop(second);
-    let tape = registry.lock().unwrap().finish_recording().unwrap();
+    let tape = registry
+        .lock()
+        .unwrap()
+        .finish_recording()
+        .unwrap()
+        .unwrap();
     assert_eq!(REDUCTIONS.get(), 3);
     assert_eq!(tape.checkpoint_seq(), 1);
     assert_eq!(
-        tape.metrics().map(|(_, m)| *m).collect::<Vec<_>>(),
+        tape.full_oracle()
+            .unwrap()
+            .metrics()
+            .map(|(_, m)| m.as_str())
+            .collect::<Vec<_>>(),
         ["joined", "cancelled"]
     );
     let mut calls = registry.lock().unwrap();

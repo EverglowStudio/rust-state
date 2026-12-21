@@ -49,10 +49,26 @@ fn normalize(value: &mut Value) -> Result<(), ()> {
     Ok(())
 }
 
-pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, ()> {
+fn append(out: &mut Vec<u8>, value: &impl Serialize) -> Result<(), ()> {
     let mut value = Value::serialized(value).map_err(|_| ())?;
     normalize(&mut value)?;
-    bytes(&value)
+    ciborium::ser::into_writer(&value, out).map_err(|_| ())
+}
+
+pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::new();
+    append(&mut out, value)?;
+    Ok(out)
+}
+
+/// Canonical CBOR for (transition, store). Keep the offset of the second
+/// element so a Full segment boundary can reuse that exact Store encoding.
+pub(super) fn frame(tx: &impl Serialize, store: &impl Serialize) -> Result<(Vec<u8>, usize), ()> {
+    let mut out = vec![0x82]; // definite array of two elements
+    append(&mut out, tx)?;
+    let offset = out.len();
+    append(&mut out, store)?;
+    Ok((out, offset))
 }
 
 /// Reject trailing data, alternate encodings, duplicate map keys and any

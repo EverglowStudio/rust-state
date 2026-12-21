@@ -1,16 +1,20 @@
 //! Use the same actor as the five UIs, then verify a trusted synthetic QA tape.
 use futures_util::StreamExt;
-use rust_state::{Divergence, Recording};
+use rust_state::{Divergence, QaLimits, QaMode, QaTape};
 use search_demo::{Intent, Search, Session};
-use std::{error::Error, fs, num::NonZeroUsize};
+use std::{error::Error, fs, io::Write, num::NonZeroUsize};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let diverged = |e: Divergence| format!("replay diverged: {e}");
-    let tape: Recording<Search> = match args.as_slice() {
+    let limits = QaLimits::new(
+        NonZeroUsize::new(64).unwrap(),
+        NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
+    );
+    let tape: QaTape<Search> = match args.as_slice() {
         [mode, file] if mode == "record" => {
-            let session = Session::record_for_qa(NonZeroUsize::new(64).unwrap())?;
+            let session = Session::record_for_qa(QaMode::Full, limits)?;
             let mut stream = session.updates();
             session.enable_metrics(true);
             session
@@ -36,28 +40,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .await?
                 .ok_or("missing recording")?;
             println!("live metrics={}", session.drain_metrics().events.len());
-            let out = fs::File::create_new(file)?;
-            serde_json::to_writer_pretty(out, &recording)?;
+            fs::File::create_new(file)?.write_all(&recording.to_bytes())?;
             recording
         }
         [mode, file] if mode == "verify" || mode == "inspect" => {
-            if fs::metadata(file)?.len() > 4 * 1024 * 1024 {
+            if fs::metadata(file)?.len() > limits.bytes.get() as u64 {
                 return Err("fixture exceeds 4 MiB".into());
             }
-            // A parser error can quote private values or arbitrary keys.
-            let tape: Recording<Search> =
-                serde_json::from_slice(&fs::read(file)?).map_err(|_| "invalid QA recording")?;
+            let tape = QaTape::<Search>::from_bytes(&fs::read(file)?, limits)?;
             if mode == "inspect" {
-                for step in tape.trace() {
+                for step in tape.full_oracle()?.trace() {
                     println!("{step}");
                 }
-                tape.verify().map_err(diverged)?;
+                tape.replay().map_err(diverged)?;
                 println!("verified {} steps", tape.steps());
                 return Ok(());
             }
             tape
         }
-        _ => return Err("usage: replay [record|verify|inspect] <trusted-fixture.json>".into()),
+        _ => return Err("usage: replay [record|verify|inspect] <trusted-fixture.rsta>".into()),
     };
     let state = tape.replay().map_err(diverged)?;
     println!("replayed {} steps, {} rows", tape.steps(), state.rows.len());

@@ -2,7 +2,7 @@
 //! one serial request on your executor. The host supplies all I/O and time.
 //!
 //! Enable `runtime` for shared in-flight calls and actor-backed subscriptions.
-//! Enable `serde` independently for serializable transitions and QA recordings.
+//! Enable `serde` for typed test assertions or `qa` for bounded synthetic recordings.
 #![forbid(unsafe_code)]
 
 mod hub;

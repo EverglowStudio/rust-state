@@ -58,11 +58,15 @@ lets tests inspect the derived events without exporting any of them again.
 Recordings retain inputs and full state checkpoints. Use synthetic data.
 
 ```sh
-cargo test --locked --test parallel --features runtime
+cargo test --locked --test parallel --features runtime,qa
 ```
 
 For an application, start with [the session example](demo/examples/session.rs).
-Use `Engine::start` for live work and `Engine::record` only for trusted fixtures.
+Use `Engine::start` for live work. Enable `runtime,qa` for trusted synthetic
+fixtures. Both `Engine::record` and `Calls::record` take `QaMode` (Full or Compact)
+and `QaLimits` (frame count, encoded bytes and checkpoint interval). They return
+the same v3 `QaTape` on finish. A checkpoint or frame that cannot fit interrupts
+capture and reports an error without interrupting the business operation.
 A fact is an output of one step. Use it to derive an allowlisted metric or route
 a command to a parent. Keep durable receipts in state or storage. A slow stream
 reader can skip views.
@@ -90,7 +94,8 @@ result cannot change the view.
 | --- | --- |
 | Two independent tasks, late replies and replay | [TestStore::record](tests/parallel.rs) checks every output and returns every step. Choose a generous step limit. Each input counts, including ignored replies. A clock advance alone consumes no step. |
 | A serial operation on your own executor | [run_operation](consumers/autosave/tests/operation.rs) |
-| Serializable transitions and recordings | Enable `serde`. [Verify a replay](demo/examples/replay.rs) using synthetic inputs only. |
+| Typed tests | `Recorder` and `TestStore::record` are in-memory oracles with a step limit. Enable `serde` for field-level fault injection. |
+| Persistent QA recordings | Enable `qa` for `QaRecorder` and the binary `QaTape` format. [Verify a replay](demo/examples/replay.rs) using synthetic inputs only. |
 | Shared requests or subscriptions | Enable `runtime` for [Calls](tests/in_flight.rs) and [Engine](src/runtime/mod.rs). |
 | Swift, Kotlin, Web, Electron or HarmonyOS | The [search demo](demo/Cargo.toml) has its own workspace and lockfile. Only the demo uses UniFFI. |
 

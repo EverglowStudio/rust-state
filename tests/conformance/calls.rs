@@ -3,13 +3,10 @@ use futures_util::FutureExt;
 use rust_state::{
     CallChoice, CallError, CallFault, CallKind, CallTicket, Calls, ManualClock, Settlement,
 };
-use std::{
-    num::NonZeroUsize,
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
 };
 use tokio::sync::oneshot;
 
@@ -47,9 +44,15 @@ fn attach(owner: &Owner, id: TaskId, drops: &Arc<AtomicUsize>) -> Result<(), Att
 }
 
 pub(super) fn recording(clock: ManualClock) -> Owner {
-    let mut calls = Registry::default().with_clock(clock);
-    calls.record(NonZeroUsize::new(32).unwrap());
-    Arc::new(Mutex::new(calls))
+    let calls = Registry::default().with_clock(clock);
+    let owner = Arc::new(Mutex::new(calls));
+    #[cfg(feature = "qa")]
+    owner
+        .lock()
+        .unwrap()
+        .record(rust_state::QaMode::Full, limits(32))
+        .unwrap();
+    owner
 }
 
 fn admit(
@@ -162,9 +165,12 @@ fn all_two_waiter_exit_orders_across_two_generations() {
                 }
             }
             assert_eq!(done + withdrawn, 2);
-            let tape = owner.lock().unwrap().finish_recording().unwrap();
-            assert_eq!(tape.steps(), 6);
-            tape.verify().unwrap();
+            #[cfg(feature = "qa")]
+            {
+                let tape = owner.lock().unwrap().finish_recording().unwrap().unwrap();
+                assert_eq!(tape.steps(), 6);
+                tape.replay().unwrap();
+            }
             schedules += 1;
         }
     }

@@ -119,14 +119,23 @@ async fn same_two_steps_through_every_driver() {
         let result = Reply { key: 7, accepted };
         sender.send(result).unwrap();
         assert_eq!(ticket.wait.await, Ok(result));
-        let tape = owner.lock().unwrap().finish_recording().unwrap();
-        assert!(tape.transitions().eq(expected.iter()));
-        tape.verify().unwrap();
+        #[cfg(feature = "qa")]
+        {
+            let tape = owner.lock().unwrap().finish_recording().unwrap().unwrap();
+            assert!(
+                tape.full_oracle()
+                    .unwrap()
+                    .transitions()
+                    .eq(expected.iter())
+            );
+            tape.replay().unwrap();
+        }
 
         let clock = ManualClock::new(10);
-        let engine = Engine::builder(Request::default())
-            .clock(clock.clone())
-            .record(NonZeroUsize::new(2).unwrap())
+        let builder = Engine::builder(Request::default()).clock(clock.clone());
+        #[cfg(feature = "qa")]
+        let builder = builder.record(rust_state::QaMode::Full, limits(2)).unwrap();
+        let engine = builder
             .external(8, |_| Some(3), NonZeroUsize::new(1).unwrap())
             .start(|_, _, _| async { unreachable!() })
             .unwrap();
@@ -157,9 +166,19 @@ async fn same_two_steps_through_every_driver() {
         assert_eq!(completed.facts, [Fact::Completed(4)]);
         assert_eq!(reader.next().await.unwrap().unwrap().view, Some(accepted));
         assert!(engine.acknowledge(task));
-        let tape = engine.finish_recording().await.unwrap().unwrap();
-        assert!(tape.transitions().eq(expected.iter()));
-        tape.verify().unwrap();
+        #[cfg(feature = "qa")]
+        {
+            let tape = engine.finish_recording().await.unwrap().unwrap();
+            assert!(
+                tape.full_oracle()
+                    .unwrap()
+                    .transitions()
+                    .eq(expected.iter())
+            );
+            tape.replay().unwrap();
+        }
+        #[cfg(not(feature = "qa"))]
+        engine.shutdown().await.unwrap();
 
         let mut times = [10, 14].into_iter();
         let mut trace = Vec::new();

@@ -6,9 +6,9 @@ use super::{
     Divergence, Feature, Location, Mismatch, QaLimits, QaMode, QaTape,
     canonical::{PROFILE, SHA256, digest},
 };
-use crate::replay::FORMAT;
 use std::{collections::VecDeque, marker::PhantomData};
 
+const FORMAT: u32 = 3;
 const MAGIC: &[u8; 4] = b"RSTA";
 const FIXED: usize = 4 + 4 + 3 + 8 + 8 + 8;
 
@@ -24,7 +24,11 @@ impl Block {
     }
 
     pub fn size(&self) -> usize {
-        8 + 32 + self.bytes.len()
+        Self::encoded_size(self.bytes.len())
+    }
+
+    pub fn encoded_size(payload_len: usize) -> usize {
+        8 + 32 + payload_len
     }
 
     fn write(&self, out: &mut Vec<u8>) {

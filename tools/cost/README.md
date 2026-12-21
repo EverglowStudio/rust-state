@@ -65,16 +65,15 @@ python3 tools/cost/run.py --old dae24971 --new HEAD \
 | Mode | Coverage |
 |---|---|
 | live | Both sides use Store dispatch or real Calls with recording disabled. The harness requires zero private state clones and no tape. |
-| full | Both sides use the in-memory Recorder or Calls recording API. Full v2 and Full v3 preserve the same number of steps. JSON uses the same serializer and includes the checkpoint, inputs, outputs and state. |
-| qa-full | Candidate-only byte-bounded Full with canonical CBOR and fixed digests. |
-| compact | Candidate-only byte-bounded input and digest frames with periodic checkpoints. |
+| full | Old Full uses in-memory v2 snapshots serialized to JSON. Candidate Full uses the v3 writer shared by QaRecorder, Engine and Calls. The wire format is canonical CBOR with fixed digests. |
+| compact | Candidate-only v3 input and digest frames with periodic checkpoints. |
 
-The two encoded modes are reported separately with alternating process order.
-Raw and encoded modes have different wire representations and eviction rules.
-Check retained frame counts and start sequences before comparing replay cost.
-A raw suffix can be longer than a segment-evicted suffix. A QA interruption
-is a failed run. Calls exposes only its native Live and raw Full APIs.
-The shared Store script supplies the equivalent input sequence for encoded QA.
+Each Full pair runs the same business steps with the same frame cap. The
+candidate also enforces a byte cap and evicts whole segments, so the retained
+suffixes can differ. Check start sequences, frame counts and per-frame costs
+when interpreting timing. Candidate dispatch includes encoding and hashing.
+Its final encoding stage only assembles the bounded wire window. An interruption
+fails the run. Both candidate recording modes also exercise real Calls.
 
 | Case | One cycle and independent acceptance conditions |
 |---|---|

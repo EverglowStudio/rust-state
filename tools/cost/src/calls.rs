@@ -1,8 +1,7 @@
-use crate::{Fact, Intent, Outcome, Session, Work};
+use crate::{Config, Fact, Intent, Outcome, Session, Tape, Work};
 use rust_state::{Calls, Completion, TaskId};
 use std::{
     convert::Infallible,
-    num::NonZeroUsize,
     sync::{Arc, Mutex},
 };
 
@@ -72,16 +71,24 @@ fn request(
     }
 }
 
-pub fn run(
-    cycles: usize,
-    limit: Option<NonZeroUsize>,
-) -> (Outcome, Option<rust_state::Recording<Session>>) {
+pub fn run(config: &Config) -> (Outcome, Option<Tape>) {
+    let cycles = config.cycles;
     let calls = Calls::new(Session::default());
     #[cfg(candidate)]
     let calls = calls.with_clock(rust_state::ManualClock::default());
     let owner: Owner = Arc::new(Mutex::new(calls));
-    if let Some(frames) = limit {
-        owner.lock().unwrap().record(frames);
+    if config.mode != "live" {
+        #[cfg(not(candidate))]
+        owner.lock().unwrap().record(config.frames);
+        #[cfg(candidate)]
+        {
+            let mode = match config.mode.as_str() {
+                "compact" => rust_state::QaMode::Compact,
+                "full" => rust_state::QaMode::Full,
+                _ => panic!("unsupported Calls recording mode"),
+            };
+            owner.lock().unwrap().record(mode, config.limits).unwrap();
+        }
     }
     let source = Arc::new(());
     let mut outcome = Outcome::default();
@@ -115,6 +122,10 @@ pub fn run(
     }
     assert_eq!(outcome.runs, cycles * 2);
     let tape = owner.lock().unwrap().finish_recording();
-    assert_eq!(tape.is_some(), limit.is_some());
+    #[cfg(not(candidate))]
+    let tape = tape.map(Tape::Full);
+    #[cfg(candidate)]
+    let tape = tape.unwrap().map(Tape::Qa);
+    assert_eq!(tape.is_some(), config.mode != "live");
     (outcome, tape)
 }
