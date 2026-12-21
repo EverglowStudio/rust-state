@@ -17,7 +17,7 @@ mod testing;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use hub::{DispatchBatch, Hub};
-pub use list::{Change, Delta, ListUpdate, RevisionError};
+pub use list::{Change, Delta, ListSegment, ListUpdate, RevisionError};
 pub use metrics::{Batch, MetricPermit, Metrics, SharedMetrics};
 pub use operation::{OperationError, run_operation};
 pub use replay::{Divergence, InputKind, Mismatch, Recorder, Recording, Tape, TraceStep};

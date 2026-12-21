@@ -53,6 +53,14 @@ pub enum RevisionError {
     DuplicateKey,
 }
 
+/// Ordered, validated display edits. Copy ranges address the previous immutable
+/// snapshot. Inserted values borrow the delta and can be encoded in a single batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListSegment<'a, T> {
+    Copy { start: usize, len: usize },
+    Values(Vec<&'a T>),
+}
+
 fn index<K: Ord, T>(
     rows: &[T],
     key: &impl Fn(&T) -> K,
@@ -122,53 +130,92 @@ impl<K: Ord + Clone, T: PartialEq + Clone> Delta<K, T> {
         rows: &mut Vec<T>,
         key: impl Fn(&T) -> K,
     ) -> Result<bool, RevisionError> {
+        let Some(segments) = self.segments(generation, *revision, rows, key)? else {
+            return Ok(false);
+        };
+        let mut result = Vec::with_capacity(rows.len());
+        for segment in segments {
+            match segment {
+                ListSegment::Copy { start, len } => {
+                    result.extend_from_slice(&rows[start..start + len])
+                }
+                ListSegment::Values(values) => result.extend(values.into_iter().cloned()),
+            }
+        }
+        *rows = result;
+        *revision = self.next;
+        Ok(true)
+    }
+
+    /// Use the same merge plan for native application and cross-language consumers.
+    /// No row is cloned and invalid changes cannot partially mutate a caller's list.
+    pub fn segments<'a>(
+        &'a self,
+        generation: u64,
+        revision: u64,
+        rows: &[T],
+        key: impl Fn(&T) -> K,
+    ) -> Result<Option<Vec<ListSegment<'a, T>>>, RevisionError> {
         if self.generation != generation {
             return Err(RevisionError::WrongGeneration);
         }
-        if self.next <= *revision {
-            return Ok(false);
+        if self.next <= revision {
+            return Ok(None);
         }
-        if self.base != *revision || self.next <= self.base {
+        if self.base != revision || self.next <= self.base {
             return Err(RevisionError::Gap);
         }
         let before = index(rows, &key)?;
         let mut used = BTreeSet::new();
         let mut placed = BTreeMap::new();
         for change in &self.changes {
-            let (k, position, value, exists) = match change {
+            let (k, at, value, exists) = match change {
                 Change::Remove(k) => (k.clone(), None, None, true),
                 Change::Insert { at, value } => (key(value), Some(*at), Some(value), false),
                 Change::Replace { at, value } => (key(value), Some(*at), Some(value), true),
-                Change::Move { key: k, at } => {
-                    (k.clone(), Some(*at), before.get(k).map(|i| &rows[*i]), true)
-                }
+                Change::Move { key: k, at } => (k.clone(), Some(*at), None, true),
             };
-            if before.contains_key(&k) != exists || !used.insert(k) {
+            let old = before.get(&k).copied();
+            if old.is_some() != exists || !used.insert(k) {
                 return Err(RevisionError::InvalidChange);
             }
-            if let (Some(at), Some(row)) = (position, value) {
-                if placed.insert(at, row).is_some() {
+            if let Some(at) = at {
+                if placed.insert(at, (old, value)).is_some() {
                     return Err(RevisionError::InvalidChange);
                 }
             }
         }
-        let mut kept = rows.iter().filter(|row| !used.contains(&key(row)));
-        let mut result = Vec::with_capacity(rows.len());
-        loop {
-            if let Some(value) = placed.remove(&result.len()) {
-                result.push(value.clone());
-            } else if let Some(value) = kept.next() {
-                result.push(value.clone());
-            } else {
-                break;
+        let mut kept = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !used.contains(&key(row)));
+        let mut result = Vec::new();
+        for at in 0.. {
+            let old = match placed.remove(&at) {
+                Some((_, Some(row))) => {
+                    if let Some(ListSegment::Values(values)) = result.last_mut() {
+                        values.push(row);
+                    } else {
+                        result.push(ListSegment::Values(vec![row]));
+                    }
+                    continue;
+                }
+                Some((Some(start), None)) => start,
+                Some((None, None)) => return Err(RevisionError::InvalidChange),
+                None => match kept.next() {
+                    Some((start, _)) => start,
+                    None => break,
+                },
+            };
+            match result.last_mut() {
+                Some(ListSegment::Copy { start, len }) if *start + *len == old => *len += 1,
+                _ => result.push(ListSegment::Copy { start: old, len: 1 }),
             }
         }
         if !placed.is_empty() {
             return Err(RevisionError::InvalidChange);
         }
-        *rows = result;
-        *revision = self.next;
-        Ok(true)
+        Ok(Some(result))
     }
 }
 
