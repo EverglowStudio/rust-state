@@ -1065,6 +1065,22 @@ impl<S: RuntimeFeature> Engine<S> {
     pub fn drain_counters(&self) -> crate::RuntimeCounters {
         self.metrics.take_counters()
     }
+    /// Atomic destructive read for adapters that export both channels.
+    pub fn drain_diagnostics(&self) -> (Batch<S::Metric>, crate::RuntimeCounters) {
+        self.metrics.take_all()
+    }
+
+    /// A product adapter may coalesce a separate row or event stream. Report
+    /// only whether a gap forced a reset, never the cursor or list identifier.
+    pub fn delivery_gap(&self, reset: bool) {
+        if let Some(permit) = self.metrics.permit() {
+            self.metrics.count(&permit, |counters| {
+                counters.gaps = counters.gaps.saturating_add(1);
+                counters.resets = counters.resets.saturating_add(u64::from(reset));
+            });
+        }
+    }
+
     pub async fn finish_recording(&self) -> Result<Option<Recording<S>>, ActorError> {
         let Some(slot) = &self.recording else {
             return Ok(None);

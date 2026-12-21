@@ -191,6 +191,12 @@ impl<M> SharedMetrics<M> {
         std::mem::take(&mut self.lock().counters)
     }
 
+    #[cfg(feature = "runtime")]
+    pub(crate) fn take_all(&self) -> (Batch<M>, RuntimeCounters) {
+        let mut buffer = self.lock();
+        (buffer.drain(), std::mem::take(&mut buffer.counters))
+    }
+
     /// Event destructors must be able to reenter the buffer.
     pub fn commit(&self, permit: MetricPermit, events: Vec<M>) {
         if events.is_empty() {
