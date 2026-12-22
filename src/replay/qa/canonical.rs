@@ -23,6 +23,22 @@ fn bytes(value: &Value) -> Result<Vec<u8>, ()> {
 
 fn normalize(value: &mut Value) -> Result<(), ()> {
     match value {
+        Value::Map(entries) if entries.iter().all(|(key, _)| key.is_text()) => {
+            // For UTF-8 keys the CBOR header grows monotonically with byte
+            // length and is identical for equal lengths. Sort borrowed keys
+            // directly instead of encoding and allocating each struct field.
+            fn key(value: &Value) -> (usize, &str) {
+                let text = value.as_text().expect("text keys checked above");
+                (text.len(), text)
+            }
+            entries.sort_unstable_by(|a, b| key(&a.0).cmp(&key(&b.0)));
+            if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(());
+            }
+            for (_, item) in entries {
+                normalize(item)?;
+            }
+        }
         Value::Map(entries) => {
             let mut sorted = Vec::with_capacity(entries.len());
             for (mut k, mut v) in entries.drain(..) {

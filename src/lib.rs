@@ -17,7 +17,7 @@ mod testing;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use hub::{DispatchBatch, Hub};
-pub use list::{Change, Delta, ListSegment, ListUpdate, RevisionError};
+pub use list::{Change, Delta, IndexedRows, ListSegment, ListUpdate, RevisionError};
 #[cfg(feature = "runtime")]
 pub use metrics::RuntimeCounters;
 pub use metrics::{Batch, MetricPermit, Metrics, SharedMetrics};
@@ -229,15 +229,20 @@ impl<W, F> Context<'_, W, F> {
 
     /// Retire before notifying the executor, so even a racing reply is harmless.
     pub fn cancel(&mut self, id: TaskId) {
-        if self.tasks.active.remove(&id) {
-            self.step.effects.push(Effect::Cancel { id });
+        self.retire(id);
+    }
+
+    fn retire(&mut self, id: TaskId) -> bool {
+        if !self.tasks.active.remove(&id) {
+            return false;
         }
+        self.step.effects.push(Effect::Cancel { id });
+        true
     }
 
     /// Stop accepting replies now, retain the slot until actual cleanup.
     pub fn drain(&mut self, id: TaskId) {
-        if self.tasks.active.contains(&id) {
-            self.cancel(id);
+        if self.retire(id) {
             self.tasks.draining.insert(id);
         }
     }
@@ -402,19 +407,16 @@ impl<S: Feature> Store<S> {
                 Admission::UnknownTask
             }
             Input::Receive { id, .. } if !self.tasks.active.contains(id) => Admission::Stale,
-            Input::Receive { id, reply }
-                if !self
-                    .expected
-                    .get(id)
-                    .is_some_and(|expected| self.state.accepts(*id, expected, reply)) =>
-            {
-                Admission::InvalidReply
-            }
-            Input::Receive { id, .. } => {
-                self.tasks.active.remove(id);
-                self.expected.remove(id);
-                Admission::Applied
-            }
+            Input::Receive { id, reply } => match self.expected.entry(*id) {
+                std::collections::btree_map::Entry::Occupied(entry)
+                    if self.state.accepts(*id, entry.get(), reply) =>
+                {
+                    entry.remove();
+                    self.tasks.active.remove(id);
+                    Admission::Applied
+                }
+                _ => Admission::InvalidReply,
+            },
         };
         let mut step = Step {
             seq: self.seq,

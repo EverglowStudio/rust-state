@@ -386,3 +386,31 @@ fn reject_ambiguous_or_noncanonical_synthetic_encodings() {
         .is_err()
     );
 }
+
+#[test]
+fn text_fields_use_the_same_length_first_order_as_encoded_cbor_keys() {
+    use ciborium::Value;
+    let keys = [
+        "z".repeat(23),
+        "a".repeat(24),
+        "é".into(),
+        "z".into(),
+        "ab".into(),
+        "".into(),
+    ];
+    let mut pairs: Vec<_> = keys
+        .into_iter()
+        .map(|s| (Value::Text(s), Value::Null))
+        .collect();
+    let actual = encode(&Value::Map(pairs.clone())).unwrap();
+    pairs.sort_by_cached_key(|(k, _)| {
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(k, &mut bytes).unwrap();
+        (bytes.len(), bytes)
+    });
+    let mut expected = Vec::new();
+    ciborium::ser::into_writer(&Value::Map(pairs.clone()), &mut expected).unwrap();
+    assert_eq!(actual, expected);
+    pairs.push(pairs[0].clone());
+    assert!(encode(&Value::Map(pairs)).is_err());
+}
