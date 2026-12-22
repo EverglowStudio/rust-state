@@ -59,12 +59,21 @@ flowchart LR
 
 ## Actor、取消与关闭
 
-[`Engine<S>`](../src/runtime/mod.rs) 调用 [rust-runtime](https://github.com/EverglowStudio/rust-runtime/blob/6de651651396ddaefcdfbb7b460ca4f1bb23cb96/src/actor/mod.rs) 的 `actor::start`。原生线程可直接启动，无需先进入 Tokio。调用方仍需轮询 Future，驱动使用特定执行器时需满足其运行条件。参见[普通线程测试](../tests/lookup.rs)。Wasm 使用当前 JS 实例。每个会话有一个容量为 32 的邮箱，没有独立的线程池。
+[Engine](../src/runtime/engine.rs) 在 [rust-runtime Actor](https://github.com/EverglowStudio/rust-runtime/blob/6de651651396ddaefcdfbb7b460ca4f1bb23cb96/src/actor/mod.rs) 内独占一个 [Hub](../src/hub.rs)。普通调用者轮询 Future，即可在[原生线程](../tests/lookup.rs)等待结果。Wasm 使用当前 JS 实例。每个会话默认有 32 个邮箱槽。通过 `builder` 设置容量、时钟、事实日志、宿主策略和提交观察器。`from_store` 保留已有状态、时间和任务号上界，拒绝没有执行者的在途或排空检查点。
 
-- `dispatch` 等待 Actor 确认处理，耗时 I/O 在 `ActorContext::spawn` 中执行。`ManagedContext::send` 把一次性结果重新送回相同的写入者。driver 在写入者内同步创建 Future，耗时工作必须放在 Future 中。
-- 单个任务持有 `CancellationToken`。替换查询时丢弃旧 Future，会话关闭同时监听 `managed.cancelled()`。已送入邮箱的迟到结果仍由 `Store` 判断。直接驱动 `Store` 时，`accepts` 拒绝的回复不会结束任务。Engine 的工作只返回一次，若违反协议，写入者会停止，流报告 `ActorError::ExecutorStopped`。预期内的网络或业务失败应返回合法的 `Reply::Failed`。
-- `updates()` 创建独立的 watch 读取位置，第一次拉取给当时的最新值，后续只发变化。`snapshot()` 供一次性读取。视图是值快照，平台无需在“读现值”和“开始订阅”之间处理漏帧。
-- 取消订阅只影响该读者。`shutdown()` 可以重复调用，它取消在途工作，等待 Actor 与托管任务释放。若需要业务结果，先观察目标视图再关闭。driver 自行启动的独立后台任务需要单独管理取消与清理，丢弃驱动 Future 不一定会停止这些任务。关闭后 `snapshot()` 为空，流自然结束，写入被拒绝。异常退出通过 `Result` 传递一次错误。最后一个应用句柄释放时只发起取消，调用方需要等待清理时请显式调用 `shutdown()`。
+| 操作 | 确认的边界 | 故障处置 |
+| --- | --- | --- |
+| `dispatch`、`try_dispatch` | 前者等待该次处理决定，后者仅保证入队。票据的 `wait` 返回该次决定 | 满或关闭的非阻塞入队返回原意图。放弃等待不会撤回已经提交的写 |
+| `request` | 观察器发布完本步后，在同一写入回合取应答和回执表 | 回调只做短同步读取，不能回送给自身或发起 I/O |
+| `observe` | 在一个写入回合取首帧、事件游标、后续快照流和可选事件流 | `Event::Gap` 后重新 `observe`。仅需最新值可用 `updates`。视图不变时仍可产生多条事实 |
+| `external`、`pending`、`complete` | `TaskRef` 同时检查会话、世代和任务。合法完成占用原槽，直到 `acknowledge` | 宿主可纠正错配。重交相同回复返回 Duplicate，替换内容返回 Conflict。未接收的产物由创建者处理 |
+| `begin_close`、`cleanup`、`CloseHandle::wait` | 写入者拒绝包括已排队的普通业务，继续接收清理和回执。产品送完清理输入再等待统一报告 | 只取消等待不会取消关闭。`shutdown` 直接取消并等待托管任务，未确认的外部资源必须另行核对 |
+
+**容量。** `reserve_host` 给出意图和清理所需的新增槽数。`reserve_followups` 分别声明宿主回复的增量和私有 Future 的预留。一次性 Future 启动前就占好自己的额度。可重交的宿主回复遇到 Busy 仍持有原号，先确认已接管的回执，或完成可释放容量的操作，再重交。只撤回和排空的输入应声明零增量。产品须为合法的第一步和后继步骤留足空间。若适配器低报额度导致实际结果超限，写入者在对外发布之前停止并保留上一份待办。见[容量与锁外析构](../tests/driver_contracts/host.rs)。
+
+**一次性结果。** 驱动在写入者内同步构造 Future，真正 I/O 在托管工作中执行。取消先使旧号失效，再通知令牌。合法业务失败也要满足回执契约。执行中断或非法回执只允许通过 `on_driver_failure` 构造一次独立的终结回复。缺少恢复策略或恢复也失败时，停止写入并保留首个驱动故障。比较[可纠正宿主](../examples/host_lease.rs)和[一次性执行者](../tests/driver_contracts.rs)。
+
+**资源。** `pending` 只列仍能接受回复的任务。`cx.drain` 撤回并保留清理责任，资源所有者确认真实释放后才提交 `cx.drained`。清理失败需保留责任人。最后一个 Engine 句柄释放会请求取消，显式退出仍须核对 `CloseReport` 的执行结果、取消数、排空数、未完成与未确认数。默认清除最终视图，仅在允许最终公开值超过写入者寿命时设置 `retain_terminal_view`。
 
 ## 一个操作、一个窗口，还是一次纯转换
 
@@ -75,7 +84,7 @@ flowchart LR
 | 多人等同一项工作 | [Calls](../src/runtime/in_flight.rs) | 首次完成或最后一人退出时，业务向原来的 Store 提交一次终态 |
 | 搜索等可以反复操作的会话 | `Engine::dispatch / updates` | dispatch 返回表示意图已处理，结果通过快照流到达 |
 
-[运行单次操作示例](../demo/examples/operation.rs)时，依次传入业务规则初始值、意图、私有 I/O 资源、异步驱动、时钟与指标许可采样、同步授权检查和提交回调。授权检查覆盖所有接纳步骤，包括终态和没有指标的步骤。提交回调只读访问本次决策，合成 QA 可把同一输入交给独立 Recorder 核对轨迹。处理每个工作时将资源连同回复一同交回，框架只把回复分派给内核。可直接传入带所有权的资源或传入可变引用。附件等大对象不必复制或进入可录制的状态。普通业务失败使用 Reply 推进状态机，执行环境已无法继续时才从驱动或每步守卫返回错误。调用者取消等待不会撤销已提交的外部事务。
+[运行单次操作示例](../demo/examples/operation.rs)时，依次传入业务规则初始值、意图、私有 I/O 资源、异步驱动、时钟与指标许可采样、同步授权检查和提交回调。授权检查覆盖所有接纳步骤，包括终态和没有指标的步骤。提交回调只读访问本次决策，合成 QA 可把同一输入交给独立 QaRecorder 核对轨迹。处理每个工作时将资源连同回复一同交回，框架只把回复分派给内核。可直接传入带所有权的资源或传入可变引用。附件等大对象不必复制或进入可录制的状态。普通业务失败使用 Reply 推进状态机，执行环境已无法继续时才从驱动或每步守卫返回错误。调用者取消等待不会撤销已提交的外部事务。
 
 串行规则实现 `Operation`，每步只能返回 `Continue(work)` 或 `Finish(result)`。`Serial::new` 让纯规则可用于 Store、Hub 和 TestStore。运行时由 `run_operation` 独占私有 Hub，每步先校验回复，再检查授权，最后才允许发布。非法回复、驱动中断或调用者撤回会释放整个操作，已执行的写入需按原命令号核对。需要替换工作或长期订阅时可用 Store 或 Engine。
 
@@ -83,29 +92,14 @@ flowchart LR
 
 ## 多个调用者等待同一项工作
 
-把 [`Calls<S, T>`](../src/runtime/in_flight.rs) 放到会话或账号已有的锁下。它持有一个状态机、在途表和默认关闭的 64 条指标队列。`S` 定义可回放的状态，`T` 是等待者实际接收的原始结果。例如两个调用者保存同一修订时，业务按文档标识和修订号判断请求能否共享。接收者可以得到完整的 SDK 错误，回放只记录是否成功。
+将 [Calls<S, T, P>](../src/runtime/in_flight.rs) 放在账号或会话原有的所有者下。`S` 保存可比较的纯规则，`T` 是等待者实际领取的完整结果，`P` 是私有附件。原始头像、凭证、文件句柄和执行者都保留在后两者。只在规则的输入中携带必要的合成标记或分类。
 
-[受控保存测试](../tests/in_flight.rs)用一个任务号作为加入事实。这里的 `save` 是宿主提供的异步操作，`owner` 是本次会话的 `Arc<Mutex<Calls<Saves, Response>>>`。
+1. 实现 [CallFeature](../src/runtime/call_feature.rs)，让普通 `Feature::reduce` 委托给 `reduce_call`。`start` 只能创建一项工作或给出一个决定。`end` 只能返回终结事实。纯规则、业务执行和回放因此可以共用一条决策路径。
+2. 在现有锁内检查账号、同键与参数。`call` 返回 `CallTicket`。启动者拿到 Run，加入者拿到 Join。Recheck 在等待后重读当前权限和候选。Skip 直接给值，Reject 直接返回业务错误。工作构造器和结算回调都以借用传入，未消耗的捕获物留给锁外调用方。
+3. 解锁后再轮询 `ticket.wait`。即使一次也没有轮询就丢弃票据，守卫也会结算等待者。在原锁内调用 `settle`，按共享实例和编号核对。结果刚就绪尚未结算时仍能加入。首个合法结果或最后一次撤回使任务退役。已经替换的同号实例不受旧守卫影响。
+4. `Settlement::Retired` 移交附件，解锁后再释放。协议错误停止准入、撤回活动号并唤醒等待者。所有者通过 `retire` 移走剩余附件，释放后再决定是否重建。协议失败不会自动重发持久写入。
 
-```rust
-let session = owner.clone();
-let (id, wait) = owner.lock().unwrap().call(
-    Intent::Save(key),
-    Ok::<_, std::convert::Infallible>,
-    |_, key| save(key),
-    move |end| {
-        session.lock().unwrap().settle(end, Response::is_ok, Intent::Withdraw);
-    },
-).unwrap();
-let result = wait.await;
-```
-
-- **准入和登记在同一把锁下完成。** 意图只能产生单个 `Run` 或单个事实。业务将事实映射为加入的任务号或拒绝错误。只有 `Run` 才调用工作构造器，它能读取归约后的状态。构造器要立即返回，I/O 在轮询时执行。加入或拒绝时，未使用的闭包会在锁内释放。如果已有一个析构时会重入的依赖工作，像测试中的 `save` 一样把它留在锁外的 `Option` 里，只在构造器内 `take()`。
-- **解锁后等待或释放。** 登记时已绑定清理，第一次轮询前退出也有效。表中只存弱引用。工作完成到重新持锁之间仍允许其他人加入。每个等待者收到同一份成功值或错误，工作本身在锁外释放。
-- **回调回到原会话。** 如果账号可以更换，先在同一锁下复核登录代次，再把 `end` 交给 `settle`。框架也会核对共享工作的身份，防止旧回调清除新会话的同号任务。第一次完成映射为回复，最后一人放弃映射为撤回意图，两者只会发生一个。回复必须结束原任务，撤回必须只取消该任务，都不能启动后续工作。
-- **共享工作与交付权限分别判断。** 共享保存结束后，每个调用方仍需确认会话、权限和修订号有效。框架不会重试写入，取消也不能撤回已经送达服务端的操作。
-
-`calls.record(mode, limits)?` 仅用于可信合成 QA。它从当前 Store 建立检查点，保留在途任务、任务号和指标授权。录制器借用实际提交的转换并编码，实时队列直接收集同一次转换中的指标。`finish_recording()` 交还录制并继续使用当前状态。`is_idle()` 同时检查工作表与 Store 的活动任务。普通调用不录制，也不复制整份状态。
+可直接运行[同键共享例子](../examples/shared_request.rs)。它分别演示末位等待者退出和一次成功的共享读取。[交错用例](../tests/conformance/calls.rs)覆盖未轮询、已就绪、撤回、替换、异常准入和析构重入。
 
 ## 像 TCA 一样验证
 

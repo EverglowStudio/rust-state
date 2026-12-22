@@ -93,11 +93,23 @@ cargo add rust-state --git "$url" --rev "$rev"
 
 ## 等待结果和退出
 
-- `dispatch().await` 表示规则已经处理这次输入。驱动的结果稍后作为 `Input::Receive` 进入同一条规则。网络失败、无权限或数据为空都是正常的业务回复，用 `Result` 或业务枚举表示。
-- `accepts` 只检查任务与回复是否匹配。同一规则管理多个面板时，若回复携带目标，应像[双通道测试](../tests/parallel.rs)那样同时核对目标与任务号。手动驱动的 `Store` 遇到不匹配的回复会保留任务。`Engine` 的驱动只回复一次，违反此契约会终止写入并报告 `ExecutorStopped`。
-- `updates()` 在第一次取值时返回最新视图。慢读者可能跳过“正在加载”。等待可持续观察的结果，例如当前目录的目标页已经出现。一次性确认保存在状态或业务回执中。
-- 停止订阅只影响当前读者。若要单独中止某个面板的请求，给它独立的槽位，由规则调用 `cancel_slot`。见[两个页面共用搜索](platforms.md#两个页面如何共用搜索)。
-- 退出时由会话所有者等待 `shutdown()` 并处理清理错误。录制会话用 `finish_recording()` 一次完成关闭与领取。退出时可以中断在途请求，这时只能用 `replay_prefix(active, draining)` 检查已经发生的步骤。参见[关闭时仍有工作](../tests/lookup.rs)。
+- `Feature::expected` 从工作提取最小匹配凭据。`accepts` 对照任务号、凭据、当前归属与回复检查身份和类别。错误宿主回复保留原任务。一次性 Future 已经结束时，通过 `on_driver_failure` 给出一次独立终态，或停止实例。
+- `dispatch().await` 给出本次决定。读取 `admission`、`facts` 和修订，等待长期结果时用快照。`try_dispatch` 满时返回输入。放弃已进队的票据只放弃本次等待。
+- `Engine::observe().await` 同时取首帧和事件游标。落后后用同一入口重置。`view_revision` 与事件序号可以不同。只读页面可用 `updates()`。共享窗口中的一个读者退出时保留其余读者。
+- 宿主重连先读 `pending()` 和 `unacknowledged()`。用完整 `TaskRef` 重查处置，资源已由接收方接管后再确认。退出时 `begin_close` 冻结普通输入，按业务顺序清理，最后等待关闭报告。完整契约见[设计说明](design.md#actor取消与关闭)。
+
+## 四个可改写的例子
+
+每个例子包含成功和失败或中断路径。执行 `cargo run --locked --features runtime --example 名称`。入口和独立断言都在源码内。
+
+| 名称 | 正常路径 | 故障或中断 |
+| --- | --- | --- |
+| [serial_write](../examples/serial_write.rs) | 写入后先按原命令号核实，再允许下一次写 | 回执丢失时保留未知结果，不能用新号重复提交 |
+| [shared_request](../examples/shared_request.rs) | 两个等待者取同一结果 | 首次轮询前放弃一位，剩余工作在末位退出后释放 |
+| [host_lease](../examples/host_lease.rs) | 宿主释放一次，确认后回收回执 | 错会话、错世代、错租约和丢回执重交 |
+| [lagging_reader](../examples/lagging_reader.rs) | 快读者逐步合并行变化 | 慢读者看到缺口后从权威列表和游标重置 |
+
+测试小规则先用 `TestStore` 做完整预期。大场景用 [Scenario](../tests/scenarios.rs) 逐个点名字段或明确省略，保留对工作、准入和清理的检查。`finish_prefix` 要写出确切的活动号与排空号。使用 [ManualClock](../tests/driver_contracts/timers.rs) 同时控制采样与唤醒，绝对到期时间和命令身份仍由业务入口注入。
 
 ## 运行异步搜索和回放
 

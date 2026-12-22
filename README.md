@@ -71,6 +71,24 @@ A fact is an output of one step. Use it to derive an allowlisted metric or route
 a command to a parent. Keep durable receipts in state or storage. A slow stream
 reader can skip views.
 
+## Choose a driver by ownership
+
+Use a [Hub](src/hub.rs) inside an existing owner or an [Engine](src/runtime/engine.rs)
+for an asynchronous session. An intent produces a decision even if the view is unchanged.
+Use `observe().await` for one snapshot and its event cursor, then consume the returned streams.
+On a gap, observe again. Durable writes need a product-owned command ID and a receipt.
+
+| Run with `cargo run --locked --features runtime --example NAME` | Contract |
+| --- | --- |
+| [serial_write](examples/serial_write.rs) | A lost receipt blocks another write until reconciliation. |
+| [shared_request](examples/shared_request.rs) | Join one request, detach one caller, and release it after the final withdrawal. |
+| [host_lease](examples/host_lease.rs) | Correct a rejected receipt and acknowledge a transferred resource once. |
+| [lagging_reader](examples/lagging_reader.rs) | Apply ordered edits and recover an independent slow reader. |
+
+[Driver contracts](tests/driver_contracts.rs) cover failures and cancellation.
+[Cross-driver fixtures](tests/conformance.rs) compare the same steps through five owners.
+The [guide](docs/guide.md) describes explicit shutdown, typed replies and opt-in recording.
+
 ## Use it in your project
 
 From your Cargo project, pin the current public commit.
