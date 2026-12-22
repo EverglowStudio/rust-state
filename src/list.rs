@@ -2,7 +2,7 @@
 //!
 //! Positions in one batch refer to the final ordering. Applying a malformed
 //! batch never changes the input. Keys must be unique within a list.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
@@ -59,6 +59,71 @@ pub enum RevisionError {
 pub enum ListSegment<'a, T> {
     Copy { start: usize, len: usize },
     Values(Vec<&'a T>),
+}
+
+/// A producer's immutable row index. Construct once per snapshot. Consumers of
+/// untrusted edits must instead use [Delta::apply] or [Delta::segments].
+/// Positions refer to the ordered input, never to the table's iteration order.
+pub struct IndexedRows<K, T> {
+    rows: Vec<(K, T)>,
+    positions: HashMap<K, usize>,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, T> IndexedRows<K, T> {
+    /// Reject duplicate identities even on a reset. Prefer cheap, shared keys.
+    pub fn new(rows: impl IntoIterator<Item = (K, T)>) -> Result<Self, RevisionError> {
+        let rows: Vec<_> = rows.into_iter().collect();
+        let mut positions = HashMap::with_capacity(rows.len());
+        for (i, (key, _)) in rows.iter().enumerate() {
+            if positions.insert(key.clone(), i).is_some() {
+                return Err(RevisionError::DuplicateKey);
+            }
+        }
+        Ok(Self { rows, positions })
+    }
+
+    pub fn rows(&self) -> &[(K, T)] {
+        &self.rows
+    }
+
+    /// Compare two already validated snapshots of the same scope. The caller
+    /// checks the generation and cursor first. Equality can refer to distinct
+    /// backing buffers, e.g. slices of encoded rows in each snapshot.
+    pub fn segments<'a>(
+        &self,
+        next: &'a Self,
+        same: impl Fn(&T, &T) -> bool,
+    ) -> Vec<ListSegment<'a, T>> {
+        let mut result = Vec::new();
+        for (at, (key, value)) in next.rows.iter().enumerate() {
+            let position = match self.rows.get(at) {
+                Some((prior, _)) if key == prior => Some(at),
+                _ => self.positions.get(key).copied(),
+            };
+            match position {
+                Some(i) if same(&self.rows[i].1, value) => ListSegment::copy(&mut result, i),
+                _ => ListSegment::value(&mut result, value),
+            }
+        }
+        result
+    }
+}
+
+impl<'a, T> ListSegment<'a, T> {
+    fn copy(plan: &mut Vec<Self>, old: usize) {
+        match plan.last_mut() {
+            Some(Self::Copy { start, len }) if *start + *len == old => *len += 1,
+            _ => plan.push(Self::Copy { start: old, len: 1 }),
+        }
+    }
+
+    fn value(plan: &mut Vec<Self>, value: &'a T) {
+        if let Some(Self::Values(values)) = plan.last_mut() {
+            values.push(value);
+        } else {
+            plan.push(Self::Values(vec![value]));
+        }
+    }
 }
 
 fn index<K: Ord, T>(
@@ -193,11 +258,7 @@ impl<K: Ord + Clone, T: PartialEq + Clone> Delta<K, T> {
         for at in 0.. {
             let old = match placed.remove(&at) {
                 Some((_, Some(row))) => {
-                    if let Some(ListSegment::Values(values)) = result.last_mut() {
-                        values.push(row);
-                    } else {
-                        result.push(ListSegment::Values(vec![row]));
-                    }
+                    ListSegment::value(&mut result, row);
                     continue;
                 }
                 Some((Some(start), None)) => start,
@@ -207,10 +268,7 @@ impl<K: Ord + Clone, T: PartialEq + Clone> Delta<K, T> {
                     None => break,
                 },
             };
-            match result.last_mut() {
-                Some(ListSegment::Copy { start, len }) if *start + *len == old => *len += 1,
-                _ => result.push(ListSegment::Copy { start: old, len: 1 }),
-            }
+            ListSegment::copy(&mut result, old);
         }
         if !placed.is_empty() {
             return Err(RevisionError::InvalidChange);
