@@ -91,15 +91,18 @@ mod engine {
         let (entered, started) = oneshot::channel();
         let mut entered = Some(entered);
         let (release, gate) = std::sync::mpsc::channel();
-        let driver = move |_| {
-            entered.take().unwrap().send(()).unwrap();
+        let driver = move |_, _, token| {
+            entered.take().unwrap().send(token).unwrap();
             gate.recv_timeout(Duration::from_secs(2)).unwrap();
             async { panic!("work rejected by close must not run") }
         };
         // Start the writer outside this single-threaded runtime so the reader
         // can close it while the driver is still constructing its future.
         let engine = std::thread::spawn(move || {
-            Engine::record(Lookup::default(), driver, rust_state::QaMode::Full, LIMIT)
+            Engine::builder(Lookup::default())
+                .record(rust_state::QaMode::Full, LIMIT)
+                .unwrap()
+                .start(driver)
         })
         .join()
         .unwrap()
@@ -108,7 +111,7 @@ mod engine {
             let mut stream = engine.updates();
             let mut dispatch = std::pin::pin!(engine.dispatch("rust".into()));
             assert!(poll!(&mut dispatch).is_pending());
-            started.await.unwrap();
+            let token = started.await.unwrap();
             assert!(stream.next().await.unwrap().unwrap().view);
 
             let mut finish = std::pin::pin!(engine.finish_recording());
@@ -116,6 +119,11 @@ mod engine {
             release.send(()).unwrap();
             let recording = finish.await.unwrap().unwrap();
             assert_eq!(dispatch.await, Err(ActorError::Cancelled));
+            assert!(token.is_cancelled());
+            let report = engine.begin_close().wait().await;
+            assert!(report.is_clean());
+            assert_eq!(report.first_failure, None);
+            assert_eq!(report.cancelled, 1);
             assert_eq!(recording.steps(), 1);
             assert_eq!(
                 recording.replay().unwrap_err().mismatch,

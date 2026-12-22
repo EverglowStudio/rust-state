@@ -271,3 +271,43 @@ async fn reset_pairs_an_unchanged_snapshot_with_the_last_event_of_its_commit() {
     assert!(engine.begin_close().wait().await.is_clean());
     assert!(facts.next().await.is_none());
 }
+
+#[tokio::test]
+async fn close_during_registration_retires_even_the_unstarted_tail_of_a_batch() {
+    use std::time::Duration;
+    let (entered, mut started) = mpsc::unbounded_channel();
+    let (release, continue_building) = std::sync::mpsc::channel();
+    let engine = std::thread::spawn(move || {
+        Engine::builder(Requests::default()).start(move |id, work, token| {
+            entered.send((id, work, token)).unwrap();
+            continue_building
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            async { panic!("a refused driver must never be polled") }
+        })
+    })
+    .join()
+    .unwrap()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut request = std::pin::pin!(engine.dispatch(Action::Pair));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let (id, work, token) = started.recv().await.unwrap();
+        assert_eq!((id, work), (1, 1));
+        engine.cancel();
+        release.send(()).unwrap();
+        assert_eq!(request.await, Err(ActorError::Cancelled));
+        let closed = engine.begin_close().wait().await;
+        assert_eq!(
+            closed,
+            CloseReport {
+                cancelled: 2,
+                ..expected_report(None, Ok(()))
+            }
+        );
+        assert!(token.is_cancelled());
+        assert!(started.recv().await.is_none());
+    })
+    .await
+    .unwrap();
+}

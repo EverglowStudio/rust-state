@@ -514,6 +514,7 @@ impl<S: RuntimeFeature> Writer<S> {
         } else {
             None
         };
+        let mut registration_closed = false;
         for effect in batch.step.effects {
             match effect {
                 Effect::Cancel { id } => {
@@ -532,6 +533,13 @@ impl<S: RuntimeFeature> Writer<S> {
                         continue;
                     }
                     let token = CancellationToken::new();
+                    if registration_closed {
+                        // Registration is terminal. Account for the rest of
+                        // this batch without constructing more driver futures.
+                        token.cancel();
+                        self.jobs.insert(id, token);
+                        continue;
+                    }
                     let cancel = token.clone();
                     let address = msg.address.clone();
                     let mut future = self.driver.run(id, work, token.clone());
@@ -555,9 +563,15 @@ impl<S: RuntimeFeature> Writer<S> {
                         Ok(()) => {
                             self.jobs.insert(id, cancel);
                         }
+                        Err(ActorError::Closed) if self.closing.load(Ordering::Acquire) => {
+                            // Shutdown reached the actor after publication but before
+                            // registration. The actor cancels the caller at delivery.
+                            // Retain this token for the same accounting as a running job.
+                            registration_closed = true;
+                            cancel.cancel();
+                            self.jobs.insert(id, cancel);
+                        }
                         Err(error) => {
-                            // The step committed. Account for a spawn refusal as
-                            // an explicit failure instead of silently dropping work.
                             let fault = DriverFault {
                                 id,
                                 failure: DriverFailure::Interrupted(error),

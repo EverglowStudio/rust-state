@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Run(u16),
+    Pair,
     Withdraw(TaskId),
     Barrier,
 }
@@ -60,6 +61,10 @@ impl Feature for Requests {
         match input {
             Input::Send(Action::Run(key)) => {
                 cx.run(*key);
+            }
+            Input::Send(Action::Pair) => {
+                cx.run(1);
+                cx.run(2);
             }
             Input::Send(Action::Withdraw(id)) => cx.cancel(*id),
             Input::Send(Action::Barrier) => {}
