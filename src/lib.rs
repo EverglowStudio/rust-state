@@ -31,7 +31,9 @@ pub use replay::{Divergence, InputKind, Mismatch, Recorder, Recording, Tape, Tra
 pub use runtime::*;
 #[cfg(feature = "runtime")]
 pub use rust_runtime::{BoxFuture, BoxStream, SendOutsideWasm, SyncOutsideWasm, actor::ActorError};
-pub use subscription::{Scope, Subscription, SubscriptionChanges, Subscriptions};
+pub use subscription::{
+    ExclusiveSubscriptions, Scope, StaleDrain, Subscription, SubscriptionChanges, Subscriptions,
+};
 pub use testing::{
     Check, Expected, FailureScript, Fields, Scenario, ScenarioExpected, Scheduled, TaskSnapshot,
     TestStore, check, explore,

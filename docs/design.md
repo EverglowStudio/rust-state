@@ -9,7 +9,7 @@
 | 同步决策与异步发布 | [Feature 和 Store](../src/lib.rs)、[Engine 和 Published](../src/runtime/mod.rs) | 保留统一的任务登记和回复校验。同一包默认提供纯内核，`runtime` 功能开启执行和订阅，`serde` 可独立开启 |
 | 类 TCA 的 Action | `Input::Send(Intent)` 表示 UI、推送等主动输入，`Input::Receive { id, reply }` 表示执行器结果 | 平台只获得具体的 `Intent`。任务编号由内核分配，平台不能伪造执行结果 |
 | 视图、命令和事实的逐步断言 | `TestStore` 同时断言完整状态、接纳判定、命令顺序、事实、视图和指标 | 丢失候选、错算偏移和重复上报都能定位到出错的那一步 |
-| 录制窗口与检查点 | 容量满时把移出帧的完整步后状态提升为新检查点 | 即使最早保留的输入是回包，也知道此前发出的任务和时间。缺失帧会报错 |
+| 录制窗口与检查点 | 内存预期可保留步后状态。受限录制用帧数与字节上限控制窗口，滚动重建检查点 | 即使最早保留的输入是回包，也知道此前发出的任务和时间。缺失帧会报错 |
 | 打点与耗时 | 有效请求从意图和 `Run` 识别，结果由 `Fact` 确认。纯映射产出低基数事件 | 重试、加载下一页、获取候选失败和补全失败可以分开统计。仅实时执行器采集 |
 | 薄 UniFFI 门面 | 同一份 `Session` 导出到 Swift、Kotlin、Wasm、Electron N-API、ArkTS | 由 `rust-runtime` 提供 Actor、托管任务和计时器，UniFFI 管理外语流句柄。各端无需实现第二套搜索协调逻辑 |
 
@@ -34,10 +34,14 @@ flowchart LR
 
 1. 分配 `seq`，检查时间、任务是否发过、是否仍在途、回包是否符合当前阶段。`UnknownTask`、`InvalidReply`、`Stale`、`TimeWentBack` 都保留序号和判定，不调用 reducer，也不产生业务命令、事实或指标。
 2. 合法回包先退休任务，再执行同步的 `reduce(&Input, &mut Context)`。`cx.run(work)` 分配新编号。`cx.cancel(id)` 在通知执行器前先退休旧编号。重置业务状态不会重置编号。
-3. 业务用 `cx.fact(...)` 声明已确认的结果。`Feature::view` 生成步后视图，`Feature::metrics` 读取输入、步后状态和 `Step` 产生指标。`Transition` 持有原输入、`Step { seq, time_ms, admission, effects, facts }`、`view` 和 `metrics`。实时路径不复制整份私有状态。
-4. 实时写入者只收集一次指标。视图发生变化才递增 `revision` 并发布，随后按顺序处理取消和启动。测试和回放都调用同一个 `dispatch_at`，没有执行器或埋点 SDK。
+3. 业务用 `cx.fact(...)` 声明已确认的结果。`Store::step_at` 只做决策，`Hub` 在需要发布时由 `Feature::view` 生成步后视图，`Feature::metrics` 读取输入、步后状态和 `Step` 产生指标。`Transition` 持有原输入、`Step { seq, time_ms, admission, effects, facts }`、`view` 和 `metrics`。实时路径不复制整份私有状态。
+4. 实时写入者只收集一次指标。视图发生变化才递增 `revision` 并发布，随后按顺序处理取消和启动。测试、回放和运行时经同一个 `step_at` 提交，没有执行器或埋点 SDK。
 
 `Applied` 表示输入通过通用校验并进入业务规则。加载期间再按一次“加载更多”可以被业务忽略，这一步没有 `Run`，因此不会生成开始事件。获取候选后立即进入补全时，用户看到的 `pending` 仍为真，`seq` 递增，`revision` 不变。订阅可以合并中间帧，统计和录制不能从 UI 的收帧数推断。
+
+## 订阅所有权
+
+并发读用 `Subscriptions`，完整键包括资源和参数版本。独占来源用 `ExclusiveSubscriptions`，以稳定资源为键，期望的参数版本为值。相同键和值保留原代次。变更会立即让旧代次失效，仅发一次停止。所有者在实际释放后调用 `drained`，由其返回等待期间最后一次请求的新代次。取消等待不重启，迟到或重复确认返回 `StaleDrain`，其他键可独立运行。清理失败要交给关闭报告，不能提前确认。
 
 ## 搜索实例
 

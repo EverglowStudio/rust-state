@@ -76,6 +76,104 @@ impl<K: Ord + Clone> Subscriptions<K> {
     }
 }
 
+/// Completion for a different slot, an earlier generation or an already drained source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaleDrain;
+
+/// One live source per resource key. The second component holds an immutable
+/// parameter revision or another small identity. Replacing it first requests a
+/// stop. Until the owner confirms actual release, only the last demand survives.
+/// Different resources drain independently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExclusiveSubscriptions<K, P> {
+    last: u64,
+    active: BTreeMap<K, (P, u64)>,
+    draining: BTreeMap<K, (P, u64)>,
+    waiting: BTreeMap<K, P>,
+}
+
+impl<K, P> Default for ExclusiveSubscriptions<K, P> {
+    fn default() -> Self {
+        Self {
+            last: 0,
+            active: BTreeMap::new(),
+            draining: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+        }
+    }
+}
+
+impl<K: Ord + Clone, P: Eq + Clone> ExclusiveSubscriptions<K, P> {
+    pub fn is_current(&self, source: &Subscription<(K, P)>) -> bool {
+        let (key, params) = &source.key;
+        self.active
+            .get(key)
+            .is_some_and(|(live, generation)| live == params && *generation == source.generation)
+    }
+
+    pub fn draining_len(&self) -> usize {
+        self.draining.len()
+    }
+
+    fn start(&mut self, key: K, params: P) -> Subscription<(K, P)> {
+        self.last = self
+            .last
+            .checked_add(1)
+            .expect("subscription generation exhausted");
+        self.active.insert(key.clone(), (params.clone(), self.last));
+        Subscription {
+            key: (key, params),
+            generation: self.last,
+        }
+    }
+
+    pub fn reconcile(&mut self, mut wanted: BTreeMap<K, P>) -> SubscriptionChanges<(K, P)> {
+        let mut stop = Vec::new();
+        self.active.retain(|key, (params, generation)| {
+            if wanted.get(key) == Some(params) {
+                wanted.remove(key);
+                return true;
+            }
+            stop.push(Subscription {
+                key: (key.clone(), params.clone()),
+                generation: *generation,
+            });
+            self.draining
+                .insert(key.clone(), (params.clone(), *generation));
+            false
+        });
+        let mut start = Vec::new();
+        self.waiting.clear();
+        for (key, params) in wanted {
+            if self.draining.contains_key(&key) {
+                self.waiting.insert(key, params);
+            } else {
+                start.push(self.start(key, params));
+            }
+        }
+        SubscriptionChanges { stop, start }
+    }
+
+    /// Only the executor that has joined/released this source may acknowledge it.
+    /// On cleanup failure keep the stop pending until release is established.
+    pub fn drained(
+        &mut self,
+        source: &Subscription<(K, P)>,
+    ) -> Result<Option<Subscription<(K, P)>>, StaleDrain> {
+        let (key, params) = &source.key;
+        match self.draining.get(key) {
+            Some((previous, generation))
+                if previous == params && *generation == source.generation => {}
+            _ => return Err(StaleDrain),
+        }
+        self.draining.remove(key);
+        Ok(self
+            .waiting
+            .remove(key)
+            .map(|next| self.start(key.clone(), next)))
+    }
+}
+
 /// Child identity and the exact task IDs issued in that lifetime. The root
 /// retains the allocator. On replacement retire children before publication.
 #[derive(Clone, Debug, PartialEq, Eq)]

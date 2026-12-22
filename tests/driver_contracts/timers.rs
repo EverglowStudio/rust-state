@@ -183,3 +183,53 @@ async fn a_regression_during_an_active_completion_allows_only_one_recovery_sampl
         );
     }
 }
+
+#[test]
+fn exclusive_resources_wait_for_exact_release_and_coalesce_replacements() {
+    use rust_state::{ExclusiveSubscriptions, StaleDrain};
+    use std::collections::BTreeMap;
+
+    let mut slots = ExclusiveSubscriptions::default();
+    let first = slots.reconcile(BTreeMap::from([("body", 1), ("title", 1)]));
+    assert!(first.stop.is_empty());
+    assert_eq!(first.start.len(), 2);
+    let body = &first.start[0];
+    let title = &first.start[1];
+    assert_eq!(body.key, ("body", 1));
+    assert!(slots.is_current(body) && slots.is_current(title));
+    assert_eq!(slots.drained(body), Err(StaleDrain));
+    let replacement = slots.reconcile(BTreeMap::from([("body", 2), ("title", 1)]));
+    assert_eq!(replacement.stop, std::slice::from_ref(body));
+    assert!(replacement.start.is_empty());
+    assert!(!slots.is_current(body) && slots.is_current(title));
+    let newest = slots.reconcile(BTreeMap::from([("body", 3), ("other", 4)]));
+    assert_eq!(newest.stop, std::slice::from_ref(title));
+    assert_eq!(newest.start.len(), 1);
+    assert_eq!(newest.start[0].key, ("other", 4));
+    assert_eq!(slots.draining_len(), 2);
+    let mut forged = body.clone();
+    forged.key.1 = 3;
+    assert_eq!(slots.drained(&forged), Err(StaleDrain));
+    let third = slots.drained(body).unwrap().unwrap();
+    assert_eq!(third.key, ("body", 3));
+    assert!(third.generation > body.generation && slots.is_current(&third));
+    assert_eq!(slots.drained(title), Ok(None));
+    assert_eq!(slots.draining_len(), 0);
+
+    let stopped = slots.reconcile(BTreeMap::new());
+    assert_eq!(stopped.stop.len(), 2);
+    let reopened = slots.reconcile(BTreeMap::from([("body", 3)]));
+    assert!(reopened.start.is_empty() && reopened.stop.is_empty());
+    assert_eq!(slots.drained(body), Err(StaleDrain));
+    let again = slots.drained(&third).unwrap().unwrap();
+    assert_eq!(again.key, third.key);
+    assert!(again.generation > third.generation);
+    let closing = slots.reconcile(BTreeMap::from([("other", 9)]));
+    assert_eq!(closing.stop, std::slice::from_ref(&again));
+    assert!(closing.start.is_empty());
+    let empty = slots.reconcile(BTreeMap::new());
+    assert!(empty.start.is_empty() && empty.stop.is_empty());
+    assert_eq!(slots.drained(&again), Ok(None));
+    assert_eq!(slots.drained(&newest.start[0]), Ok(None));
+    assert_eq!(slots.draining_len(), 0);
+}
