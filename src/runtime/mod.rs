@@ -9,6 +9,7 @@ mod engine;
 mod events;
 mod host;
 mod in_flight;
+mod supervision;
 
 use crate::{
     Admission, Batch, DispatchBatch, Effect, Feature, Hub, Input, SharedMetrics, Store, TaskId,
@@ -31,6 +32,11 @@ pub use events::{Event, EventLog};
 pub use host::{Disposition, Pending, TaskRef};
 pub use in_flight::{
     CallChoice, CallError, CallFault, CallKind, CallTicket, Calls, Completion, Settlement,
+};
+pub use supervision::{
+    AdoptError, BarrierReport, Bridge, BridgeBuilder, BridgeHandle, BridgeReport, CloseBarrier,
+    ClosingSession, GapPolicy, GroupChange, GroupClosed, ManagedSession, Route, RouteError,
+    RouteTable, RoutedDelivery, SessionCloseOutcome, SessionGroup,
 };
 
 /// Only views are shared by readers. Live sessions do not require the feature,
