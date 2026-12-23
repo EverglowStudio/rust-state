@@ -23,7 +23,7 @@ use std::{
 };
 
 pub use call_feature::{CallFeature, CallStart, reduce_call};
-pub use clock::{Clock, ManualClock, MonotonicClock};
+pub use clock::{Clock, ManualClock, MonotonicClock, drive_debounce, drive_debounce_with_epoch};
 pub use engine::{
     CloseHandle, CloseReport, Command, Decision, DriverFailure, DriverFault, Engine, EngineBuilder,
     Inbox, Observation, Publication, Published, Ticket, TryDispatchError,
@@ -35,7 +35,8 @@ pub use host::{
     WorkClassification,
 };
 pub use in_flight::{
-    CallChoice, CallError, CallFault, CallKind, CallTicket, Calls, Completion, Settlement,
+    CallChoice, CallError, CallFault, CallKind, CallScope, CallTicket, Calls, Completion,
+    RevokedResources, Settlement,
 };
 pub use supervision::{
     AdoptError, BarrierReport, Bridge, BridgeBuilder, BridgeHandle, BridgeReport, CloseBarrier,

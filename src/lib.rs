@@ -5,6 +5,7 @@
 //! Enable `serde` for typed test assertions or `qa` for bounded synthetic recordings.
 #![forbid(unsafe_code)]
 
+mod debounce;
 mod hub;
 mod list;
 mod metrics;
@@ -16,6 +17,7 @@ mod subscription;
 mod testing;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use debounce::{DebounceDeadline, DebounceSlot};
 pub use hub::{DispatchBatch, Hub};
 pub use list::{
     ByKey, ByRef, Change, Delta, IndexedProjection, IndexedRows, KeyExtractor, ListSegment,

@@ -1,5 +1,6 @@
 //! Relative time only. Unix time, entropy and command IDs belong in domain inputs.
-use rust_runtime::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
+use crate::DebounceDeadline;
+use rust_runtime::{BoxFuture, CancellationToken, SendOutsideWasm, SyncOutsideWasm};
 use std::time::Duration;
 use tokio::sync::watch;
 use web_time::Instant;
@@ -67,5 +68,35 @@ impl Clock for ManualClock {
             let _source = source;
             let _ = tick.wait_for(|ms| *ms >= deadline_ms).await;
         })
+    }
+}
+
+/// Wait on `clock` until `deadline.deadline_ms` is reached, or return `false`
+/// immediately if `cancel` is triggered.
+///
+/// Works identically with [`MonotonicClock`] in production and [`ManualClock`]
+/// for deterministic zero-wait tests and replay.
+pub async fn drive_debounce<C: Clock>(
+    clock: &C,
+    deadline: DebounceDeadline,
+    cancel: CancellationToken,
+) -> bool {
+    drive_debounce_with_epoch(clock, 0, deadline, cancel).await
+}
+
+/// Variant of [`drive_debounce`] for an [`Engine::from_store`] session resumed
+/// with a non-zero initial logical time `epoch_ms`.
+pub async fn drive_debounce_with_epoch<C: Clock>(
+    clock: &C,
+    epoch_ms: u64,
+    deadline: DebounceDeadline,
+    cancel: CancellationToken,
+) -> bool {
+    let target = deadline.deadline_ms.saturating_sub(epoch_ms);
+    let mut timer = clock.sleep_until(target);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        _ = &mut timer => true,
     }
 }

@@ -37,6 +37,76 @@ pub enum CallFault {
     MissingJob,
     Terminal,
     Closed,
+    Revoked,
+}
+
+/// Identifies the source, generation, and optional capability bitmask of an
+/// in-flight call or cached subscription so scoped revocation can invalidate
+/// affected entries without retiring unaffected scopes or closing [`Calls`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CallScope {
+    pub source: u64,
+    pub generation: u64,
+    pub capability: u64,
+}
+
+impl CallScope {
+    pub const fn new(source: u64, generation: u64) -> Self {
+        Self {
+            source,
+            generation,
+            capability: 0,
+        }
+    }
+
+    pub const fn with_capability(source: u64, generation: u64, capability: u64) -> Self {
+        Self {
+            source,
+            generation,
+            capability,
+        }
+    }
+}
+
+/// Detached handles and cancellation tokens produced by scoped revocation on [`Calls`].
+/// Drop or call [`Self::finish`] strictly **outside** the mutex guarding [`Calls`] so
+/// resource destructors and waking waiters can safely re-acquire the lock without deadlocking.
+#[must_use = "drop outside the Calls lock so resource destructors cannot deadlock"]
+pub struct RevokedResources<P> {
+    pub revoked_tasks: Vec<TaskId>,
+    pub revoked_subscriptions: Vec<u64>,
+    pub attachments: Vec<P>,
+    tokens: Vec<CancellationToken>,
+}
+
+impl<P> RevokedResources<P> {
+    pub fn is_empty(&self) -> bool {
+        self.revoked_tasks.is_empty()
+            && self.revoked_subscriptions.is_empty()
+            && self.attachments.is_empty()
+    }
+
+    /// Cancel all revoked in-flight waiters and take ownership of the detached handles.
+    pub fn into_attachments(mut self) -> Vec<P> {
+        for token in std::mem::take(&mut self.tokens) {
+            token.cancel();
+        }
+        std::mem::take(&mut self.attachments)
+    }
+
+    /// Cancel all revoked in-flight waiters and drop all detached handles.
+    pub fn finish(self) {
+        drop(self);
+    }
+}
+
+impl<P> Drop for RevokedResources<P> {
+    fn drop(&mut self) {
+        for token in std::mem::take(&mut self.tokens) {
+            token.cancel();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -88,9 +158,16 @@ struct Health {
 }
 
 struct Job<T, P> {
+    scope: CallScope,
+    cancel: CancellationToken,
     private: Option<P>,
     work: WeakShared<BoxFuture<'static, T>>,
     waiters: usize,
+}
+
+struct CachedSubscription<P> {
+    scope: CallScope,
+    handle: P,
 }
 
 /// Serialize admission and settlement under the owner's lock. Each intent must
@@ -102,6 +179,7 @@ pub struct Calls<S: RuntimeFeature, T, P = ()> {
     qa: Option<Capture<S>>,
     clock: Box<dyn Clock>,
     jobs: BTreeMap<TaskId, Job<T, P>>,
+    subscriptions: BTreeMap<u64, CachedSubscription<P>>,
     health: Arc<Health>,
     pub metrics: Metrics<S::Metric>,
 }
@@ -127,6 +205,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
             qa: None,
             clock: Box::new(MonotonicClock::default()),
             jobs: BTreeMap::new(),
+            subscriptions: BTreeMap::new(),
             health: Arc::default(),
             metrics: Metrics::default(),
         }
@@ -199,14 +278,184 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
     pub fn attachment(&self, id: TaskId) -> Option<&P> {
         self.jobs.get(&id).and_then(|job| job.private.as_ref())
     }
+    /// Update the [`CallScope`] associated with an active in-flight job.
+    pub fn set_scope(&mut self, id: TaskId, scope: CallScope) -> bool {
+        match self.jobs.get_mut(&id) {
+            Some(job) => {
+                job.scope = scope;
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn scope(&self, id: TaskId) -> Option<CallScope> {
+        self.jobs.get(&id).map(|job| job.scope)
+    }
+    /// Cache a scoped subscription handle. Returns any replaced handle so the
+    /// caller can drop it strictly outside the mutex.
+    pub fn cache_subscription(&mut self, key: u64, scope: CallScope, handle: P) -> Option<P> {
+        self.subscriptions
+            .insert(key, CachedSubscription { scope, handle })
+            .map(|old| old.handle)
+    }
+    pub fn cached_subscription(&self, key: u64) -> Option<(&CallScope, &P)> {
+        self.subscriptions
+            .get(&key)
+            .map(|entry| (&entry.scope, &entry.handle))
+    }
+    /// Remove a cached subscription handle and return it for out-of-lock drop.
+    pub fn remove_subscription(&mut self, key: u64) -> Option<P> {
+        self.subscriptions.remove(&key).map(|entry| entry.handle)
+    }
+    pub fn subscription_len(&self) -> usize {
+        self.subscriptions.len()
+    }
+    /// Invalidate all in-flight calls and cached subscriptions matching `predicate`
+    /// without retiring unaffected scopes or closing this [`Calls`] instance.
+    ///
+    /// Detached attachments and cancellation tokens are returned in [`RevokedResources`]
+    /// and MUST be dropped outside the mutex guarding this registry.
+    pub fn revoke_scope(
+        &mut self,
+        predicate: impl Fn(CallScope) -> bool,
+        withdraw: &impl Fn(TaskId) -> S::Intent,
+    ) -> Result<RevokedResources<P>, CallFault>
+    where
+        S: CallFeature,
+    {
+        if let Some(error) = self.fault() {
+            return Err(error);
+        }
+        let matching_jobs: Vec<TaskId> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| predicate(job.scope))
+            .map(|(id, _)| *id)
+            .collect();
+        for &id in &matching_jobs {
+            let intent = withdraw(id);
+            if self.hub.state().withdrawal(&intent) != Some(id) {
+                return Err(self.stop(CallFault::Terminal));
+            }
+            let tx = self.dispatch(Input::Send(intent));
+            let step = tx.step;
+            let terminal = matches!(step.effects.as_slice(), [Effect::Cancel { id: retired }] if *retired == id);
+            if !terminal
+                || step.admission != Admission::Applied
+                || self.hub.pending().contains(&id)
+                || self.hub.draining().contains(&id)
+            {
+                return Err(self.stop(CallFault::Terminal));
+            }
+            self.metrics.extend(tx.metrics);
+        }
+
+        let matching_subs: Vec<u64> = self
+            .subscriptions
+            .iter()
+            .filter(|(_, sub)| predicate(sub.scope))
+            .map(|(key, _)| *key)
+            .collect();
+
+        let mut attachments = Vec::new();
+        let mut tokens = Vec::with_capacity(matching_jobs.len());
+        for &id in &matching_jobs {
+            if let Some(job) = self.jobs.remove(&id) {
+                tokens.push(job.cancel);
+                if let Some(private) = job.private {
+                    attachments.push(private);
+                }
+            }
+        }
+        for &key in &matching_subs {
+            if let Some(sub) = self.subscriptions.remove(&key) {
+                attachments.push(sub.handle);
+            }
+        }
+        Ok(RevokedResources {
+            revoked_tasks: matching_jobs,
+            revoked_subscriptions: matching_subs,
+            attachments,
+            tokens,
+        })
+    }
+
+    /// Revoke all in-flight calls and cached subscriptions belonging to `source`.
+    pub fn revoke_source(
+        &mut self,
+        source: u64,
+        withdraw: &impl Fn(TaskId) -> S::Intent,
+    ) -> Result<RevokedResources<P>, CallFault>
+    where
+        S: CallFeature,
+    {
+        self.revoke_scope(|scope| scope.source == source, withdraw)
+    }
+
+    /// Revoke all in-flight calls and cached subscriptions for `source` with
+    /// `generation < min_generation`.
+    pub fn revoke_stale_generation(
+        &mut self,
+        source: u64,
+        min_generation: u64,
+        withdraw: &impl Fn(TaskId) -> S::Intent,
+    ) -> Result<RevokedResources<P>, CallFault>
+    where
+        S: CallFeature,
+    {
+        self.revoke_scope(
+            |scope| scope.source == source && scope.generation < min_generation,
+            withdraw,
+        )
+    }
+
+    /// Revoke all in-flight calls and cached subscriptions intersecting `capability_mask`.
+    pub fn revoke_capability(
+        &mut self,
+        capability_mask: u64,
+        withdraw: &impl Fn(TaskId) -> S::Intent,
+    ) -> Result<RevokedResources<P>, CallFault>
+    where
+        S: CallFeature,
+    {
+        self.revoke_scope(|scope| (scope.capability & capability_mask) != 0, withdraw)
+    }
+
+    /// Acquire `mutex`, perform scoped revocation, release `mutex`, and then cancel
+    /// waiters and drop all revoked resources strictly outside the lock.
+    pub fn revoke_with_mutex(
+        mutex: &std::sync::Mutex<Self>,
+        predicate: impl Fn(CallScope) -> bool,
+        withdraw: &impl Fn(TaskId) -> S::Intent,
+    ) -> Result<(Vec<TaskId>, Vec<u64>), CallFault>
+    where
+        S: CallFeature,
+    {
+        let revoked = {
+            let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            guard.revoke_scope(predicate, withdraw)?
+        };
+        let tasks = revoked.revoked_tasks.clone();
+        let subs = revoked.revoked_subscriptions.clone();
+        revoked.finish();
+        Ok((tasks, subs))
+    }
+
     /// Retire this registry permanently. Wake all waiters immediately and hand
-    /// private attachments to the caller for destruction outside the account lock.
+    /// private attachments and cached subscriptions to the caller for destruction
+    /// outside the account lock.
     pub fn retire(&mut self) -> Vec<P> {
         self.stop(CallFault::Closed);
-        std::mem::take(&mut self.jobs)
+        let mut released: Vec<P> = std::mem::take(&mut self.jobs)
             .into_values()
             .filter_map(|job| job.private)
-            .collect()
+            .collect();
+        released.extend(
+            std::mem::take(&mut self.subscriptions)
+                .into_values()
+                .map(|sub| sub.handle),
+        );
+        released
     }
     pub fn fault(&self) -> Option<CallFault> {
         self.health.error.get().copied()
@@ -238,6 +487,24 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         T: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
         Fut: Future<Output = T> + SendOutsideWasm + 'static,
     {
+        self.call_scoped(CallScope::default(), intent, decide, run, report)
+    }
+
+    /// Like [`Self::call`], tagging a newly started job with `scope` so it can be
+    /// selectively revoked later via [`Self::revoke_scope`] without retiring unaffected calls.
+    pub fn call_scoped<'a, E, Fut>(
+        &mut self,
+        scope: CallScope,
+        intent: S::Intent,
+        decide: fn(S::Fact) -> CallChoice<T, E>,
+        run: &mut impl FnMut(&S, S::Work) -> Fut,
+        report: &mut Option<impl FnOnce(Completion<'_, T>) + SendOutsideWasm + 'a>,
+    ) -> Result<CallTicket<'a, T>, CallError<E>>
+    where
+        S: CallFeature,
+        T: Clone + SendOutsideWasm + SyncOutsideWasm + 'static,
+        Fut: Future<Output = T> + SendOutsideWasm + 'static,
+    {
         if let Some(error) = self.fault() {
             return Err(CallError::Protocol(error));
         }
@@ -251,53 +518,58 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         }
         let mut effects = step.effects.into_iter();
         let mut facts = step.facts.into_iter();
-        let (kind, id, work) = match (effects.next(), effects.next(), facts.next(), facts.next()) {
-            (Some(Effect::Run { id, work }), None, None, None)
-                if self.hub.pending().contains(&id) =>
-            {
-                let work: BoxFuture<'static, T> = Box::pin(run(self.hub.state(), work));
-                let work = work.shared();
-                self.jobs.insert(
-                    id,
-                    Job {
-                        private: None,
-                        work: work.downgrade().expect("fresh shared future"),
-                        waiters: 1,
-                    },
-                );
-                (CallKind::Run(id), id, work)
-            }
-            (None, None, Some(fact), None) => {
-                let kind = decide(fact);
-                let (id, kind) = match kind {
-                    CallChoice::Join(id) => (id, CallKind::Join(id)),
-                    CallChoice::Recheck(id) => (id, CallKind::Recheck(id)),
-                    CallChoice::Skip(value) => {
-                        self.metrics.extend(tx.metrics);
-                        return Ok(CallTicket {
-                            kind: CallKind::Skip,
-                            wait: Box::pin(async move { Ok(value) }),
-                        });
-                    }
-                    CallChoice::Reject(e) => {
-                        self.metrics.extend(tx.metrics);
-                        return Err(CallError::Rejected(e));
-                    }
-                    CallChoice::Invalid => {
-                        return Err(CallError::Protocol(self.stop(CallFault::Admission)));
-                    }
-                };
-                let Some(job) = self.jobs.get_mut(&id) else {
-                    return Err(CallError::Protocol(self.stop(CallFault::MissingJob)));
-                };
-                let Some(work) = job.work.upgrade() else {
-                    return Err(CallError::Protocol(self.stop(CallFault::MissingJob)));
-                };
-                job.waiters += 1;
-                (kind, id, work)
-            }
-            _ => return Err(CallError::Protocol(self.stop(CallFault::Admission))),
-        };
+        let (kind, id, work, job_cancel) =
+            match (effects.next(), effects.next(), facts.next(), facts.next()) {
+                (Some(Effect::Run { id, work }), None, None, None)
+                    if self.hub.pending().contains(&id) =>
+                {
+                    let work: BoxFuture<'static, T> = Box::pin(run(self.hub.state(), work));
+                    let work = work.shared();
+                    let cancel = CancellationToken::new();
+                    self.jobs.insert(
+                        id,
+                        Job {
+                            scope,
+                            cancel: cancel.clone(),
+                            private: None,
+                            work: work.downgrade().expect("fresh shared future"),
+                            waiters: 1,
+                        },
+                    );
+                    (CallKind::Run(id), id, work, cancel)
+                }
+                (None, None, Some(fact), None) => {
+                    let kind = decide(fact);
+                    let (id, kind) = match kind {
+                        CallChoice::Join(id) => (id, CallKind::Join(id)),
+                        CallChoice::Recheck(id) => (id, CallKind::Recheck(id)),
+                        CallChoice::Skip(value) => {
+                            self.metrics.extend(tx.metrics);
+                            return Ok(CallTicket {
+                                kind: CallKind::Skip,
+                                wait: Box::pin(async move { Ok(value) }),
+                            });
+                        }
+                        CallChoice::Reject(e) => {
+                            self.metrics.extend(tx.metrics);
+                            return Err(CallError::Rejected(e));
+                        }
+                        CallChoice::Invalid => {
+                            return Err(CallError::Protocol(self.stop(CallFault::Admission)));
+                        }
+                    };
+                    let Some(job) = self.jobs.get_mut(&id) else {
+                        return Err(CallError::Protocol(self.stop(CallFault::MissingJob)));
+                    };
+                    let Some(work) = job.work.upgrade() else {
+                        return Err(CallError::Protocol(self.stop(CallFault::MissingJob)));
+                    };
+                    job.waiters += 1;
+                    let cancel = job.cancel.clone();
+                    (kind, id, work, cancel)
+                }
+                _ => return Err(CallError::Protocol(self.stop(CallFault::Admission))),
+            };
         // The guard must exist before the first poll. Hold a strong handle
         // until report reacquires the admission lock, so a late join is valid.
         self.metrics.extend(tx.metrics);
@@ -312,11 +584,15 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
             wait: Box::pin(async move {
                 let value = tokio::select! {biased;
                     _=health.stop.cancelled()=>return Err(health.error.get().copied().unwrap_or(CallFault::Closed)),
+                    _=job_cancel.cancelled()=>return Err(CallFault::Revoked),
                     value=guard.work.clone()=>value,
                 };
                 guard.finish(Some(&value));
                 if let Some(fault) = health.error.get() {
                     return Err(*fault);
+                }
+                if job_cancel.is_cancelled() {
+                    return Err(CallFault::Revoked);
                 }
                 Ok(value)
             }),
