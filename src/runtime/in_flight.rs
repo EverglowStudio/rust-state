@@ -12,7 +12,10 @@ use rust_runtime::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
 use std::collections::BTreeMap;
 
 use rust_runtime::CancellationToken;
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// The single fact a non-running admission can return.
 pub enum CallChoice<T, E> {
@@ -38,6 +41,7 @@ pub enum CallFault {
     Terminal,
     Closed,
     Revoked,
+    ScopeMismatch,
 }
 
 /// Identifies the source, generation, and optional capability bitmask of an
@@ -67,6 +71,15 @@ impl CallScope {
             capability,
         }
     }
+
+    /// True when a caller presenting `self` is authorized to join or recheck an
+    /// in-flight job running under `job_scope`: source and generation must match
+    /// and the caller must hold every capability bit required by the job.
+    pub const fn can_join(self, job_scope: Self) -> bool {
+        self.source == job_scope.source
+            && self.generation == job_scope.generation
+            && (self.capability & job_scope.capability) == job_scope.capability
+    }
 }
 
 /// Detached handles and cancellation tokens produced by scoped revocation on [`Calls`].
@@ -76,6 +89,7 @@ impl CallScope {
 pub struct RevokedResources<P> {
     pub revoked_tasks: Vec<TaskId>,
     pub revoked_subscriptions: Vec<u64>,
+    pub revoked_waiters: usize,
     pub attachments: Vec<P>,
     tokens: Vec<CancellationToken>,
 }
@@ -84,6 +98,7 @@ impl<P> RevokedResources<P> {
     pub fn is_empty(&self) -> bool {
         self.revoked_tasks.is_empty()
             && self.revoked_subscriptions.is_empty()
+            && self.revoked_waiters == 0
             && self.attachments.is_empty()
     }
 
@@ -157,12 +172,21 @@ struct Health {
     stop: CancellationToken,
 }
 
+struct WaiterGuard {
+    scope: CallScope,
+    revoked: Arc<AtomicBool>,
+    cancel: CancellationToken,
+}
+
 struct Job<T, P> {
     scope: CallScope,
+    revoked: Arc<AtomicBool>,
     cancel: CancellationToken,
     private: Option<P>,
     work: WeakShared<BoxFuture<'static, T>>,
     waiters: usize,
+    next_waiter_id: u64,
+    waiter_guards: BTreeMap<u64, WaiterGuard>,
 }
 
 struct CachedSubscription<P> {
@@ -359,11 +383,37 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
 
         let mut attachments = Vec::new();
         let mut tokens = Vec::with_capacity(matching_jobs.len());
+        let mut revoked_waiters = 0usize;
         for &id in &matching_jobs {
             if let Some(job) = self.jobs.remove(&id) {
+                // Mark irrevocably revoked under the mutex before releasing lock so no
+                // racing ready waiter can deliver a stale Ok(value) before tokens fire.
+                job.revoked.store(true, Ordering::Release);
                 tokens.push(job.cancel);
+                for waiter in job.waiter_guards.into_values() {
+                    waiter.revoked.store(true, Ordering::Release);
+                    tokens.push(waiter.cancel);
+                    revoked_waiters += 1;
+                }
                 if let Some(private) = job.private {
                     attachments.push(private);
+                }
+            }
+        }
+        // Also revoke individual joining waiters whose own scope matches `predicate`
+        // without disrupting unaffected jobs or sibling waiters.
+        for job in self.jobs.values_mut() {
+            let matching_waiter_ids: Vec<u64> = job
+                .waiter_guards
+                .iter()
+                .filter(|(_, waiter)| predicate(waiter.scope))
+                .map(|(wid, _)| *wid)
+                .collect();
+            for wid in matching_waiter_ids {
+                if let Some(waiter) = job.waiter_guards.remove(&wid) {
+                    waiter.revoked.store(true, Ordering::Release);
+                    tokens.push(waiter.cancel);
+                    revoked_waiters += 1;
                 }
             }
         }
@@ -375,6 +425,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         Ok(RevokedResources {
             revoked_tasks: matching_jobs,
             revoked_subscriptions: matching_subs,
+            revoked_waiters,
             attachments,
             tokens,
         })
@@ -518,25 +569,49 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         }
         let mut effects = step.effects.into_iter();
         let mut facts = step.facts.into_iter();
-        let (kind, id, work, job_cancel) =
+        let (kind, id, work, job_revoked, job_cancel, waiter_id, waiter_revoked, waiter_cancel) =
             match (effects.next(), effects.next(), facts.next(), facts.next()) {
                 (Some(Effect::Run { id, work }), None, None, None)
                     if self.hub.pending().contains(&id) =>
                 {
                     let work: BoxFuture<'static, T> = Box::pin(run(self.hub.state(), work));
                     let work = work.shared();
-                    let cancel = CancellationToken::new();
+                    let job_revoked = Arc::new(AtomicBool::new(false));
+                    let job_cancel = CancellationToken::new();
+                    let waiter_revoked = Arc::new(AtomicBool::new(false));
+                    let waiter_cancel = CancellationToken::new();
+                    let mut waiter_guards = BTreeMap::new();
+                    waiter_guards.insert(
+                        1,
+                        WaiterGuard {
+                            scope,
+                            revoked: Arc::clone(&waiter_revoked),
+                            cancel: waiter_cancel.clone(),
+                        },
+                    );
                     self.jobs.insert(
                         id,
                         Job {
                             scope,
-                            cancel: cancel.clone(),
+                            revoked: Arc::clone(&job_revoked),
+                            cancel: job_cancel.clone(),
                             private: None,
                             work: work.downgrade().expect("fresh shared future"),
                             waiters: 1,
+                            next_waiter_id: 1,
+                            waiter_guards,
                         },
                     );
-                    (CallKind::Run(id), id, work, cancel)
+                    (
+                        CallKind::Run(id),
+                        id,
+                        work,
+                        job_revoked,
+                        job_cancel,
+                        1u64,
+                        waiter_revoked,
+                        waiter_cancel,
+                    )
                 }
                 (None, None, Some(fact), None) => {
                     let kind = decide(fact);
@@ -561,12 +636,40 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
                     let Some(job) = self.jobs.get_mut(&id) else {
                         return Err(CallError::Protocol(self.stop(CallFault::MissingJob)));
                     };
+                    if !scope.can_join(job.scope) {
+                        return Err(CallError::Protocol(CallFault::ScopeMismatch));
+                    }
                     let Some(work) = job.work.upgrade() else {
                         return Err(CallError::Protocol(self.stop(CallFault::MissingJob)));
                     };
                     job.waiters += 1;
-                    let cancel = job.cancel.clone();
-                    (kind, id, work, cancel)
+                    job.next_waiter_id = job
+                        .next_waiter_id
+                        .checked_add(1)
+                        .expect("waiter ID exhausted");
+                    let waiter_id = job.next_waiter_id;
+                    let waiter_revoked = Arc::new(AtomicBool::new(false));
+                    let waiter_cancel = CancellationToken::new();
+                    job.waiter_guards.insert(
+                        waiter_id,
+                        WaiterGuard {
+                            scope,
+                            revoked: Arc::clone(&waiter_revoked),
+                            cancel: waiter_cancel.clone(),
+                        },
+                    );
+                    let job_revoked = Arc::clone(&job.revoked);
+                    let job_cancel = job.cancel.clone();
+                    (
+                        kind,
+                        id,
+                        work,
+                        job_revoked,
+                        job_cancel,
+                        waiter_id,
+                        waiter_revoked,
+                        waiter_cancel,
+                    )
                 }
                 _ => return Err(CallError::Protocol(self.stop(CallFault::Admission))),
             };
@@ -575,6 +678,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         self.metrics.extend(tx.metrics);
         let mut guard = Wait {
             id,
+            waiter_id,
             work,
             report: report.take(),
         };
@@ -582,16 +686,29 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         Ok(CallTicket {
             kind,
             wait: Box::pin(async move {
+                if job_revoked.load(Ordering::Acquire) || waiter_revoked.load(Ordering::Acquire) {
+                    guard.finish(None);
+                    return Err(CallFault::Revoked);
+                }
                 let value = tokio::select! {biased;
                     _=health.stop.cancelled()=>return Err(health.error.get().copied().unwrap_or(CallFault::Closed)),
                     _=job_cancel.cancelled()=>return Err(CallFault::Revoked),
+                    _=waiter_cancel.cancelled()=>return Err(CallFault::Revoked),
                     value=guard.work.clone()=>value,
                 };
+                if job_revoked.load(Ordering::Acquire) || waiter_revoked.load(Ordering::Acquire) {
+                    guard.finish(None);
+                    return Err(CallFault::Revoked);
+                }
                 guard.finish(Some(&value));
                 if let Some(fault) = health.error.get() {
                     return Err(*fault);
                 }
-                if job_cancel.is_cancelled() {
+                if job_revoked.load(Ordering::Acquire)
+                    || waiter_revoked.load(Ordering::Acquire)
+                    || job_cancel.is_cancelled()
+                    || waiter_cancel.is_cancelled()
+                {
                     return Err(CallFault::Revoked);
                 }
                 Ok(value)
@@ -611,7 +728,12 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
     where
         S: CallFeature,
     {
-        let Completion { id, work, value } = end;
+        let Completion {
+            id,
+            waiter_id,
+            work,
+            value,
+        } = end;
         if let Some(error) = self.fault() {
             return Err(error);
         }
@@ -621,11 +743,13 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         if !job.work.upgrade().is_some_and(|active| active.ptr_eq(work)) {
             return Ok(Settlement::Stale);
         }
+        let active_waiter = job.waiter_guards.remove(&waiter_id).is_some();
         job.waiters -= 1;
-        if value.is_none() && job.waiters > 0 {
+        let effective_value = if active_waiter { value } else { None };
+        if effective_value.is_none() && job.waiters > 0 {
             return Ok(Settlement::Waiting);
         }
-        let input = match value {
+        let input = match effective_value {
             Some(value) => Input::Receive {
                 id,
                 reply: reply(value),
@@ -640,7 +764,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         };
         let tx = self.dispatch(input);
         let step = tx.step;
-        let terminal = match (value, step.effects.as_slice()) {
+        let terminal = match (effective_value, step.effects.as_slice()) {
             (Some(_), []) => true,
             (None, [Effect::Cancel { id: retired }]) => *retired == id,
             _ => false,
@@ -663,12 +787,14 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
 /// [Calls::settle] while holding the lock protecting the same session.
 pub struct Completion<'a, T> {
     id: TaskId,
+    waiter_id: u64,
     work: &'a Shared<BoxFuture<'static, T>>,
     value: Option<&'a T>,
 }
 
 struct Wait<T, F: FnOnce(Completion<'_, T>)> {
     id: TaskId,
+    waiter_id: u64,
     work: Shared<BoxFuture<'static, T>>,
     report: Option<F>,
 }
@@ -678,6 +804,7 @@ impl<T, F: FnOnce(Completion<'_, T>)> Wait<T, F> {
         if let Some(report) = self.report.take() {
             report(Completion {
                 id: self.id,
+                waiter_id: self.waiter_id,
                 work: &self.work,
                 value,
             });

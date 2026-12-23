@@ -70,7 +70,7 @@ impl Feature for SearchState {
                 }
             }
             Input::Receive { id, .. } => {
-                if let Some(query) = self.debounce.fire(*id, cx) {
+                if let Some(query) = self.debounce.fire(*id, cx, |deadline| deadline) {
                     self.committed.push(query.clone());
                     cx.fact(query);
                 }
@@ -204,28 +204,37 @@ fn debounce_slot_store_coalescing_deadline_cancel_and_flush() {
     );
     assert!(store.state().committed.is_empty());
 
-    // Early reply before deadline_ms (449 < 450) does not fire the value.
+    // Early reply before deadline_ms (449 < 450) does NOT fire early, AND rearms a fresh timer
+    // for the remaining 1ms targeting the exact original deadline 450!
     let early = store.dispatch_at(449, Input::Receive { id: 3, reply: () });
     assert_eq!(early.step.admission, Admission::Applied);
     assert!(store.state().committed.is_empty());
     assert!(store.state().debounce.is_pending());
-
-    // Schedule again at t=500 -> task 4 with deadline 750; fire at exact t=750.
-    let s4 = store.dispatch_at(500, Input::Send(SearchIntent::Edit("rust-state".into())));
+    assert_eq!(store.state().debounce.task(), Some(4));
     assert_eq!(
-        s4.step.effects,
+        early.step.effects,
         vec![Effect::Run {
             id: 4,
             work: DebounceDeadline {
-                scheduled_at_ms: 500,
-                delay_ms: 250,
-                deadline_ms: 750,
+                scheduled_at_ms: 449,
+                delay_ms: 1,
+                deadline_ms: 450,
             },
         }]
     );
-    let fired = store.dispatch_at(750, Input::Receive { id: 4, reply: () });
-    assert_eq!(fired.step.facts, vec!["rust-state".to_string()]);
-    assert_eq!(fired.view, vec!["rust-state".to_string()]);
+
+    // Stale duplicate of retired task 3 is rejected; advancing to deadline 450 with NO other edit
+    // fires task 4 and commits "rust" EXACTLY ONCE!
+    assert_eq!(
+        store
+            .dispatch_at(450, Input::Receive { id: 3, reply: () })
+            .step
+            .admission,
+        Admission::Stale
+    );
+    let fired = store.dispatch_at(450, Input::Receive { id: 4, reply: () });
+    assert_eq!(fired.step.facts, vec!["rust".to_string()]);
+    assert_eq!(fired.view, vec!["rust".to_string()]);
     assert!(!store.state().debounce.is_pending());
     assert!(store.pending().is_empty());
 
@@ -245,7 +254,7 @@ fn debounce_slot_store_coalescing_deadline_cancel_and_flush() {
     assert_eq!(flushed.step.facts, vec!["instant".to_string()]);
     assert_eq!(
         flushed.view,
-        vec!["rust-state".to_string(), "instant".to_string()]
+        vec!["rust".to_string(), "instant".to_string()]
     );
     assert!(store.pending().is_empty());
 }
@@ -769,5 +778,142 @@ mod runtime_tests {
         drop(removed);
         assert_eq!(owner.lock().unwrap().subscription_len(), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn p1_9_ready_waiter_cannot_return_stale_ok_before_revoked_resources_drop() {
+        let owner: Owner = Arc::new(Mutex::new(Registry::default()));
+        let scope = CallScope::new(9, 1);
+        let (tx, rx) = oneshot::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
+
+        let reg = Arc::clone(&owner);
+        let mut rx_opt = Some(rx);
+        let mut report = Some(move |end: Completion<'_, u32>| {
+            // Pause right after the future became ready, before acquiring Calls lock to settle.
+            entered_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+            let _ = reg
+                .lock()
+                .unwrap()
+                .settle(end, &mut |v| *v, &ScopedIntent::Withdraw);
+        });
+        let ticket = owner
+            .lock()
+            .unwrap()
+            .call_scoped(
+                scope,
+                ScopedIntent::Fetch(55),
+                CallChoice::<u32, Infallible>::Join,
+                &mut |_, _| {
+                    let rx = rx_opt.take().unwrap();
+                    async move { rx.await.unwrap() }
+                },
+                &mut report,
+            )
+            .unwrap();
+
+        tx.send(1234).unwrap();
+        let worker = std::thread::spawn(move || ticket.wait.now_or_never());
+        // Wait until worker finished polling `guard.work` and paused before `settle`.
+        entered_rx.recv().unwrap();
+
+        // Commit revocation under lock, HOLD `revoked` (do NOT cancel tokens yet!).
+        let revoked = {
+            owner
+                .lock()
+                .unwrap()
+                .revoke_source(9, &ScopedIntent::Withdraw)
+                .unwrap()
+        };
+        assert_eq!(revoked.revoked_tasks, vec![1]);
+
+        // Resume worker BEFORE `revoked.finish()` fires cancellation tokens!
+        resume_tx.send(()).unwrap();
+        let outcome = worker.join().unwrap();
+        // MUST return Err(CallFault::Revoked), NEVER stale Ok(1234)!
+        assert_eq!(outcome, Some(Err(CallFault::Revoked)));
+        revoked.finish();
+        assert!(owner.lock().unwrap().is_idle());
+    }
+
+    #[test]
+    fn p1_10_join_enforces_scope_compatibility_and_tracks_per_waiter_revocation() {
+        use rust_state::CallError;
+
+        const CAP_READ: u64 = 0b01;
+        const CAP_WRITE: u64 = 0b10;
+
+        let owner: Owner = Arc::new(Mutex::new(Registry::default()));
+        let (tx_w, rx_w) = oneshot::channel();
+        let write_scope = CallScope::with_capability(1, 1, CAP_READ | CAP_WRITE);
+        let mut runner_w = start_call(&owner, 10, write_scope, Some(rx_w));
+        assert_eq!(runner_w.kind, CallKind::Run(1));
+
+        // Cross-source, cross-generation, and insufficient-capability joins MUST fail with
+        // ScopeMismatch WITHOUT quarantining the live registry!
+        for bad_scope in [
+            CallScope::with_capability(2, 1, CAP_READ | CAP_WRITE),
+            CallScope::with_capability(1, 2, CAP_READ | CAP_WRITE),
+            CallScope::with_capability(1, 1, CAP_READ),
+        ] {
+            let reg = Arc::clone(&owner);
+            let mut report = Some(move |end: Completion<'_, u32>| {
+                let _ = reg
+                    .lock()
+                    .unwrap()
+                    .settle(end, &mut |v| *v, &ScopedIntent::Withdraw);
+            });
+            let res = owner.lock().unwrap().call_scoped(
+                bad_scope,
+                ScopedIntent::Fetch(10),
+                CallChoice::<u32, Infallible>::Join,
+                &mut |_, _| async { panic!("must not run") },
+                &mut report,
+            );
+            assert!(matches!(
+                res,
+                Err(CallError::Protocol(CallFault::ScopeMismatch))
+            ));
+            assert_eq!(owner.lock().unwrap().fault(), None);
+        }
+
+        // Complete key 10 cleanly after rejected cross-scope attempts.
+        tx_w.send(777).unwrap();
+        assert_eq!(runner_w.wait.as_mut().now_or_never(), Some(Ok(777)));
+        drop(runner_w);
+        assert!(owner.lock().unwrap().is_idle());
+
+        // Superset capability join: Job runs under CAP_READ; waiter 2 joins with CAP_READ|CAP_WRITE.
+        // Revoking CAP_WRITE revokes ONLY waiter 2 while leaving the job & waiter 1 alive!
+        let (tx_r, rx_r) = oneshot::channel();
+        let read_scope = CallScope::with_capability(1, 1, CAP_READ);
+        let runner_r = start_call(&owner, 20, read_scope, Some(rx_r));
+        let mut superset_joiner = start_call(&owner, 20, write_scope, None);
+        assert_eq!(runner_r.kind, CallKind::Run(2));
+        assert_eq!(superset_joiner.kind, CallKind::Join(2));
+
+        let revoked = {
+            owner
+                .lock()
+                .unwrap()
+                .revoke_capability(CAP_WRITE, &ScopedIntent::Withdraw)
+                .unwrap()
+        };
+        assert!(revoked.revoked_tasks.is_empty());
+        assert_eq!(revoked.revoked_waiters, 1);
+        revoked.finish();
+
+        // Superset joiner is revoked immediately; original CAP_READ runner completes normally!
+        assert_eq!(
+            superset_joiner.wait.as_mut().now_or_never(),
+            Some(Err(CallFault::Revoked))
+        );
+        drop(superset_joiner);
+        assert!(!tx_r.is_closed());
+        tx_r.send(888).unwrap();
+        assert_eq!(runner_r.wait.now_or_never(), Some(Ok(888)));
+        assert!(owner.lock().unwrap().is_idle());
     }
 }

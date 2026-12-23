@@ -109,20 +109,41 @@ impl<T> DebounceSlot<T> {
         cx.run_latest(&mut self.task, work)
     }
 
-    /// Complete the debounce timer if `id` is still active and `cx.now_ms()` has
-    /// reached its logical deadline. Returns the coalesced value at most once.
-    pub fn fire<W, F>(&mut self, id: TaskId, cx: &Context<W, F>) -> Option<T> {
-        self.fire_at(id, cx.now_ms())
-    }
-
-    /// Complete the debounce timer if `id` is still active and `now_ms >= deadline_ms`.
-    pub fn fire_at(&mut self, id: TaskId, now_ms: u64) -> Option<T> {
-        if !self.is_due(id, now_ms) {
+    /// Handle completion of debounce timer `id` at `cx.now_ms()`.
+    ///
+    /// - If `id` is not the active timer, returns `None`.
+    /// - If `cx.now_ms() >= deadline_ms`, clears the slot and returns `Some(value)` once.
+    /// - If the timer fired prematurely (`cx.now_ms() < deadline_ms`), the prior task was
+    ///   already retired by [`crate::Store`]; rearms a fresh timer task for the remaining
+    ///   logical delay (`deadline_ms - cx.now_ms()`) targeting the exact original
+    ///   `deadline_ms`, so advancing to `deadline_ms` fires the pending value without
+    ///   requiring another edit.
+    pub fn fire<W, F>(
+        &mut self,
+        id: TaskId,
+        cx: &mut Context<W, F>,
+        make_work: impl FnOnce(DebounceDeadline) -> W,
+    ) -> Option<T> {
+        if self.task != Some(id) {
             return None;
         }
-        self.task = None;
-        self.deadline_ms = None;
-        self.pending.take()
+        let deadline_ms = self.deadline_ms?;
+        let now_ms = cx.now_ms();
+        if now_ms >= deadline_ms {
+            self.task = None;
+            self.deadline_ms = None;
+            return self.pending.take();
+        }
+        // The Store has already retired `id`; schedule a replacement for the remaining delay
+        // without emitting a redundant Cancel for `id`.
+        let remaining_ms = deadline_ms - now_ms;
+        let rearmed = cx.run(make_work(DebounceDeadline {
+            scheduled_at_ms: now_ms,
+            delay_ms: remaining_ms,
+            deadline_ms,
+        }));
+        self.task = Some(rearmed);
+        None
     }
 
     /// Cancel any pending timer via [`Context::cancel_slot`] and discard the pending value
