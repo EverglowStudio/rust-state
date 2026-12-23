@@ -17,7 +17,10 @@ mod testing;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use hub::{DispatchBatch, Hub};
-pub use list::{Change, Delta, IndexedRows, ListSegment, ListUpdate, RevisionError};
+pub use list::{
+    ByKey, ByRef, Change, Delta, IndexedProjection, IndexedRows, KeyExtractor, ListSegment,
+    ListUpdate, ProjectedFrame, ProjectionDelta, RevisionError, SliceSegment,
+};
 #[cfg(feature = "runtime")]
 pub use metrics::RuntimeCounters;
 pub use metrics::{Batch, MetricPermit, Metrics, SharedMetrics};
