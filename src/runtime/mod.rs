@@ -29,7 +29,11 @@ pub use engine::{
     Inbox, Observation, Publication, Published, Ticket, TryDispatchError,
 };
 pub use events::{Event, EventLog};
-pub use host::{Disposition, Pending, TaskRef};
+pub use host::{
+    ClaimAuthority, ClaimError, ClaimToken, ClaimedTask, Disposition, HostWorkStatus, Pending,
+    PendingEvent, PendingMeta, PendingRemoval, PendingSnapshot, PendingUpdate, Redacted, TaskRef,
+    WorkClassification,
+};
 pub use in_flight::{
     CallChoice, CallError, CallFault, CallKind, CallTicket, Calls, Completion, Settlement,
 };

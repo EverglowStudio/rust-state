@@ -1,6 +1,6 @@
 //! Single writer execution on rust-runtime. Delivery cursors, ordinary calls,
 //! durable host requests and cleanup are deliberately independent.
-use super::host::{Book, Policy};
+use super::host::{Book, DEFAULT_PENDING_LOG_CAPACITY, DrainGate, Policy};
 use super::*;
 #[cfg(feature = "qa")]
 use crate::{Divergence, QaLimits, QaMode, QaTape, runtime::capture::Capture};
@@ -156,14 +156,19 @@ impl<S: RuntimeFeature> Drop for Writer<S> {
         for token in self.jobs.values() {
             token.cancel();
         }
-        let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
-        report.cancelled = self.jobs.len();
-        report.draining = self.hub.draining().len();
-        let book = self.host.lock().unwrap_or_else(|e| e.into_inner());
-        report.outstanding = book.pending.tasks.len();
-        report.unacknowledged = book.accepted.len();
-        drop(book);
-        drop(report);
+        let (remaining_vault, pending_log) = {
+            let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
+            report.cancelled = self.jobs.len();
+            let mut book = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            report.draining = self.hub.draining().len() + book.inflight_claimed_count();
+            report.outstanding = book.pending.tasks.len();
+            report.unacknowledged = book.accepted.len();
+            let remaining_vault = std::mem::take(&mut book.vault);
+            let pending_log = book.pending_log.clone();
+            (remaining_vault, pending_log)
+        };
+        pending_log.close();
+        drop(remaining_vault);
         if !self.retain_terminal_view {
             self.views.send_replace(None);
         }
@@ -220,7 +225,7 @@ where
 enum Origin {
     Intent,
     Cleanup,
-    Host(TaskRef),
+    Host { task: TaskRef, auto_ack: bool },
     Driver,
 }
 struct Dispatch<S: RuntimeFeature> {
@@ -351,12 +356,12 @@ impl<S: RuntimeFeature> Writer<S> {
             }
         };
         let host_ref = match (&msg.input, msg.origin) {
-            (Input::Receive { reply, .. }, Origin::Host(task)) => {
+            (Input::Receive { reply, .. }, Origin::Host { task, auto_ack }) => {
                 let (disposition, revision) = self
                     .policy
                     .as_ref()
                     .map_or((Disposition::WrongSource, 0), |policy| {
-                        Book::inspect(&self.host, task, reply, policy)
+                        Book::inspect(&self.host, task, reply, policy, auto_ack)
                     });
                 if disposition != Disposition::Outstanding {
                     reject(disposition == Disposition::Busy);
@@ -373,7 +378,7 @@ impl<S: RuntimeFeature> Writer<S> {
                         disposition: Some(disposition),
                     });
                 }
-                Some(task)
+                Some((task, auto_ack))
             }
             _ => None,
         };
@@ -398,7 +403,7 @@ impl<S: RuntimeFeature> Writer<S> {
             };
             let reserved = self.reservations.values().copied().sum::<usize>();
             let book = self.host.lock().unwrap();
-            let used = book.pending.tasks.len() + book.accepted.len() + reserved;
+            let used = book.used_slots() + reserved;
             if slots > policy.capacity.saturating_sub(used) {
                 let pending_revision = book.pending.revision;
                 drop(book);
@@ -603,6 +608,10 @@ pub struct EngineBuilder<S: RuntimeFeature> {
     capacity: usize,
     clock: ClockRef,
     policy: Option<SessionPolicy<S>>,
+    classify: fn(&S::Work) -> WorkClassification,
+    sensitive: Option<fn(&S::Work) -> bool>,
+    claim_authority: Option<ClaimAuthority>,
+    pending_log_capacity: NonZeroUsize,
     failure_reply: Option<FailureReply<S>>,
     reserve: fn(&S, &S::Intent) -> usize,
     followups: fn(&S, &S::Reply) -> usize,
@@ -620,6 +629,10 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             capacity: 32,
             clock: Arc::new(MonotonicClock::default()),
             policy: None,
+            classify: |_| WorkClassification::default(),
+            sensitive: None,
+            claim_authority: None,
+            pending_log_capacity: NonZeroUsize::new(DEFAULT_PENDING_LOG_CAPACITY).unwrap(),
             failure_reply: None,
             reserve: |_, _| 1,
             followups: |_, _| 0,
@@ -713,12 +726,46 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         self.policy = Some(Policy {
             session,
             generation: select,
+            classify: self.classify,
+            sensitive: self.sensitive,
             keep_work: |work| Arc::new(work.clone()),
             copy: Clone::clone,
             keep_reply: |reply| Arc::new(reply.clone()),
             same: PartialEq::eq,
             capacity: capacity.get(),
         });
+        self
+    }
+
+    /// Classify host work items into redacted metadata, sensitivity isolation,
+    /// privilege requirements, and two-phase lease acknowledgement rules.
+    pub fn classify_host_work(mut self, classify: fn(&S::Work) -> WorkClassification) -> Self {
+        self.classify = classify;
+        if let Some(policy) = &mut self.policy {
+            policy.classify = classify;
+        }
+        self
+    }
+
+    /// Mark matching host work items as sensitive so their payloads are isolated in
+    /// the private vault and only retrievable strictly once via authorized [`Engine::claim`].
+    pub fn sensitive_host_work(mut self, is_sensitive: fn(&S::Work) -> bool) -> Self {
+        self.sensitive = Some(is_sensitive);
+        if let Some(policy) = &mut self.policy {
+            policy.sensitive = Some(is_sensitive);
+        }
+        self
+    }
+
+    /// Bind an unforgeable [`ClaimAuthority`] governing authorized one-time payload claims.
+    pub fn claim_authority(mut self, authority: ClaimAuthority) -> Self {
+        self.claim_authority = Some(authority);
+        self
+    }
+
+    /// Configure the bounded capacity of the redacted [`Engine::pending_updates`] log.
+    pub fn pending_log(mut self, capacity: NonZeroUsize) -> Self {
+        self.pending_log_capacity = capacity;
         self
     }
     /// Capture synthetic dispatches, including host completions, under both
@@ -749,10 +796,14 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         let recording = capture
             .as_ref()
             .map(|(_, slot): &(_, RecordingSlot<S>)| slot.clone());
-        let host: HostBook<S> = Arc::new(Mutex::new(Book {
-            session: self.policy.as_ref().map(|policy| policy.session),
-            ..Book::default()
-        }));
+        let book = Book::new(
+            self.policy.as_ref().map(|policy| policy.session),
+            self.claim_authority,
+            self.policy.as_ref().map(|policy| policy.copy),
+            self.pending_log_capacity,
+        );
+        let drain_gate = Arc::clone(&book.drain_gate);
+        let host: HostBook<S> = Arc::new(Mutex::new(book));
         let report = Arc::new(Mutex::new(CloseReport {
             outcome: Ok(()),
             first_failure: None,
@@ -799,6 +850,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             #[cfg(feature = "qa")]
             recording,
             host,
+            drain_gate,
             events: self.events,
             report,
         })
@@ -888,6 +940,7 @@ pub struct Engine<S: RuntimeFeature> {
     recording: Option<RecordingSlot<S>>,
     events: Option<EventLog<S::Fact>>,
     host: HostBook<S>,
+    drain_gate: Arc<DrainGate>,
     report: Arc<Mutex<CloseReport>>,
 }
 
@@ -948,7 +1001,27 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     pub async fn complete(&self, task: TaskRef, reply: S::Reply) -> ResultOf<S> {
         self.inbox
-            .submit(Input::Receive { id: task.id, reply }, Origin::Host(task))
+            .submit(
+                Input::Receive { id: task.id, reply },
+                Origin::Host {
+                    task,
+                    auto_ack: false,
+                },
+            )
+            .await
+    }
+    /// Complete and acknowledge a non-lease deterministic host task in one round-trip.
+    /// Tasks classified with `requires_two_phase_ack: true` preserve strict two-phase
+    /// acknowledgement and remain in [`Self::unacknowledged`] until acknowledged explicitly.
+    pub async fn complete_and_acknowledge(&self, task: TaskRef, reply: S::Reply) -> ResultOf<S> {
+        self.inbox
+            .submit(
+                Input::Receive { id: task.id, reply },
+                Origin::Host {
+                    task,
+                    auto_ack: true,
+                },
+            )
             .await
     }
     /// Run a small, synchronous adapter projection after publication. The closure
@@ -969,9 +1042,13 @@ impl<S: RuntimeFeature> Engine<S> {
             }
             Command::Send(intent) => Some((Input::Send(intent), Origin::Intent)),
             Command::Cleanup(intent) => Some((Input::Send(intent), Origin::Cleanup)),
-            Command::Complete(task, reply) => {
-                Some((Input::Receive { id: task.id, reply }, Origin::Host(task)))
-            }
+            Command::Complete(task, reply) => Some((
+                Input::Receive { id: task.id, reply },
+                Origin::Host {
+                    task,
+                    auto_ack: false,
+                },
+            )),
             Command::Inspect => None,
         }
         .map(|(input, origin)| Dispatch {
@@ -988,6 +1065,69 @@ impl<S: RuntimeFeature> Engine<S> {
         let pending = self.host.lock().unwrap().pending.clone();
         pending.materialize(Clone::clone)
     }
+    /// Read-only redacted snapshot of all tracked host tasks paired with the
+    /// current incremental stream cursor. Never contains sensitive payloads.
+    pub fn pending_meta(&self) -> PendingSnapshot {
+        self.host.lock().unwrap().snapshot_meta()
+    }
+    /// Decoupled incremental stream of redacted host task lifecycle updates,
+    /// starting strictly after the current cursor.
+    pub fn pending_updates(&self) -> BoxStream<'static, Event<PendingUpdate>> {
+        let log = self.host.lock().unwrap().pending_log.clone();
+        let cursor = log.cursor();
+        log.after(cursor)
+    }
+    /// Incremental stream of redacted host task lifecycle updates starting strictly
+    /// after `cursor` (emitting [`Event::Gap`] for slow readers).
+    pub fn pending_updates_after(&self, cursor: u64) -> BoxStream<'static, Event<PendingUpdate>> {
+        let log = self.host.lock().unwrap().pending_log.clone();
+        log.after(cursor)
+    }
+    /// Atomically capture a redacted [`PendingSnapshot`] and subscribe to all
+    /// subsequent [`PendingUpdate`] events strictly after its cursor.
+    pub fn observe_pending(&self) -> (PendingSnapshot, BoxStream<'static, Event<PendingUpdate>>) {
+        let (snapshot, log) = {
+            let book = self.host.lock().unwrap();
+            (book.snapshot_meta(), book.pending_log.clone())
+        };
+        let stream = log.after(snapshot.cursor);
+        (snapshot, stream)
+    }
+    /// Query the redacted lifecycle phase of one host task.
+    pub fn host_work_status(&self, task: TaskRef) -> Option<HostWorkStatus> {
+        self.host.lock().unwrap().host_work_status(task)
+    }
+    /// List claimed or cancel-requested host tasks still waiting for host completion
+    /// or explicit [`Self::acknowledge_cancelled`].
+    pub fn unacknowledged_cancellations(&self) -> Vec<TaskRef> {
+        self.host
+            .lock()
+            .unwrap()
+            .tracked
+            .values()
+            .filter(|entry| entry.meta.status != HostWorkStatus::Queued)
+            .map(|entry| entry.meta.task)
+            .collect()
+    }
+    /// Claim one queued host task strictly once while open and authorized, moving
+    /// any isolated sensitive payload out of engine memory.
+    pub fn claim(
+        &self,
+        task: TaskRef,
+        auth: &ClaimToken,
+    ) -> Result<ClaimedTask<S::Work>, ClaimError> {
+        if self.inbox.closing.load(Ordering::Acquire) {
+            return Err(ClaimError::Closed);
+        }
+        Book::claim_one(&self.host, task, auth)
+    }
+    /// Claim all currently queued host tasks permitted by `auth` strictly once while open.
+    pub fn claim_ready(&self, auth: &ClaimToken) -> Result<Vec<ClaimedTask<S::Work>>, ClaimError> {
+        if self.inbox.closing.load(Ordering::Acquire) {
+            return Err(ClaimError::Closed);
+        }
+        Book::claim_ready(&self.host, auth)
+    }
     pub fn disposition(&self, task: TaskRef) -> Disposition {
         self.host.lock().unwrap().disposition(task)
     }
@@ -996,8 +1136,22 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     /// Only the host that acquired the decision may acknowledge its handoff.
     pub fn acknowledge(&self, task: TaskRef) -> bool {
-        let removed = self.host.lock().unwrap().accepted.remove(&task);
+        let removed = { self.host.lock().unwrap().accepted.remove(&task) };
         removed.is_some()
+    }
+    /// Acknowledge a batch of accepted completion receipts in one lock acquisition,
+    /// dropping released receipts strictly outside the lock.
+    pub fn acknowledge_batch(&self, tasks: &[TaskRef]) -> usize {
+        Book::acknowledge_batch(&self.host, tasks)
+    }
+    /// Confirm host-side abort of a claimed or cancel-requested task, unblocking
+    /// graceful close once all claimed host tasks have settled.
+    pub fn acknowledge_cancelled(&self, task: TaskRef) -> bool {
+        Book::acknowledge_cancelled_batch(&self.host, &[task]) == 1
+    }
+    /// Confirm host-side abort for a batch of claimed or cancel-requested tasks.
+    pub fn acknowledge_cancelled_batch(&self, tasks: &[TaskRef]) -> usize {
+        Book::acknowledge_cancelled_batch(&self.host, tasks)
     }
     pub fn snapshot(&self) -> Option<Published<S::View>> {
         self.views.borrow().clone()
@@ -1123,11 +1277,15 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     /// Freeze new normal admissions. Host completions and the final sequence
     /// of product-defined cleanup inputs remain available until wait().
+    /// Any already-claimed host tasks transition to `CancelRequested` and block
+    /// `CloseHandle::wait()` until completed or confirmed via `acknowledge_cancelled`.
     pub fn begin_close(&self) -> CloseHandle {
         self.inbox.closing.store(true, Ordering::Release);
+        Book::mark_claimed_cancelling(&self.host);
         CloseHandle {
             owner: self.owner.clone(),
             report: self.report.clone(),
+            drain_gate: Arc::clone(&self.drain_gate),
         }
     }
     pub async fn cleanup(&self, intent: S::Intent) -> ResultOf<S> {
@@ -1137,6 +1295,7 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     pub fn cancel(&self) {
         self.inbox.closing.store(true, Ordering::Release);
+        self.drain_gate.force_cancel();
         self.owner.cancel();
     }
     pub async fn shutdown(&self) -> Result<(), ActorError> {
@@ -1149,11 +1308,14 @@ impl<S: RuntimeFeature> Engine<S> {
 pub struct CloseHandle {
     owner: ActorOwner,
     report: Arc<Mutex<CloseReport>>,
+    drain_gate: Arc<DrainGate>,
 }
 impl CloseHandle {
     /// Once initiated, actor shutdown and cleanup survive cancellation of this
-    /// waiter. Each subsequent waiter observes the same terminal report.
+    /// waiter. Waits for claimed/cancelling host tasks to settle before closing
+    /// the actor. Each subsequent waiter observes the same terminal report.
     pub async fn wait(&self) -> CloseReport {
+        self.drain_gate.wait_drained().await;
         let outcome = self.owner.close().await;
         let mut result = self
             .report
