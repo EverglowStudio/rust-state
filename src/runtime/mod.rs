@@ -40,8 +40,8 @@ pub use in_flight::{
 };
 pub use supervision::{
     AdoptError, BarrierReport, Bridge, BridgeBuilder, BridgeHandle, BridgeReport, CloseBarrier,
-    ClosingSession, GapPolicy, GroupChange, GroupClosed, ManagedSession, Route, RouteError,
-    RouteTable, RoutedDelivery, SessionCloseOutcome, SessionGroup,
+    CloseBarrierHandle, ClosingSession, GapPolicy, GroupChange, GroupClosed, ManagedSession, Route,
+    RouteError, RouteTable, RoutedDelivery, SessionCloseOutcome, SessionGroup,
 };
 
 /// Only views are shared by readers. Live sessions do not require the feature,

@@ -1,44 +1,62 @@
 //! Multi-session supervision, staged close barriers, and declarative cross-session routing.
 use super::{CloseHandle, CloseReport, Engine, Event, Inbox, RuntimeFeature};
+use crate::Admission;
 use futures_util::{
     StreamExt,
-    future::{FutureExt, Shared, join_all},
+    future::{FutureExt, Shared, WeakShared, join_all},
 };
 use rust_runtime::{
-    BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SyncOutsideWasm, actor::ActorError,
+    BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SharedTask, SyncOutsideWasm,
+    TaskError, actor::ActorError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::watch;
 
+const DEFAULT_MAX_BRIDGE_ERRORS: usize = 64;
+
 /// A managed session or runtime component whose shutdown can be orchestrated
 /// by [`SessionGroup`] and [`CloseBarrier`].
+///
+/// Taking ownership by value ensures the close future retains the underlying
+/// session (such as an [`Engine`] or `Arc<Engine>`) through graceful drain
+/// completion, preventing premature `Drop`-driven force cancellation.
 pub trait ManagedSession: SendOutsideWasm + SyncOutsideWasm + 'static {
     /// Initiate graceful close and return a future resolving to the terminal
-    /// [`CloseReport`]. Repeated calls on the same session must converge cleanly.
-    fn close_session(&self) -> BoxFuture<'static, CloseReport>;
+    /// [`CloseReport`]. Repeated calls on clones of the same session must converge cleanly.
+    fn close_session(self) -> BoxFuture<'static, CloseReport>;
 }
 
 impl<S: RuntimeFeature> ManagedSession for Engine<S> {
-    fn close_session(&self) -> BoxFuture<'static, CloseReport> {
-        let handle = Engine::begin_close(self);
-        Box::pin(async move { handle.wait().await })
+    fn close_session(self) -> BoxFuture<'static, CloseReport> {
+        let handle = Engine::begin_close(&self);
+        Box::pin(async move {
+            let report = handle.wait().await;
+            drop(self);
+            report
+        })
     }
 }
 
-impl<T: ManagedSession> ManagedSession for Arc<T> {
-    fn close_session(&self) -> BoxFuture<'static, CloseReport> {
-        (**self).close_session()
+impl<S: RuntimeFeature> ManagedSession for Arc<Engine<S>> {
+    fn close_session(self) -> BoxFuture<'static, CloseReport> {
+        let handle = Engine::begin_close(&self);
+        Box::pin(async move {
+            let report = handle.wait().await;
+            // Retain the owning Arc<Engine<S>> until graceful drain finishes so
+            // Engine::drop never triggers force_cancel() during supervised shutdown.
+            drop(self);
+            report
+        })
     }
 }
 
 impl ManagedSession for CloseHandle {
-    fn close_session(&self) -> BoxFuture<'static, CloseReport> {
-        let handle = self.clone();
-        Box::pin(async move { handle.wait().await })
+    fn close_session(self) -> BoxFuture<'static, CloseReport> {
+        Box::pin(async move { self.wait().await })
     }
 }
 
@@ -126,6 +144,37 @@ enum BarrierEntry {
     },
 }
 
+/// Independent handle to an initiated [`CloseBarrier`] staged shutdown.
+///
+/// Cancelling or dropping any individual waiter never abandons later drain stages;
+/// all waiters observe the same terminal [`BarrierReport`].
+#[derive(Clone)]
+pub struct CloseBarrierHandle {
+    task: SharedTask<BarrierReport>,
+}
+
+impl CloseBarrierHandle {
+    pub async fn wait(&self) -> BarrierReport {
+        match self.task.wait().await.business {
+            Ok(report) => report,
+            Err(error) => BarrierReport {
+                outcomes: vec![SessionCloseOutcome {
+                    stage: 0,
+                    label: "<barrier>".into(),
+                    report: CloseReport {
+                        first_failure: None,
+                        outcome: Err(ActorError::ExecutorStopped),
+                        cancelled: usize::from(matches!(error, TaskError::Cancelled)),
+                        draining: 0,
+                        outstanding: 0,
+                        unacknowledged: 0,
+                    },
+                }],
+            },
+        }
+    }
+}
+
 /// Aggregates multiple [`CloseHandle`]s, [`ManagedSession`]s, and [`SessionGroup`]s,
 /// draining stages in ascending deterministic order (concurrently within each stage)
 /// and returning every terminal report without swallowing any failure.
@@ -166,8 +215,9 @@ impl CloseBarrier {
         })
     }
 
-    /// Add a [`ManagedSession`] whose `close_session` is invoked when `stage` begins.
-    pub fn add_session<M: ManagedSession + Clone>(
+    /// Add a [`ManagedSession`] whose `close_session` is invoked when `stage` begins,
+    /// retaining ownership of `session` until its graceful close completes.
+    pub fn add_session<M: ManagedSession>(
         &mut self,
         stage: usize,
         label: impl Into<String>,
@@ -215,52 +265,64 @@ impl CloseBarrier {
         self
     }
 
-    /// Drain every stage in ascending order. Participants within one stage drain
-    /// concurrently; failures never short-circuit later stages or swallow errors.
-    pub async fn drain(self) -> BarrierReport {
-        let mut outcomes = Vec::new();
-        for (stage, entries) in self.stages {
-            let mut futures: Vec<BoxFuture<'static, Vec<SessionCloseOutcome>>> =
-                Vec::with_capacity(entries.len());
-            for entry in entries {
-                match entry {
-                    BarrierEntry::Single { label, start } => {
-                        let fut = start.start();
-                        futures.push(Box::pin(async move {
-                            let report = fut.await;
-                            vec![SessionCloseOutcome {
-                                stage,
-                                label,
-                                report,
-                            }]
-                        }));
-                    }
-                    BarrierEntry::Nested { prefix, start } => {
-                        let fut = start.start();
-                        futures.push(Box::pin(async move {
-                            let nested = fut.await;
-                            nested
-                                .outcomes
-                                .into_iter()
-                                .map(|child| SessionCloseOutcome {
+    /// Start draining every stage in an independently retained task and return
+    /// a repeatable [`CloseBarrierHandle`]. Cancelling a waiter does not abandon
+    /// remaining stages.
+    pub fn start(self) -> CloseBarrierHandle {
+        let stages = self.stages;
+        let task = rust_runtime::spawn(async move {
+            let mut outcomes = Vec::new();
+            for (stage, entries) in stages {
+                let mut futures: Vec<BoxFuture<'static, Vec<SessionCloseOutcome>>> =
+                    Vec::with_capacity(entries.len());
+                for entry in entries {
+                    match entry {
+                        BarrierEntry::Single { label, start } => {
+                            let fut = start.start();
+                            futures.push(Box::pin(async move {
+                                let report = fut.await;
+                                vec![SessionCloseOutcome {
                                     stage,
-                                    label: if prefix.is_empty() {
-                                        child.label
-                                    } else {
-                                        format!("{prefix}:{}", child.label)
-                                    },
-                                    report: child.report,
-                                })
-                                .collect()
-                        }));
+                                    label,
+                                    report,
+                                }]
+                            }));
+                        }
+                        BarrierEntry::Nested { prefix, start } => {
+                            let fut = start.start();
+                            futures.push(Box::pin(async move {
+                                let nested = fut.await;
+                                nested
+                                    .outcomes
+                                    .into_iter()
+                                    .map(|child| SessionCloseOutcome {
+                                        stage,
+                                        label: if prefix.is_empty() {
+                                            child.label
+                                        } else {
+                                            format!("{prefix}:{}", child.label)
+                                        },
+                                        report: child.report,
+                                    })
+                                    .collect()
+                            }));
+                        }
                     }
                 }
+                for batch in join_all(futures).await {
+                    outcomes.extend(batch);
+                }
             }
-            for batch in join_all(futures).await {
-                outcomes.extend(batch);
-            }
-        }
-        BarrierReport { outcomes }
+            BarrierReport { outcomes }
+        })
+        .shared();
+        CloseBarrierHandle { task }
+    }
+
+    /// Start draining every stage in ascending order and await the terminal [`BarrierReport`].
+    /// Dropping the returned future after its first poll leaves the spawned staged drain running.
+    pub async fn drain(self) -> BarrierReport {
+        self.start().wait().await
     }
 }
 
@@ -342,17 +404,43 @@ struct DrainingEntry<K> {
     wait: Shared<BoxFuture<'static, CloseReport>>,
 }
 
+struct DrainTableState<K> {
+    entries: BTreeMap<u64, DrainingEntry<K>>,
+    closed: bool,
+}
+
+/// Independently owned draining registry with no back-reference to [`GroupInner`],
+/// preventing reference cycles when groups or closing handles are abandoned.
+struct DrainTable<K> {
+    state: Mutex<DrainTableState<K>>,
+}
+
+impl<K> Default for DrainTable<K> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(DrainTableState {
+                entries: BTreeMap::new(),
+                closed: false,
+            }),
+        }
+    }
+}
+
 struct GroupState<K, H> {
     active: BTreeMap<K, (u64, H)>,
-    draining: BTreeMap<u64, DrainingEntry<K>>,
+    desired: BTreeSet<K>,
+    epoch: u64,
+    key_retired_at: BTreeMap<K, u64>,
     next_id: u64,
     in_flight_ops: usize,
     closed: bool,
-    terminal_close: Option<Shared<BoxFuture<'static, BarrierReport>>>,
+    terminal_wait: Option<WeakShared<BoxFuture<'static, BarrierReport>>>,
+    terminal_report: Option<BarrierReport>,
 }
 
 struct GroupInner<K, H> {
     state: Mutex<GroupState<K, H>>,
+    draining: Arc<DrainTable<K>>,
     ops_wake: watch::Sender<usize>,
 }
 
@@ -362,22 +450,23 @@ struct OpGuard<K, H> {
 
 impl<K, H> Drop for OpGuard<K, H> {
     fn drop(&mut self) {
-        let remaining = {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            state.in_flight_ops -= 1;
-            state.in_flight_ops
-        };
-        self.inner.ops_wake.send_replace(remaining);
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.in_flight_ops -= 1;
+        if state.in_flight_ops == 0 {
+            state.key_retired_at.clear();
+        }
+        self.inner.ops_wake.send_replace(state.in_flight_ops);
     }
 }
 
 /// Manages a dynamic set of keyed child sessions driven by desired key sets
 /// from parent state. Guarantees idempotent differential `spawn` / `adopt` / `close`,
-/// single-close semantics, and race-free shutdown draining.
+/// single-close semantics, monotonic reconciliation epochs, cycle-free reclamation,
+/// and race-free shutdown draining.
 pub struct SessionGroup<K, H> {
     inner: Arc<GroupInner<K, H>>,
 }
@@ -402,12 +491,16 @@ impl<K, H> SessionGroup<K, H> {
             inner: Arc::new(GroupInner {
                 state: Mutex::new(GroupState {
                     active: BTreeMap::new(),
-                    draining: BTreeMap::new(),
+                    desired: BTreeSet::new(),
+                    epoch: 0,
+                    key_retired_at: BTreeMap::new(),
                     next_id: 0,
                     in_flight_ops: 0,
                     closed: false,
-                    terminal_close: None,
+                    terminal_wait: None,
+                    terminal_report: None,
                 }),
+                draining: Arc::default(),
                 ops_wake: watch::channel(0).0,
             }),
         }
@@ -436,10 +529,11 @@ impl<K, H> SessionGroup<K, H> {
 
     pub fn draining_len(&self) -> usize {
         self.inner
+            .draining
             .state
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .draining
+            .entries
             .len()
     }
 }
@@ -498,24 +592,40 @@ where
         state.next_id
     }
 
+    fn next_epoch(state: &mut GroupState<K, H>) -> u64 {
+        state.epoch = state
+            .epoch
+            .checked_add(1)
+            .expect("session group epoch exhausted");
+        state.epoch
+    }
+
+    fn begin_op(&self, state: &mut GroupState<K, H>) -> OpGuard<K, H> {
+        state.in_flight_ops += 1;
+        self.inner.ops_wake.send_replace(state.in_flight_ops);
+        OpGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
     fn make_closing(
-        inner: &Arc<GroupInner<K, H>>,
+        draining: &Arc<DrainTable<K>>,
         id: u64,
         key: K,
         session: H,
     ) -> ClosingSession<K> {
-        // Initiate close outside the group lock.
+        // Transfer ownership of `session` into `close_session()` outside all locks so
+        // the underlying session stays alive until graceful drain completes.
         let raw = session.close_session();
-        drop(session);
-        let cleanup_inner = Arc::clone(inner);
+        // Capture ONLY a Weak reference to DrainTable — zero reference cycles!
+        let weak_table: Weak<DrainTable<K>> = Arc::downgrade(draining);
         let wrapped: BoxFuture<'static, CloseReport> = Box::pin(async move {
             let report = raw.await;
-            let mut state = cleanup_inner
-                .state
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            if !state.closed {
-                state.draining.remove(&id);
+            if let Some(table) = weak_table.upgrade() {
+                let mut guard = table.state.lock().unwrap_or_else(|err| err.into_inner());
+                if !guard.closed {
+                    guard.entries.remove(&id);
+                }
             }
             report
         });
@@ -527,7 +637,7 @@ where
     /// If `key` already has an active session, initiates its single close and returns it.
     /// If the group is closed, returns `Err(GroupClosed(session))` without dropping `session` under a lock.
     pub fn adopt(&self, key: K, session: H) -> Result<Option<ClosingSession<K>>, GroupClosed<H>> {
-        let (displaced, _guard) = {
+        let (displaced, guard) = {
             let mut state = self
                 .inner
                 .state
@@ -536,13 +646,12 @@ where
             if state.closed {
                 return Err(GroupClosed(session));
             }
+            let _ = Self::next_epoch(&mut state);
+            state.desired.insert(key.clone());
             let id = Self::alloc_id(&mut state);
             let old = state.active.insert(key.clone(), (id, session));
             if old.is_some() {
-                state.in_flight_ops += 1;
-                let guard = OpGuard {
-                    inner: Arc::clone(&self.inner),
-                };
+                let guard = self.begin_op(&mut state);
                 (old, Some(guard))
             } else {
                 (None, None)
@@ -551,14 +660,15 @@ where
         let Some((old_id, old_session)) = displaced else {
             return Ok(None);
         };
-        let closing = Self::make_closing(&self.inner, old_id, key.clone(), old_session);
+        let closing = Self::make_closing(&self.inner.draining, old_id, key.clone(), old_session);
         {
-            let mut state = self
+            let mut draining = self
                 .inner
+                .draining
                 .state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            state.draining.insert(
+            draining.entries.insert(
                 old_id,
                 DrainingEntry {
                     id: old_id,
@@ -567,6 +677,7 @@ where
                 },
             );
         }
+        drop(guard);
         Ok(Some(closing))
     }
 
@@ -583,6 +694,8 @@ where
         if state.active.contains_key(&key) {
             return Err(AdoptError::AlreadyPresent(session));
         }
+        let _ = Self::next_epoch(&mut state);
+        state.desired.insert(key.clone());
         let id = Self::alloc_id(&mut state);
         state.active.insert(key, (id, session));
         Ok(())
@@ -591,28 +704,29 @@ where
     /// Remove and initiate single close for `key`, if currently active.
     /// Repeated calls for the same key return `None`.
     pub fn close_key(&self, key: &K) -> Option<ClosingSession<K>> {
-        let (removed, _guard) = {
+        let (removed, guard) = {
             let mut state = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             let removed = state.active.remove(key)?;
-            state.in_flight_ops += 1;
-            let guard = OpGuard {
-                inner: Arc::clone(&self.inner),
-            };
+            let epoch = Self::next_epoch(&mut state);
+            state.desired.remove(key);
+            state.key_retired_at.insert(key.clone(), epoch);
+            let guard = self.begin_op(&mut state);
             (removed, guard)
         };
         let (id, session) = removed;
-        let closing = Self::make_closing(&self.inner, id, key.clone(), session);
+        let closing = Self::make_closing(&self.inner.draining, id, key.clone(), session);
         {
-            let mut state = self
+            let mut draining = self
                 .inner
+                .draining
                 .state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            state.draining.insert(
+            draining.entries.insert(
                 id,
                 DrainingEntry {
                     id,
@@ -621,6 +735,7 @@ where
                 },
             );
         }
+        drop(guard);
         Some(closing)
     }
 
@@ -629,14 +744,16 @@ where
     /// - Existing keys present in `desired` are kept untouched (idempotent).
     /// - Active keys absent from `desired` are removed and closed once.
     /// - Missing keys in `desired` are created via `spawn` strictly outside the
-    ///   group mutex, and race-closed if `close_all` or a competing insert wins.
+    ///   group mutex. If a newer reconciliation, `close_key`, or `close_all` supersedes
+    ///   this epoch before `spawn` finishes, the stale session is retired instead of
+    ///   resurrecting a removed key.
     pub fn reconcile<E>(
         &self,
         desired: impl IntoIterator<Item = K>,
         mut spawn: impl FnMut(&K) -> Result<H, E>,
     ) -> Result<GroupChange<K, E>, ActorError> {
         let wanted: BTreeSet<K> = desired.into_iter().collect();
-        let (to_close, to_spawn, _guard) = {
+        let (my_epoch, to_close, to_spawn, guard) = {
             let mut state = self
                 .inner
                 .state
@@ -644,6 +761,16 @@ where
                 .unwrap_or_else(|err| err.into_inner());
             if state.closed {
                 return Err(ActorError::Closed);
+            }
+            let my_epoch = Self::next_epoch(&mut state);
+            let retired_from_desired: Vec<K> = state
+                .desired
+                .iter()
+                .filter(|k| !wanted.contains(*k))
+                .cloned()
+                .collect();
+            for key in retired_from_desired {
+                state.key_retired_at.insert(key, my_epoch);
             }
             let remove_keys: Vec<K> = state
                 .active
@@ -653,34 +780,34 @@ where
                 .collect();
             let mut to_close = Vec::with_capacity(remove_keys.len());
             for key in remove_keys {
+                state.key_retired_at.insert(key.clone(), my_epoch);
                 if let Some((id, session)) = state.active.remove(&key) {
                     to_close.push((id, key, session));
                 }
             }
+            state.desired = wanted.clone();
             let to_spawn: Vec<K> = wanted
                 .into_iter()
                 .filter(|k| !state.active.contains_key(k))
                 .collect();
-            state.in_flight_ops += 1;
-            let guard = OpGuard {
-                inner: Arc::clone(&self.inner),
-            };
-            (to_close, to_spawn, guard)
+            let guard = self.begin_op(&mut state);
+            (my_epoch, to_close, to_spawn, guard)
         };
 
         let mut closing = Vec::with_capacity(to_close.len());
         for (id, key, session) in to_close {
-            let entry = Self::make_closing(&self.inner, id, key, session);
+            let entry = Self::make_closing(&self.inner.draining, id, key, session);
             closing.push(entry);
         }
         if !closing.is_empty() {
-            let mut state = self
+            let mut draining = self
                 .inner
+                .draining
                 .state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             for entry in &closing {
-                state.draining.insert(
+                draining.entries.insert(
                     entry.id,
                     DrainingEntry {
                         id: entry.id,
@@ -702,7 +829,13 @@ where
                         .state
                         .lock()
                         .unwrap_or_else(|err| err.into_inner());
-                    if state.closed || state.active.contains_key(&key) {
+                    let retired_after =
+                        state.key_retired_at.get(&key).copied().unwrap_or(0) > my_epoch;
+                    let still_valid = !state.closed
+                        && !state.active.contains_key(&key)
+                        && state.desired.contains(&key)
+                        && !retired_after;
+                    if !still_valid {
                         let id = Self::alloc_id(&mut state);
                         raced_out.push((id, key, session));
                     } else {
@@ -718,15 +851,16 @@ where
         if !raced_out.is_empty() {
             let mut extra = Vec::with_capacity(raced_out.len());
             for (id, key, session) in raced_out {
-                extra.push(Self::make_closing(&self.inner, id, key, session));
+                extra.push(Self::make_closing(&self.inner.draining, id, key, session));
             }
-            let mut state = self
+            let mut draining = self
                 .inner
+                .draining
                 .state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             for entry in extra {
-                state.draining.insert(
+                draining.entries.insert(
                     entry.id,
                     DrainingEntry {
                         id: entry.id,
@@ -738,6 +872,7 @@ where
             }
         }
 
+        drop(guard);
         Ok(GroupChange {
             spawned,
             closing,
@@ -747,70 +882,125 @@ where
 
     /// Initiate permanent, idempotent close of every active and still-draining
     /// session in this group. Concurrent or repeated calls share the exact same
-    /// terminal [`BarrierReport`].
+    /// terminal [`BarrierReport`]. Holds no reference cycle back to the group.
     pub fn close_all(&self) -> BoxFuture<'static, BarrierReport> {
-        let shared = {
+        let active_to_close = {
             let mut state = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if let Some(existing) = &state.terminal_close {
-                return Box::pin(existing.clone());
+            if let Some(report) = &state.terminal_report {
+                let report = report.clone();
+                return Box::pin(std::future::ready(report));
+            }
+            if let Some(existing) = state.terminal_wait.as_ref().and_then(WeakShared::upgrade) {
+                return Box::pin(existing);
             }
             state.closed = true;
-            let active: Vec<(u64, K, H)> = std::mem::take(&mut state.active)
+            state.desired.clear();
+            {
+                let mut draining = self
+                    .inner
+                    .draining
+                    .state
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                draining.closed = true;
+            }
+            std::mem::take(&mut state.active)
                 .into_iter()
                 .map(|(k, (id, h))| (id, k, h))
-                .collect();
-            let inner = Arc::clone(&self.inner);
-            let mut ops_rx = self.inner.ops_wake.subscribe();
-            let future: BoxFuture<'static, BarrierReport> = Box::pin(async move {
-                let mut initiated = Vec::with_capacity(active.len());
-                for (id, key, session) in active {
-                    let closing = Self::make_closing(&inner, id, key, session);
-                    initiated.push((id, closing.key, closing.wait));
+                .collect::<Vec<_>>()
+        };
+
+        // Initiate close for all previously active sessions strictly outside the lock
+        // and register them into the cycle-free DrainTable so even if one waiter drops
+        // while the group remains alive, a subsequent `close_all` still drains them.
+        if !active_to_close.is_empty() {
+            let mut initiated = Vec::with_capacity(active_to_close.len());
+            for (id, key, session) in active_to_close {
+                initiated.push(Self::make_closing(&self.inner.draining, id, key, session));
+            }
+            let mut draining = self
+                .inner
+                .draining
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            for entry in initiated {
+                draining.entries.insert(
+                    entry.id,
+                    DrainingEntry {
+                        id: entry.id,
+                        key: entry.key,
+                        wait: entry.wait,
+                    },
+                );
+            }
+        }
+
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(report) = &state.terminal_report {
+            return Box::pin(std::future::ready(report.clone()));
+        }
+        if let Some(existing) = state.terminal_wait.as_ref().and_then(WeakShared::upgrade) {
+            return Box::pin(existing);
+        }
+
+        let weak_inner = Arc::downgrade(&self.inner);
+        let draining = Arc::clone(&self.inner.draining);
+        let mut ops_rx = self.inner.ops_wake.subscribe();
+        let future: BoxFuture<'static, BarrierReport> = Box::pin(async move {
+            loop {
+                let pending = *ops_rx.borrow_and_update();
+                if pending == 0 {
+                    break;
                 }
-                loop {
-                    ops_rx.borrow_and_update();
-                    let pending = inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .in_flight_ops;
-                    if pending == 0 {
-                        break;
-                    }
-                    if ops_rx.changed().await.is_err() {
-                        break;
-                    }
+                if ops_rx.changed().await.is_err() {
+                    break;
                 }
-                let mut all: Vec<(u64, K, Shared<BoxFuture<'static, CloseReport>>)> = {
-                    let mut state = inner.state.lock().unwrap_or_else(|err| err.into_inner());
-                    std::mem::take(&mut state.draining)
-                        .into_values()
-                        .map(|entry| (entry.id, entry.key, entry.wait))
-                        .collect()
-                };
-                all.extend(initiated);
-                all.sort_by_key(|(id, _, _)| *id);
-                let futures = all.into_iter().map(|(_, key, wait)| async move {
-                    let label = format!("{key:?}");
-                    let report = wait.await;
-                    SessionCloseOutcome {
-                        stage: 0,
-                        label,
-                        report,
-                    }
-                });
-                BarrierReport {
-                    outcomes: join_all(futures).await,
+            }
+            let mut all: Vec<(u64, K, Shared<BoxFuture<'static, CloseReport>>)> = {
+                let guard = draining.state.lock().unwrap_or_else(|err| err.into_inner());
+                guard
+                    .entries
+                    .values()
+                    .map(|entry| (entry.id, entry.key.clone(), entry.wait.clone()))
+                    .collect()
+            };
+            all.sort_by_key(|(id, _, _)| *id);
+            let futures = all.into_iter().map(|(_, key, wait)| async move {
+                let label = format!("{key:?}");
+                let report = wait.await;
+                SessionCloseOutcome {
+                    stage: 0,
+                    label,
+                    report,
                 }
             });
-            let shared = future.shared();
-            state.terminal_close = Some(shared.clone());
-            shared
-        };
+            let report = BarrierReport {
+                outcomes: join_all(futures).await,
+            };
+            draining
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .entries
+                .clear();
+            if let Some(inner) = weak_inner.upgrade() {
+                let mut state = inner.state.lock().unwrap_or_else(|err| err.into_inner());
+                state.terminal_report = Some(report.clone());
+                state.terminal_wait = None;
+            }
+            report
+        });
+        let shared = future.shared();
+        state.terminal_wait = shared.downgrade();
         Box::pin(shared)
     }
 }
@@ -953,7 +1143,7 @@ pub enum GapPolicy {
     Stop,
 }
 
-/// Delivery or stream error recorded by a runtime [`Bridge`].
+/// Delivery, admission, or stream error recorded by a runtime [`Bridge`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteError {
     TargetClosed {
@@ -963,6 +1153,10 @@ pub enum RouteError {
         rule: &'static str,
         error: ActorError,
     },
+    TargetRejected {
+        rule: &'static str,
+        admission: Admission,
+    },
     TargetMissing {
         rule: &'static str,
     },
@@ -970,20 +1164,34 @@ pub enum RouteError {
         after: u64,
         through: u64,
     },
+    BridgePanicked,
+    BridgeStopped,
 }
 
 /// Terminal summary produced when a [`Bridge`] stops or reaches end-of-stream.
+/// Retained diagnostic `errors` are strictly bounded while exact counts remain preserved.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BridgeReport {
     pub delivered: usize,
     pub gaps: usize,
+    pub total_errors: usize,
+    pub dropped_errors: usize,
     pub errors: Vec<RouteError>,
     pub cancelled: bool,
 }
 
 impl BridgeReport {
     pub fn is_clean(&self) -> bool {
-        self.errors.is_empty()
+        self.total_errors == 0 && self.errors.is_empty()
+    }
+
+    fn record_error(&mut self, error: RouteError, limit: usize) {
+        self.total_errors = self.total_errors.saturating_add(1);
+        if self.errors.len() < limit {
+            self.errors.push(error);
+        } else {
+            self.dropped_errors = self.dropped_errors.saturating_add(1);
+        }
     }
 }
 
@@ -1005,7 +1213,11 @@ impl<F, Dst: RuntimeFeature> FactSink<F> for InboxSink<F, Dst> {
             let mut errors = Vec::new();
             for item in deliveries {
                 match target.dispatch(item.intent).await {
-                    Ok(_) => delivered += 1,
+                    Ok(decision) if decision.admission == Admission::Applied => delivered += 1,
+                    Ok(decision) => errors.push(RouteError::TargetRejected {
+                        rule: item.rule,
+                        admission: decision.admission,
+                    }),
                     Err(ActorError::Closed) => {
                         errors.push(RouteError::TargetClosed { rule: item.rule })
                     }
@@ -1048,7 +1260,11 @@ where
                     continue;
                 };
                 match engine.inbox().dispatch(intent).await {
-                    Ok(_) => delivered += 1,
+                    Ok(decision) if decision.admission == Admission::Applied => delivered += 1,
+                    Ok(decision) => errors.push(RouteError::TargetRejected {
+                        rule,
+                        admission: decision.admission,
+                    }),
                     Err(ActorError::Closed) => errors.push(RouteError::TargetClosed { rule }),
                     Err(error) => errors.push(RouteError::TargetFailed { rule, error }),
                 }
@@ -1080,6 +1296,8 @@ impl Bridge {
             stream,
             sinks: Vec::new(),
             gap_policy: GapPolicy::Continue,
+            max_errors: DEFAULT_MAX_BRIDGE_ERRORS,
+            stop_on_target_closed: false,
         }
     }
 }
@@ -1090,11 +1308,26 @@ pub struct BridgeBuilder<F> {
     stream: BoxStream<'static, Event<F>>,
     sinks: Vec<Box<dyn FactSink<F>>>,
     gap_policy: GapPolicy,
+    max_errors: usize,
+    stop_on_target_closed: bool,
 }
 
 impl<F: SendOutsideWasm + 'static> BridgeBuilder<F> {
     pub fn gap_policy(mut self, policy: GapPolicy) -> Self {
         self.gap_policy = policy;
+        self
+    }
+
+    /// Bound the number of retained [`RouteError`] diagnostics in [`BridgeReport::errors`].
+    /// Total and dropped counts remain exact even when the error buffer is saturated.
+    pub fn max_errors(mut self, limit: usize) -> Self {
+        self.max_errors = limit;
+        self
+    }
+
+    /// Stop the bridge loop immediately if any route observes [`RouteError::TargetClosed`].
+    pub fn stop_on_target_closed(mut self, stop: bool) -> Self {
+        self.stop_on_target_closed = stop;
         self
     }
 
@@ -1156,9 +1389,12 @@ impl<F: SendOutsideWasm + 'static> BridgeBuilder<F> {
     pub fn start(self) -> BridgeHandle {
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
+        let observed_cancel = cancel.clone();
         let mut stream = self.stream;
         let sinks = self.sinks;
         let gap_policy = self.gap_policy;
+        let max_errors = self.max_errors;
+        let stop_on_target_closed = self.stop_on_target_closed;
 
         let task = rust_runtime::spawn(async move {
             let mut report = BridgeReport::default();
@@ -1178,7 +1414,7 @@ impl<F: SendOutsideWasm + 'static> BridgeBuilder<F> {
                     Event::Gap { after, through } => {
                         report.gaps += 1;
                         if gap_policy == GapPolicy::Stop {
-                            report.errors.push(RouteError::Gap { after, through });
+                            report.record_error(RouteError::Gap { after, through }, max_errors);
                             break;
                         }
                     }
@@ -1194,7 +1430,16 @@ impl<F: SendOutsideWasm + 'static> BridgeBuilder<F> {
                                 result = delivery => result,
                             };
                             report.delivered += outcome.0;
-                            report.errors.extend(outcome.1);
+                            let mut saw_closed = false;
+                            for error in outcome.1 {
+                                if matches!(error, RouteError::TargetClosed { .. }) {
+                                    saw_closed = true;
+                                }
+                                report.record_error(error, max_errors);
+                            }
+                            if stop_on_target_closed && saw_closed {
+                                return report;
+                            }
                         }
                     }
                 }
@@ -1205,10 +1450,20 @@ impl<F: SendOutsideWasm + 'static> BridgeBuilder<F> {
         let wait: BoxFuture<'static, BridgeReport> = Box::pin(async move {
             match task.wait().await {
                 Ok(report) => report,
-                Err(_) => BridgeReport {
+                Err(TaskError::Cancelled) if observed_cancel.is_cancelled() => BridgeReport {
                     cancelled: true,
                     ..BridgeReport::default()
                 },
+                Err(TaskError::Panicked) => {
+                    let mut report = BridgeReport::default();
+                    report.record_error(RouteError::BridgePanicked, max_errors);
+                    report
+                }
+                Err(TaskError::ExecutorStopped | TaskError::Cancelled) => {
+                    let mut report = BridgeReport::default();
+                    report.record_error(RouteError::BridgeStopped, max_errors);
+                    report
+                }
             }
         });
 
@@ -1255,19 +1510,22 @@ impl BridgeHandle {
 }
 
 impl ManagedSession for BridgeHandle {
-    fn close_session(&self) -> BoxFuture<'static, CloseReport> {
+    fn close_session(self) -> BoxFuture<'static, CloseReport> {
         let fut = self.close();
         Box::pin(async move {
             let report = fut.await;
+            drop(self);
             let outcome = if report.is_clean() {
                 Ok(())
             } else {
                 let first = report.errors.first().map(|err| match err {
                     RouteError::TargetFailed { error, .. } => *error,
                     RouteError::TargetClosed { .. } => ActorError::Closed,
-                    RouteError::TargetMissing { .. } | RouteError::Gap { .. } => {
-                        ActorError::ExecutorStopped
-                    }
+                    RouteError::TargetRejected { .. }
+                    | RouteError::TargetMissing { .. }
+                    | RouteError::Gap { .. }
+                    | RouteError::BridgePanicked
+                    | RouteError::BridgeStopped => ActorError::ExecutorStopped,
                 });
                 Err(first.unwrap_or(ActorError::ExecutorStopped))
             };

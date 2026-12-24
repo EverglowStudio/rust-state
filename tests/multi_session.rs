@@ -5,8 +5,9 @@
 use futures_util::{FutureExt, StreamExt};
 use rust_runtime::actor::ActorError;
 use rust_state::{
-    AdoptError, BoxFuture, Bridge, CloseBarrier, CloseReport, Context, Engine, Feature, GapPolicy,
-    Input, ManagedSession, RouteError, RouteTable, RoutedDelivery, SessionGroup, TaskId,
+    Admission, AdoptError, BoxFuture, Bridge, ClaimAuthority, CloseBarrier, CloseReport, Context,
+    Disposition, Engine, Feature, GapPolicy, HostWorkStatus, Input, ManagedSession, RouteError,
+    RouteTable, RoutedDelivery, SessionGroup, TaskId,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -113,7 +114,7 @@ impl TrackedSession {
 }
 
 impl ManagedSession for TrackedSession {
-    fn close_session(&self) -> BoxFuture<'static, CloseReport> {
+    fn close_session(self) -> BoxFuture<'static, CloseReport> {
         let count = self.close_calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(count, 0, "session {} closed more than once", self.id);
         let live = Arc::clone(&self.live);
@@ -349,6 +350,7 @@ async fn close_barrier_drains_stages_topologically_and_aggregates_all_failures()
     let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
     let (s0a_tx, s0a_rx) = oneshot::channel();
     let (s0b_tx, s0b_rx) = oneshot::channel();
+    let (s0b_done_tx, s0b_done_rx) = oneshot::channel();
     let (s0_started_tx, mut s0_started_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let mut barrier = CloseBarrier::new();
@@ -377,6 +379,7 @@ async fn close_barrier_drains_stages_topologically_and_aggregates_all_failures()
             Box::pin(async move {
                 s0b_rx.await.unwrap();
                 order.lock().unwrap().push("0b");
+                let _ = s0b_done_tx.send(());
                 CloseReport {
                     unacknowledged: 2,
                     ..clean_report()
@@ -436,8 +439,9 @@ async fn close_barrier_drains_stages_topologically_and_aggregates_all_failures()
     assert!(!group.is_closed());
     assert_eq!(stage2_started.load(Ordering::SeqCst), 0);
 
-    // Release Stage 0 in reverse order (0b before 0a).
+    // Release Stage 0 in reverse order (0b before 0a) and wait deterministically for 0b.
     s0b_tx.send(()).unwrap();
+    s0b_done_rx.await.unwrap();
     assert!(drain.as_mut().now_or_never().is_none());
     assert!(!group.is_closed());
     s0a_tx.send(()).unwrap();
@@ -567,6 +571,606 @@ async fn bridge_gap_policy_records_or_stops_cleanly() {
     assert_eq!(cont_report.delivered, 1);
     assert_eq!(target.snapshot().unwrap().view, vec![3]);
     assert!(target.begin_close().wait().await.is_clean());
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HostIntent {
+    Start(String),
+}
+
+#[derive(Default)]
+struct HostWorkFeature {
+    done: Vec<String>,
+}
+
+impl Feature for HostWorkFeature {
+    const SCHEMA: &'static str = "multi-session-host-work/v1";
+    type Intent = HostIntent;
+    type Reply = String;
+    type Work = String;
+    type ExpectedReply = ();
+    type Fact = ();
+    type View = Vec<String>;
+    type Metric = ();
+
+    fn expected(_work: &String) {}
+    fn accepts(&self, _id: TaskId, _expected: &(), _reply: &String) -> bool {
+        true
+    }
+    fn view(&self) -> Vec<String> {
+        self.done.clone()
+    }
+    fn reduce(&mut self, input: &Input<HostIntent, String>, cx: &mut Context<String, ()>) {
+        match input {
+            Input::Send(HostIntent::Start(payload)) => {
+                let _ = cx.run(payload.clone());
+            }
+            Input::Receive { reply, .. } => {
+                self.done.push(reply.clone());
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn p0_3_supervised_close_retains_last_engine_owner_through_drain_ack() {
+    let build_host_engine = |capacity: usize| {
+        let auth = ClaimAuthority::new();
+        let token = auth.token();
+        let engine = Arc::new(
+            Engine::builder(HostWorkFeature::default())
+                .external(1, |_| Some(1), NonZeroUsize::new(capacity).unwrap())
+                .reserve_host(|_, intent| usize::from(matches!(intent, HostIntent::Start(_))))
+                .claim_authority(auth)
+                .start(|_, _, _| async { unreachable!("host-owned work") })
+                .unwrap(),
+        );
+        (engine, token)
+    };
+
+    // Subtest A: SessionGroup is the SOLE strong owner of Arc<Engine>.
+    {
+        let (engine, token) = build_host_engine(4);
+        let weak = Arc::downgrade(&engine);
+        engine
+            .dispatch(HostIntent::Start("job-group".into()))
+            .await
+            .unwrap();
+        let claimed = engine.claim_ready(&token).unwrap();
+        assert_eq!(claimed.len(), 1);
+        let task = claimed[0].task;
+
+        let group: SessionGroup<&'static str, Arc<Engine<HostWorkFeature>>> = SessionGroup::new();
+        group.adopt("sole-owner", engine).unwrap();
+        // Zero extra strong owners outside SessionGroup.
+        assert_eq!(weak.strong_count(), 1);
+
+        let mut close_fut = group.close_all();
+        assert!(close_fut.as_mut().now_or_never().is_none());
+        tokio::task::yield_now().await;
+        assert!(close_fut.as_mut().now_or_never().is_none());
+
+        // Engine MUST still be alive (retained by the close future) and NOT force-cancelled!
+        assert_eq!(weak.strong_count(), 1);
+        {
+            let alive = weak
+                .upgrade()
+                .expect("close future must retain Arc<Engine> until drain ack");
+            assert_eq!(alive.disposition(task), Disposition::Outstanding);
+            assert_eq!(
+                alive.host_work_status(task),
+                Some(HostWorkStatus::CancelRequested)
+            );
+            assert!(alive.acknowledge_cancelled(task));
+        }
+
+        let report = close_fut.await;
+        assert!(report.is_clean(), "expected clean report, got {report:?}");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.total_unacknowledged(), 0);
+        // Once graceful close finishes, the retained Engine is dropped.
+        assert!(weak.upgrade().is_none());
+    }
+
+    // Subtest B: CloseBarrier::add_session is the SOLE strong owner of Arc<Engine>.
+    {
+        let (engine, token) = build_host_engine(4);
+        let weak = Arc::downgrade(&engine);
+        engine
+            .dispatch(HostIntent::Start("job-barrier".into()))
+            .await
+            .unwrap();
+        let claimed = engine.claim_ready(&token).unwrap();
+        assert_eq!(claimed.len(), 1);
+        let task = claimed[0].task;
+
+        let mut barrier = CloseBarrier::new();
+        barrier.add_session(0, "sole-barrier-owner", engine);
+        assert_eq!(weak.strong_count(), 1);
+
+        let handle = barrier.start();
+        let mut wait = Box::pin(handle.wait());
+        assert!(wait.as_mut().now_or_never().is_none());
+        tokio::task::yield_now().await;
+        assert!(wait.as_mut().now_or_never().is_none());
+
+        // Engine MUST still be retained and waiting for explicit cancel acknowledgement.
+        assert_eq!(weak.strong_count(), 1);
+        {
+            let alive = weak
+                .upgrade()
+                .expect("CloseBarrier must retain Arc<Engine> until drain ack");
+            assert_eq!(alive.disposition(task), Disposition::Outstanding);
+            assert_eq!(
+                alive.host_work_status(task),
+                Some(HostWorkStatus::CancelRequested)
+            );
+            assert!(alive.acknowledge_cancelled(task));
+        }
+
+        let report = wait.await;
+        assert!(report.is_clean(), "expected clean report, got {report:?}");
+        assert_eq!(report.outcomes.len(), 1);
+        assert!(weak.upgrade().is_none());
+    }
+
+    // Subtest C: Owned (non-Arc) Engine<S> transferred directly into CloseBarrier::add_session.
+    {
+        let owned = Engine::builder(NodeFeature::default())
+            .start(|_, work, _| async move { Ok(work) })
+            .unwrap();
+        let mut barrier = CloseBarrier::new();
+        barrier.add_session(0, "owned-engine", owned);
+        let report = barrier.drain().await;
+        assert!(report.is_clean());
+        assert_eq!(report.outcomes.len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn p1_4_cancelling_close_barrier_waiter_still_runs_later_stages() {
+    // Part A: Dropping a CloseBarrierHandle::wait() waiter during Stage 0 does not abandon Stages 1 & 2.
+    {
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (s0_started_tx, s0_started_rx) = oneshot::channel();
+        let (s0_release_tx, s0_release_rx) = oneshot::channel();
+        let (s1_done_tx, s1_done_rx) = oneshot::channel();
+        let (s2_done_tx, s2_done_rx) = oneshot::channel();
+
+        let mut barrier = CloseBarrier::new();
+        {
+            let order = Arc::clone(&order);
+            barrier.add_deferred(0, "stage-0", move || {
+                let _ = s0_started_tx.send(());
+                Box::pin(async move {
+                    let _ = s0_release_rx.await;
+                    order.lock().unwrap().push("stage-0");
+                    clean_report()
+                })
+            });
+        }
+        {
+            let order = Arc::clone(&order);
+            barrier.add_deferred(1, "stage-1", move || {
+                Box::pin(async move {
+                    order.lock().unwrap().push("stage-1");
+                    let _ = s1_done_tx.send(());
+                    clean_report()
+                })
+            });
+        }
+        {
+            let order = Arc::clone(&order);
+            barrier.add_deferred(2, "stage-2", move || {
+                Box::pin(async move {
+                    order.lock().unwrap().push("stage-2");
+                    let _ = s2_done_tx.send(());
+                    clean_report()
+                })
+            });
+        }
+
+        let handle = barrier.start();
+        {
+            let mut waiter = Box::pin(handle.wait());
+            assert!(waiter.as_mut().now_or_never().is_none());
+            s0_started_rx.await.unwrap();
+            assert!(waiter.as_mut().now_or_never().is_none());
+            // Drop the only active waiter while Stage 0 is blocked!
+        }
+
+        // Release Stage 0 with zero active waiters: Stages 1 & 2 MUST still run to completion.
+        s0_release_tx.send(()).unwrap();
+        s1_done_rx.await.unwrap();
+        s2_done_rx.await.unwrap();
+
+        let report1 = handle.wait().await;
+        let report2 = handle.wait().await;
+        assert_eq!(report1, report2);
+        assert!(report1.is_clean());
+        assert_eq!(report1.outcomes.len(), 3);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["stage-0", "stage-1", "stage-2"]
+        );
+    }
+
+    // Part B: Dropping the consuming CloseBarrier::drain() future after first poll still runs Stage 1.
+    {
+        let (s0_started_tx, s0_started_rx) = oneshot::channel();
+        let (s0_release_tx, s0_release_rx) = oneshot::channel();
+        let (s1_ran_tx, s1_ran_rx) = oneshot::channel();
+
+        let mut barrier = CloseBarrier::new();
+        barrier.add_deferred(0, "s0", move || {
+            let _ = s0_started_tx.send(());
+            Box::pin(async move {
+                let _ = s0_release_rx.await;
+                clean_report()
+            })
+        });
+        barrier.add_deferred(1, "s1", move || {
+            Box::pin(async move {
+                let _ = s1_ran_tx.send(());
+                clean_report()
+            })
+        });
+
+        {
+            let mut drain = Box::pin(barrier.drain());
+            assert!(drain.as_mut().now_or_never().is_none());
+            s0_started_rx.await.unwrap();
+            // Drop the drain future before Stage 0 finishes!
+        }
+        s0_release_tx.send(()).unwrap();
+        s1_ran_rx.await.unwrap();
+    }
+}
+
+#[derive(Clone)]
+struct DropTrackedSession {
+    _token: Arc<DropCounter>,
+    gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+}
+
+struct DropCounter {
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl DropTrackedSession {
+    fn new(live: Arc<AtomicUsize>, gate: oneshot::Receiver<()>) -> Self {
+        live.fetch_add(1, Ordering::SeqCst);
+        Self {
+            _token: Arc::new(DropCounter { live }),
+            gate: Arc::new(Mutex::new(Some(gate))),
+        }
+    }
+}
+
+impl ManagedSession for DropTrackedSession {
+    fn close_session(self) -> BoxFuture<'static, CloseReport> {
+        let gate = self.gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(rx) = gate {
+                let _ = rx.await;
+            }
+            drop(self);
+            clean_report()
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn p1_5_abandoned_session_group_and_handles_reclaim_without_cycles() {
+    let live_objects = Arc::new(AtomicUsize::new(0));
+    let mut held_gates = Vec::new();
+
+    {
+        let group: SessionGroup<u32, DropTrackedSession> = SessionGroup::new();
+        for key in 1..=3 {
+            let (tx, rx) = oneshot::channel();
+            held_gates.push(tx);
+            group
+                .adopt(key, DropTrackedSession::new(Arc::clone(&live_objects), rx))
+                .unwrap();
+        }
+        assert_eq!(live_objects.load(Ordering::SeqCst), 3);
+
+        // Move key 1 into DrainTable, then initiate close_all for keys 2 and 3.
+        let closing1 = group.close_key(&1).unwrap();
+        let mut close_all_fut = group.close_all();
+        assert!(close_all_fut.as_mut().now_or_never().is_none());
+        assert_eq!(live_objects.load(Ordering::SeqCst), 3);
+
+        // Drop EVERY handle without awaiting or releasing any gate!
+        drop(closing1);
+        drop(close_all_fut);
+        drop(group);
+    }
+
+    // Because there are zero reference cycles, every session and draining future
+    // MUST have been dropped immediately even while their gates remain unreleased.
+    assert_eq!(
+        live_objects.load(Ordering::SeqCst),
+        0,
+        "reference cycle leaked abandoned SessionGroup sessions"
+    );
+    drop(held_gates);
+}
+
+#[tokio::test]
+async fn p1_6_concurrent_reconcile_cannot_resurrect_removed_key() {
+    // Subtest A: Reconcile([1]) pauses in spawn while Reconcile([]) removes key 1.
+    {
+        let live = Arc::new(AtomicUsize::new(0));
+        let group: SessionGroup<u32, TrackedSession> = SessionGroup::new();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(0);
+
+        let bg_group = group.clone();
+        let bg_live = Arc::clone(&live);
+        let t1 = std::thread::spawn(move || {
+            bg_group
+                .reconcile([1], move |key| {
+                    entered_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                    Ok::<_, ()>(TrackedSession::new(
+                        *key as usize,
+                        Arc::clone(&bg_live),
+                        clean_report(),
+                        None,
+                        None,
+                    ))
+                })
+                .unwrap()
+        });
+
+        entered_rx.recv().unwrap();
+        // Newer desired set removes key 1 while t1 is spawning it.
+        let newer = group
+            .reconcile(
+                std::iter::empty::<u32>(),
+                |_| -> Result<TrackedSession, ()> { unreachable!() },
+            )
+            .unwrap();
+        assert!(newer.spawned.is_empty() && newer.closing.is_empty());
+
+        resume_tx.send(()).unwrap();
+        let stale_change = t1.join().unwrap();
+        assert!(stale_change.spawned.is_empty());
+        assert_eq!(stale_change.closing.len(), 1);
+        assert!(!group.contains(&1));
+        assert!(group.is_empty());
+
+        let report = stale_change.wait_closed().await;
+        assert!(report.is_clean());
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    // Subtest B: ABA race — epoch 1 spawns key 1, epoch 2 removes key 1, epoch 3 re-desires
+    // key 1 (spawn fails), then stale epoch 1 resumes; stale epoch 1 must STILL be retired.
+    {
+        let live = Arc::new(AtomicUsize::new(0));
+        let group: SessionGroup<u32, TrackedSession> = SessionGroup::new();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(0);
+
+        let bg_group = group.clone();
+        let bg_live = Arc::clone(&live);
+        let t1 = std::thread::spawn(move || {
+            bg_group
+                .reconcile([1], move |key| {
+                    entered_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                    Ok::<_, &'static str>(TrackedSession::new(
+                        *key as usize,
+                        Arc::clone(&bg_live),
+                        clean_report(),
+                        None,
+                        None,
+                    ))
+                })
+                .unwrap()
+        });
+
+        entered_rx.recv().unwrap();
+        // Epoch 2 retires key 1.
+        group
+            .reconcile(
+                std::iter::empty::<u32>(),
+                |_| -> Result<TrackedSession, ()> { unreachable!() },
+            )
+            .unwrap();
+        // Epoch 3 desires key 1 again, but its spawn fails so active still lacks key 1.
+        let epoch3 = group
+            .reconcile([1], |_| Err::<TrackedSession, &'static str>("unavailable"))
+            .unwrap();
+        assert_eq!(epoch3.errors, vec![(1, "unavailable")]);
+
+        // Stale epoch 1 must NOT install its superseded session into epoch 3's desired slot.
+        resume_tx.send(()).unwrap();
+        let stale_change = t1.join().unwrap();
+        assert!(stale_change.spawned.is_empty());
+        assert_eq!(stale_change.closing.len(), 1);
+        assert!(!group.contains(&1));
+
+        let report = stale_change.wait_closed().await;
+        assert!(report.is_clean());
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn p1_7_bridge_counts_only_applied_admissions_and_surfaces_panics() {
+    // Subtest A: Target returns Admission::Busy on both InboxSink and GroupSink.
+    {
+        let source = spawn_node(16);
+        let target = Arc::new(
+            Engine::builder(HostWorkFeature::default())
+                .external(1, |_| Some(1), NonZeroUsize::new(1).unwrap())
+                .reserve_host(|_, intent| usize::from(matches!(intent, HostIntent::Start(_))))
+                .start(|_, _, _| async { unreachable!("host-owned work") })
+                .unwrap(),
+        );
+        // Saturate the single host-work slot so subsequent Start intents return Admission::Busy.
+        let first = target
+            .dispatch(HostIntent::Start("occupy".into()))
+            .await
+            .unwrap();
+        assert_eq!(first.admission, Admission::Applied);
+
+        let group: SessionGroup<u32, Arc<Engine<HostWorkFeature>>> = SessionGroup::new();
+        group.adopt(1, Arc::clone(&target)).unwrap();
+
+        let bridge = Bridge::from_engine(&source, 0)
+            .unwrap()
+            .route_to("inbox-busy", target.inbox(), |fact| match fact {
+                NodeFact::Emitted(v) => Some(HostIntent::Start(format!("inbox-{v}"))),
+                NodeFact::Recorded(_) => None,
+            })
+            .route_to_group("group-busy", group.clone(), true, |fact| match fact {
+                NodeFact::Emitted(v) => vec![(1, HostIntent::Start(format!("group-{v}")))],
+                NodeFact::Recorded(_) => vec![],
+            })
+            .start();
+
+        source.dispatch(NodeIntent::Emit(9)).await.unwrap();
+        assert!(source.begin_close().wait().await.is_clean());
+
+        let report = bridge.wait().await;
+        assert_eq!(report.delivered, 0);
+        assert_eq!(report.total_errors, 2);
+        assert_eq!(report.dropped_errors, 0);
+        assert!(!report.is_clean());
+        assert_eq!(
+            report.errors,
+            vec![
+                RouteError::TargetRejected {
+                    rule: "inbox-busy",
+                    admission: Admission::Busy,
+                },
+                RouteError::TargetRejected {
+                    rule: "group-busy",
+                    admission: Admission::Busy,
+                },
+            ]
+        );
+
+        let mut barrier = CloseBarrier::new();
+        barrier.add_session(0, "busy-bridge", bridge);
+        let barrier_report = barrier.drain().await;
+        assert!(!barrier_report.is_clean());
+        assert_eq!(barrier_report.failure_count(), 1);
+
+        // Cleanly shut down target (its single queued "occupy" task remains reported as outstanding).
+        let target_report = group.close_all().await;
+        assert_eq!(target_report.outcomes.len(), 1);
+        assert_eq!(target_report.total_outstanding(), 1);
+        drop(target);
+    }
+
+    // Subtest B: Panicking route mapper surfaces RouteError::BridgePanicked and fails CloseBarrier.
+    {
+        let source = spawn_node(16);
+        let target = spawn_node(8);
+        let bridge = Bridge::from_engine(&source, 0)
+            .unwrap()
+            .route_to("boom", target.inbox(), |fact| match fact {
+                NodeFact::Emitted(_) => panic!("simulated route mapper panic"),
+                NodeFact::Recorded(_) => None,
+            })
+            .start();
+
+        source.dispatch(NodeIntent::Emit(1)).await.unwrap();
+        let report = bridge.wait().await;
+        assert!(!report.is_clean());
+        assert_eq!(report.total_errors, 1);
+        assert_eq!(report.errors, vec![RouteError::BridgePanicked]);
+
+        let mut barrier = CloseBarrier::new();
+        barrier.add_session(0, "panicked-bridge", bridge);
+        let barrier_report = barrier.drain().await;
+        assert!(!barrier_report.is_clean());
+        assert_eq!(barrier_report.failure_count(), 1);
+
+        assert!(source.begin_close().wait().await.is_clean());
+        assert!(target.begin_close().wait().await.is_clean());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn p1_8_bridge_bounds_retained_errors_while_preserving_exact_counts() {
+    // Subtest A: Error buffer strictly bounded to max_errors while total/dropped counts stay exact.
+    {
+        let source = spawn_node(64);
+        let target = spawn_node(8);
+        assert!(target.begin_close().wait().await.is_clean());
+
+        let bridge = Bridge::from_engine(&source, 0)
+            .unwrap()
+            .max_errors(4)
+            .route_to("to-closed", target.inbox(), |fact| match fact {
+                NodeFact::Emitted(v) => Some(NodeIntent::Record(*v)),
+                NodeFact::Recorded(_) => None,
+            })
+            .start();
+
+        for i in 0..50 {
+            source.dispatch(NodeIntent::Emit(i)).await.unwrap();
+        }
+        assert!(source.begin_close().wait().await.is_clean());
+
+        let report = bridge.wait().await;
+        assert_eq!(report.delivered, 0);
+        assert_eq!(report.errors.len(), 4);
+        assert_eq!(report.total_errors, 50);
+        assert_eq!(report.dropped_errors, 46);
+        assert!(!report.is_clean());
+        assert!(
+            report
+                .errors
+                .iter()
+                .all(|e| *e == RouteError::TargetClosed { rule: "to-closed" })
+        );
+    }
+
+    // Subtest B: stop_on_target_closed halts immediately on first TargetClosed.
+    {
+        let source = spawn_node(64);
+        let target = spawn_node(8);
+        assert!(target.begin_close().wait().await.is_clean());
+
+        let bridge = Bridge::from_engine(&source, 0)
+            .unwrap()
+            .max_errors(4)
+            .stop_on_target_closed(true)
+            .route_to("to-closed", target.inbox(), |fact| match fact {
+                NodeFact::Emitted(v) => Some(NodeIntent::Record(*v)),
+                NodeFact::Recorded(_) => None,
+            })
+            .start();
+
+        for i in 0..20 {
+            source.dispatch(NodeIntent::Emit(i)).await.unwrap();
+        }
+        let report = bridge.wait().await;
+        assert_eq!(report.delivered, 0);
+        assert_eq!(report.total_errors, 1);
+        assert_eq!(report.dropped_errors, 0);
+        assert_eq!(
+            report.errors,
+            vec![RouteError::TargetClosed { rule: "to-closed" }]
+        );
+        assert!(!report.is_clean());
+
+        assert!(source.begin_close().wait().await.is_clean());
+    }
 }
 
 mod property_tests {
