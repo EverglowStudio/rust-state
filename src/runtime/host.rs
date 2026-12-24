@@ -320,37 +320,32 @@ impl<W> Default for Pending<W> {
 
 /// Tracks claimed/cancelling host tasks so [`CloseHandle::wait`] blocks until the
 /// host acknowledges cancellation or completes every claimed task (or force-cancels).
+///
+/// Every update method is invoked strictly under the [`Book`] mutex so stale counts
+/// can never overwrite newer authoritative counts.
 pub(super) struct DrainGate {
-    wake: watch::Sender<usize>,
-    force_cancelled: AtomicBool,
+    wake: watch::Sender<(usize, bool)>,
 }
 
 impl Default for DrainGate {
     fn default() -> Self {
         Self {
-            wake: watch::channel(0).0,
-            force_cancelled: AtomicBool::new(false),
+            wake: watch::channel((0, false)).0,
         }
     }
 }
 
 impl DrainGate {
-    pub fn sync_count(&self, count: usize) {
-        if !self.force_cancelled.load(Ordering::Acquire) {
-            self.wake.send_replace(count);
-        }
-    }
-
-    pub fn force_cancel(&self) {
-        self.force_cancelled.store(true, Ordering::Release);
-        self.wake.send_replace(0);
+    /// Update the authoritative in-flight claimed/cancelling count while holding the Book lock.
+    pub fn sync_locked(&self, count: usize, force_cancelled: bool) {
+        self.wake.send_replace((count, force_cancelled));
     }
 
     pub async fn wait_drained(&self) {
         let mut rx = self.wake.subscribe();
         loop {
-            let count = *rx.borrow_and_update();
-            if count == 0 || self.force_cancelled.load(Ordering::Acquire) {
+            let (count, force_cancelled) = *rx.borrow_and_update();
+            if count == 0 || force_cancelled {
                 return;
             }
             if rx.changed().await.is_err() {
@@ -404,11 +399,56 @@ pub(super) struct TrackedHostTask {
     pub retired_in_store: bool,
 }
 
+/// Values displaced during a [`Book::publish`] commit, plus optional pending-log
+/// notification. Drop strictly outside BOTH `Book` and `host_transition_lock`.
+pub(super) struct PublishDisposal<W, R> {
+    previous_pending: Option<Pending<Held<W>>>,
+    dropped_vault: Vec<Redacted<W>>,
+    dropped_work: Vec<Held<W>>,
+    dropped_reply: Option<Held<R>>,
+    evicted_update: Option<PendingUpdate>,
+    notify_log: Option<EventLog<PendingUpdate>>,
+}
+
+impl<W, R> Default for PublishDisposal<W, R> {
+    fn default() -> Self {
+        Self {
+            previous_pending: None,
+            dropped_vault: Vec::new(),
+            dropped_work: Vec::new(),
+            dropped_reply: None,
+            evicted_update: None,
+            notify_log: None,
+        }
+    }
+}
+
+impl<W, R> PublishDisposal<W, R> {
+    pub fn finish(mut self) {
+        let notify_log = self.notify_log.take();
+        drop(self);
+        if let Some(log) = notify_log {
+            log.notify();
+        }
+    }
+}
+
+pub(super) struct PublishOutcome<W, R> {
+    pub pending: Pending<Held<W>>,
+    pub pending_changed: bool,
+    pub had_sensitive: bool,
+    pub pending_meta: Vec<PendingMeta>,
+    pub disposal: PublishDisposal<W, R>,
+}
+
 pub(super) struct Book<W, R> {
     pub pending: Pending<Held<W>>,
     pub accepted: BTreeMap<TaskRef, Held<R>>,
     pub tracked: BTreeMap<TaskId, TrackedHostTask>,
     pub vault: BTreeMap<TaskId, Redacted<W>>,
+    pub retire_in_store: Vec<TaskId>,
+    pub closing: bool,
+    pub force_cancelled: bool,
     pub session: Option<u64>,
     pub claim_authority: Option<ClaimAuthority>,
     pub copy_work: Option<fn(&W) -> W>,
@@ -439,6 +479,9 @@ impl<W, R> Book<W, R> {
             accepted: BTreeMap::new(),
             tracked: BTreeMap::new(),
             vault: BTreeMap::new(),
+            retire_in_store: Vec::new(),
+            closing: false,
+            force_cancelled: false,
             session,
             claim_authority,
             copy_work,
@@ -478,6 +521,24 @@ impl<W, R> Book<W, R> {
                 .map(|entry| entry.meta.clone())
                 .collect(),
         }
+    }
+
+    fn sync_drain_locked(&self) {
+        self.drain_gate
+            .sync_locked(self.inflight_claimed_count(), self.force_cancelled);
+    }
+
+    /// Push a redacted update in strict lock-ordered revision sequence.
+    /// Returns `(should_notify, evicted)` so caller wakes & drops outside the lock.
+    fn record_update_locked(&self, events: Vec<PendingEvent>) -> (bool, Option<PendingUpdate>) {
+        if events.is_empty() {
+            return (false, None);
+        }
+        let (cursor, evicted) = self.pending_log.push_deferred(PendingUpdate {
+            revision: self.pending.revision,
+            events,
+        });
+        (cursor.is_some(), evicted)
     }
 }
 
@@ -549,24 +610,47 @@ impl<W: 'static, R: 'static> Book<W, R> {
         (result, revision)
     }
 
-    /// Only the actor changes pending work. Readers and acknowledgements may
-    /// run between preparing the next immutable set and committing it.
+    /// Only the actor changes pending work. Moves sensitive `Effect::Run` payloads
+    /// out of `effects` directly into the private vault before returning so no
+    /// downstream publication callback can ever observe them.
+    #[allow(clippy::too_many_arguments)]
     pub fn publish<S: Feature<Work = W, Reply = R>>(
         shared: &Mutex<Self>,
-        tx: &DispatchBatch<S>,
+        admission: Admission,
+        input_reply: Option<&R>,
+        effects: &mut Vec<Effect<W>>,
         policy: &Policy<W, R>,
         hub: &Hub<S>,
         host: Option<(TaskRef, bool)>,
         reserved: usize,
-    ) -> Result<(Pending<Held<W>>, bool), ActorError> {
-        let mut next = shared.lock().unwrap().pending.clone();
-        if tx.step.admission != Admission::Applied {
-            return Ok((next, false));
+        allow_sensitive: bool,
+        capture_meta: bool,
+    ) -> Result<PublishOutcome<W, R>, ActorError> {
+        if admission != Admission::Applied {
+            let (pending, pending_meta) = {
+                let book = shared.lock().unwrap();
+                let meta = if capture_meta {
+                    book.tracked
+                        .values()
+                        .map(|entry| entry.meta.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (book.pending.clone(), meta)
+            };
+            return Ok(PublishOutcome {
+                pending,
+                pending_changed: false,
+                had_sensitive: false,
+                pending_meta,
+                disposal: PublishDisposal::default(),
+            });
         }
 
-        // Prepare any cloned payloads/receipts strictly outside the mutex.
+        // Prepare cloned receipts/work strictly outside the Book mutex.
         let mut completed_task: Option<(TaskRef, bool, Option<Held<R>>)> = None;
-        if let (Some((task, auto_ack)), Input::Receive { reply, .. }) = (host, &tx.input) {
+        if let (Some((task, auto_ack)), Some(reply)) = (host, input_reply) {
             let keep_receipt = !auto_ack
                 || shared
                     .lock()
@@ -580,50 +664,65 @@ impl<W: 'static, R: 'static> Book<W, R> {
 
         let mut cancelled_ids: Vec<TaskId> = Vec::new();
         let mut added: Vec<StagedWork<W>> = Vec::new();
+        let mut had_sensitive = false;
 
-        for effect in &tx.step.effects {
+        let raw_effects = std::mem::take(effects);
+        let mut kept_effects = Vec::with_capacity(raw_effects.len());
+        for effect in raw_effects {
             match effect {
                 Effect::Cancel { id } => {
-                    cancelled_ids.push(*id);
+                    cancelled_ids.push(id);
+                    kept_effects.push(Effect::Cancel { id });
                 }
-                Effect::Run { id, work } if hub.pending().contains(id) => {
-                    if let Some(generation) = (policy.generation)(work) {
-                        let task = TaskRef {
-                            session: policy.session,
-                            generation,
-                            id: *id,
-                        };
-                        let class = policy.classify_work(work);
-                        let meta = PendingMeta {
-                            task,
-                            status: HostWorkStatus::Queued,
-                            sensitive: class.sensitive,
-                            kind: class.kind,
-                            privileged: class.privileged,
-                            irreversible_once_claimed: class.irreversible_once_claimed,
-                            requires_two_phase_ack: class.requires_two_phase_ack,
-                        };
-                        if class.sensitive {
-                            let secret = Redacted::new((policy.copy)(work));
-                            added.push((*id, meta, None, Some(secret)));
-                        } else {
-                            let held = (policy.keep_work)(work);
-                            added.push((*id, meta, Some(held), None));
+                Effect::Run { id, work } => {
+                    if hub.pending().contains(&id) {
+                        if let Some(generation) = (policy.generation)(&work) {
+                            let task = TaskRef {
+                                session: policy.session,
+                                generation,
+                                id,
+                            };
+                            let class = policy.classify_work(&work);
+                            let meta = PendingMeta {
+                                task,
+                                status: HostWorkStatus::Queued,
+                                sensitive: class.sensitive,
+                                kind: class.kind,
+                                privileged: class.privileged,
+                                irreversible_once_claimed: class.irreversible_once_claimed,
+                                requires_two_phase_ack: class.requires_two_phase_ack,
+                            };
+                            if class.sensitive {
+                                if !allow_sensitive {
+                                    drop(work);
+                                    drop(added);
+                                    drop(completed_task);
+                                    drop(kept_effects);
+                                    return Err(ActorError::ExecutorStopped);
+                                }
+                                had_sensitive = true;
+                                // Move directly into the private vault — ZERO clones,
+                                // and omit from `kept_effects` so observers never see it.
+                                added.push((id, meta, None, Some(Redacted::new(work))));
+                                continue;
+                            } else {
+                                let held = (policy.keep_work)(&work);
+                                added.push((id, meta, Some(held), None));
+                            }
                         }
                     }
+                    kept_effects.push(Effect::Run { id, work });
                 }
-                _ => {}
+                other => kept_effects.push(other),
             }
         }
+        *effects = kept_effects;
 
-        let mut dropped_vault: Vec<Redacted<W>> = Vec::new();
-        let mut dropped_work: Vec<Held<W>> = Vec::new();
-        let mut dropped_reply: Option<Held<R>> = None;
-        let mut previous_pending: Option<Pending<Held<W>>> = None;
+        let mut disposal = PublishDisposal::default();
         let mut events: Vec<PendingEvent> = Vec::new();
         let mut changed = false;
 
-        let (log, gate, inflight_after, final_next) = {
+        let (final_next, pending_meta) = {
             let mut book = shared.lock().unwrap();
 
             // Compute exact post-commit slot usage before mutating any state.
@@ -667,21 +766,20 @@ impl<W: 'static, R: 'static> Book<W, R> {
                 drop(book);
                 drop(completed_task);
                 drop(added);
-                drop(next);
                 return Err(ActorError::ExecutorStopped);
             }
 
-            // Re-sync `next` with `book.pending` in case a concurrent claim or cancel-ack
-            // ran while preparing payloads outside the lock.
-            next = book.pending.clone();
+            // Clone book.pending exactly once under the lock — never reassign/drop
+            // an older snapshot while holding the Book mutex.
+            let mut next = book.pending.clone();
 
             if let Some((task, _, held_reply)) = completed_task {
                 let removed_task = next.tasks.remove(&task.id).is_some();
                 if let Some(w) = next.work.remove(&task.id) {
-                    dropped_work.push(w);
+                    disposal.dropped_work.push(w);
                 }
                 if let Some(v) = book.vault.remove(&task.id) {
-                    dropped_vault.push(v);
+                    disposal.dropped_vault.push(v);
                 }
                 let removed_tracked = book.tracked.remove(&task.id).is_some();
                 changed |= removed_task || removed_tracked;
@@ -692,7 +790,7 @@ impl<W: 'static, R: 'static> Book<W, R> {
                     });
                 }
                 if let Some(reply_val) = held_reply {
-                    dropped_reply = book.accepted.insert(task, reply_val);
+                    disposal.dropped_reply = book.accepted.insert(task, reply_val);
                 }
             }
 
@@ -703,10 +801,10 @@ impl<W: 'static, R: 'static> Book<W, R> {
                         book.tracked.remove(&id);
                         next.tasks.remove(&id);
                         if let Some(w) = next.work.remove(&id) {
-                            dropped_work.push(w);
+                            disposal.dropped_work.push(w);
                         }
                         if let Some(v) = book.vault.remove(&id) {
-                            dropped_vault.push(v);
+                            disposal.dropped_vault.push(v);
                         }
                         events.push(PendingEvent::Removed {
                             task,
@@ -714,19 +812,18 @@ impl<W: 'static, R: 'static> Book<W, R> {
                         });
                         changed = true;
                     } else {
-                        // Claimed or already CancelRequested: NEVER silently drop!
-                        // Remove from Store-completable pending.tasks, keep in tracked
-                        // as CancelRequested until host calls `acknowledge_cancelled`.
+                        // Claimed or already CancelRequested: retain in tracked until
+                        // host confirms abort via `acknowledge_cancelled`.
                         let was_claimed = entry.meta.status == HostWorkStatus::Claimed;
                         entry.meta.status = HostWorkStatus::CancelRequested;
                         entry.retired_in_store = true;
                         let meta = entry.meta.clone();
                         let removed_pending = next.tasks.remove(&id).is_some();
                         if let Some(w) = next.work.remove(&id) {
-                            dropped_work.push(w);
+                            disposal.dropped_work.push(w);
                         }
                         if let Some(v) = book.vault.remove(&id) {
-                            dropped_vault.push(v);
+                            disposal.dropped_vault.push(v);
                         }
                         if was_claimed || removed_pending {
                             events.push(PendingEvent::Updated(meta));
@@ -736,10 +833,10 @@ impl<W: 'static, R: 'static> Book<W, R> {
                 } else {
                     let removed = next.tasks.remove(&id).is_some();
                     if let Some(w) = next.work.remove(&id) {
-                        dropped_work.push(w);
+                        disposal.dropped_work.push(w);
                     }
                     if let Some(v) = book.vault.remove(&id) {
-                        dropped_vault.push(v);
+                        disposal.dropped_vault.push(v);
                     }
                     changed |= removed;
                 }
@@ -749,12 +846,12 @@ impl<W: 'static, R: 'static> Book<W, R> {
                 next.tasks.insert(id, meta.task);
                 if let Some(held) = held_work {
                     if let Some(old) = next.work.insert(id, held) {
-                        dropped_work.push(old);
+                        disposal.dropped_work.push(old);
                     }
                 }
                 if let Some(secret) = secret_work {
                     if let Some(old) = book.vault.insert(id, secret) {
-                        dropped_vault.push(old);
+                        disposal.dropped_vault.push(old);
                     }
                 }
                 events.push(PendingEvent::Added(meta.clone()));
@@ -773,36 +870,46 @@ impl<W: 'static, R: 'static> Book<W, R> {
                     .revision
                     .checked_add(1)
                     .expect("pending revision exhausted");
-                previous_pending = Some(std::mem::replace(&mut book.pending, next.clone()));
+                disposal.previous_pending =
+                    Some(std::mem::replace(&mut book.pending, next.clone()));
             }
-            let inflight = book.inflight_claimed_count();
-            (
-                book.pending_log.clone(),
-                Arc::clone(&book.drain_gate),
-                inflight,
-                next,
-            )
+
+            // Linearize both drain-gate accounting and ordered pending-log append
+            // under the Book mutex before releasing it.
+            book.sync_drain_locked();
+            let (should_notify, evicted) = book.record_update_locked(events);
+            disposal.evicted_update = evicted;
+            if should_notify {
+                disposal.notify_log = Some(book.pending_log.clone());
+            }
+
+            let meta = if capture_meta {
+                book.tracked
+                    .values()
+                    .map(|entry| entry.meta.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (next, meta)
         };
 
-        // Drop displaced values and publish notifications strictly outside the book lock.
-        drop(previous_pending);
-        drop(dropped_vault);
-        drop(dropped_work);
-        drop(dropped_reply);
-        gate.sync_count(inflight_after);
-        if !events.is_empty() {
-            log.push(PendingUpdate {
-                revision: final_next.revision,
-                events,
-            });
-        }
-        Ok((final_next, changed))
+        Ok(PublishOutcome {
+            pending: final_next,
+            pending_changed: changed,
+            had_sensitive,
+            pending_meta,
+            disposal,
+        })
     }
 
-    /// Transition all currently `Claimed` tasks to `CancelRequested` when closing begins.
-    pub fn mark_claimed_cancelling(shared: &Mutex<Self>) {
-        let (log, gate, revision, events, inflight) = {
+    /// Linearize graceful close initiation with `claim`: sets `book.closing = true`,
+    /// transitions all currently `Claimed` tasks to `CancelRequested`, updates the
+    /// drain gate and appends the redacted update in strict revision order under one lock.
+    pub fn begin_close(shared: &Mutex<Self>) {
+        let (notify_log, evicted) = {
             let mut book = shared.lock().unwrap_or_else(|e| e.into_inner());
+            book.closing = true;
             let mut events = Vec::new();
             for entry in book.tracked.values_mut() {
                 if entry.meta.status == HostWorkStatus::Claimed {
@@ -817,31 +924,37 @@ impl<W: 'static, R: 'static> Book<W, R> {
                     .checked_add(1)
                     .expect("pending revision exhausted");
             }
-            let inflight = book.inflight_claimed_count();
-            (
-                book.pending_log.clone(),
-                Arc::clone(&book.drain_gate),
-                book.pending.revision,
-                events,
-                inflight,
-            )
+            book.sync_drain_locked();
+            let (should_notify, evicted) = book.record_update_locked(events);
+            (should_notify.then(|| book.pending_log.clone()), evicted)
         };
-        gate.sync_count(inflight);
-        if !events.is_empty() {
-            log.push(PendingUpdate { revision, events });
+        drop(evicted);
+        if let Some(log) = notify_log {
+            log.notify();
         }
     }
 
-    /// Authorize and claim one queued host work item strictly once, removing its
-    /// payload from engine memory.
+    /// Linearize forced cancellation with claim/close under the Book mutex.
+    pub fn force_cancel(shared: &Mutex<Self>) {
+        let mut book = shared.lock().unwrap_or_else(|e| e.into_inner());
+        book.closing = true;
+        book.force_cancelled = true;
+        book.sync_drain_locked();
+    }
+
+    /// Authorize and claim one queued host work item strictly once while open,
+    /// linearized with `begin_close` under the Book mutex.
     pub fn claim_one(
         shared: &Mutex<Self>,
         task: TaskRef,
         auth: &ClaimToken,
     ) -> Result<ClaimedTask<W>, ClaimError> {
-        let (meta, vault_payload, held_payload, copy_fn, log, gate, revision, inflight) = {
+        let (meta, vault_payload, held_payload, copy_fn, notify_log, evicted) = {
             let mut guard = shared.lock().unwrap();
             let book = &mut *guard;
+            if book.closing {
+                return Err(ClaimError::Closed);
+            }
             if book.session != Some(task.session) {
                 return Err(ClaimError::WrongSource);
             }
@@ -879,25 +992,23 @@ impl<W: 'static, R: 'static> Book<W, R> {
                 .revision
                 .checked_add(1)
                 .expect("pending revision exhausted");
-            let revision = book.pending.revision;
-            let inflight = book.inflight_claimed_count();
+            book.sync_drain_locked();
+            let (should_notify, evicted) =
+                book.record_update_locked(vec![PendingEvent::Updated(meta.clone())]);
             (
                 meta,
                 vault_payload,
                 held_payload,
                 copy_fn,
-                book.pending_log.clone(),
-                Arc::clone(&book.drain_gate),
-                revision,
-                inflight,
+                should_notify.then(|| book.pending_log.clone()),
+                evicted,
             )
         };
 
-        gate.sync_count(inflight);
-        log.push(PendingUpdate {
-            revision,
-            events: vec![PendingEvent::Updated(meta.clone())],
-        });
+        drop(evicted);
+        if let Some(log) = notify_log {
+            log.notify();
+        }
 
         let payload = match vault_payload {
             Some(secret) => secret,
@@ -916,14 +1027,18 @@ impl<W: 'static, R: 'static> Book<W, R> {
         })
     }
 
-    /// Authorize and claim all currently queued host work items permitted by `auth`.
-    /// Privileged work is skipped (left queued) when `auth` does not allow privileged claims.
+    /// Authorize and claim all currently queued host work items permitted by `auth`,
+    /// linearized with `begin_close` under the Book mutex.
     pub fn claim_ready(
         shared: &Mutex<Self>,
         auth: &ClaimToken,
     ) -> Result<Vec<ClaimedTask<W>>, ClaimError> {
-        let (claimed_raw, copy_fn, log, gate, revision, events, inflight) = {
-            let mut book = shared.lock().unwrap();
+        let (claimed_raw, copy_fn, notify_log, evicted) = {
+            let mut guard = shared.lock().unwrap();
+            let book = &mut *guard;
+            if book.closing {
+                return Err(ClaimError::Closed);
+            }
             let Some(authority) = book.claim_authority.as_ref() else {
                 return Err(ClaimError::Unauthorized);
             };
@@ -965,22 +1080,19 @@ impl<W: 'static, R: 'static> Book<W, R> {
                     .checked_add(1)
                     .expect("pending revision exhausted");
             }
-            let revision = book.pending.revision;
-            let inflight = book.inflight_claimed_count();
+            book.sync_drain_locked();
+            let (should_notify, evicted) = book.record_update_locked(events);
             (
                 claimed_raw,
                 copy_fn,
-                book.pending_log.clone(),
-                Arc::clone(&book.drain_gate),
-                revision,
-                events,
-                inflight,
+                should_notify.then(|| book.pending_log.clone()),
+                evicted,
             )
         };
 
-        gate.sync_count(inflight);
-        if !events.is_empty() {
-            log.push(PendingUpdate { revision, events });
+        drop(evicted);
+        if let Some(log) = notify_log {
+            log.notify();
         }
 
         let mut out = Vec::with_capacity(claimed_raw.len());
@@ -1004,11 +1116,18 @@ impl<W: 'static, R: 'static> Book<W, R> {
         Ok(out)
     }
 
-    /// Acknowledge host-side abort/cancellation for a batch of claimed or cancelling tasks.
-    pub fn acknowledge_cancelled_batch(shared: &Mutex<Self>, tasks: &[TaskRef]) -> usize {
+    /// Acknowledge host-side abort/cancellation for a batch of `CancelRequested` tasks,
+    /// serialized against host completion via `transition_lock` so Store and host book
+    /// can never disagree on retirement. Rejects `Queued` and uncancelled `Claimed` tasks.
+    pub fn acknowledge_cancelled_batch(
+        transition_lock: &Mutex<()>,
+        shared: &Mutex<Self>,
+        tasks: &[TaskRef],
+    ) -> usize {
         let mut dropped_work: Vec<Held<W>> = Vec::new();
         let mut dropped_vault: Vec<Redacted<W>> = Vec::new();
-        let (acked, log, gate, revision, events, inflight) = {
+        let (acked, notify_log, evicted) = {
+            let _transition = transition_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut book = shared.lock().unwrap();
             let mut acked = 0usize;
             let mut events = Vec::new();
@@ -1017,12 +1136,15 @@ impl<W: 'static, R: 'static> Book<W, R> {
                     continue;
                 }
                 let can_ack = book.tracked.get(&task.id).is_some_and(|entry| {
-                    entry.meta.task == task && entry.meta.status != HostWorkStatus::Queued
+                    entry.meta.task == task && entry.meta.status == HostWorkStatus::CancelRequested
                 });
                 if !can_ack {
                     continue;
                 }
-                book.tracked.remove(&task.id);
+                let entry = book.tracked.remove(&task.id).expect("checked present");
+                if !entry.retired_in_store {
+                    book.retire_in_store.push(task.id);
+                }
                 book.pending.tasks.remove(&task.id);
                 if let Some(w) = book.pending.work.remove(&task.id) {
                     dropped_work.push(w);
@@ -1043,28 +1165,25 @@ impl<W: 'static, R: 'static> Book<W, R> {
                     .checked_add(1)
                     .expect("pending revision exhausted");
             }
-            let revision = book.pending.revision;
-            let inflight = book.inflight_claimed_count();
+            book.sync_drain_locked();
+            let (should_notify, evicted) = book.record_update_locked(events);
             (
                 acked,
-                book.pending_log.clone(),
-                Arc::clone(&book.drain_gate),
-                revision,
-                events,
-                inflight,
+                should_notify.then(|| book.pending_log.clone()),
+                evicted,
             )
         };
+        drop(evicted);
         drop(dropped_work);
         drop(dropped_vault);
-        gate.sync_count(inflight);
-        if !events.is_empty() {
-            log.push(PendingUpdate { revision, events });
+        if let Some(log) = notify_log {
+            log.notify();
         }
         acked
     }
 
     /// Acknowledge a batch of accepted completion receipts in a single lock acquisition,
-    /// dropping all released receipts outside the mutex.
+    /// dropping all released receipts strictly outside the mutex.
     pub fn acknowledge_batch(shared: &Mutex<Self>, tasks: &[TaskRef]) -> usize {
         let mut removed: Vec<Held<R>> = Vec::with_capacity(tasks.len());
         {

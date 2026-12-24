@@ -91,6 +91,14 @@ impl<S: Feature<View: Clone + PartialEq>> Hub<S> {
         self.store.expected.clear();
     }
 
+    /// Retire one specific active task whose host-side cancellation abort was
+    /// acknowledged during graceful close, keeping Store and host book aligned.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn retire_task(&mut self, id: TaskId) {
+        self.store.tasks.active.remove(&id);
+        self.store.expected.remove(&id);
+    }
+
     pub(crate) fn apply_with(
         &mut self,
         input: Input<S::Intent, S::Reply>,

@@ -1,16 +1,20 @@
 //! Single writer execution on rust-runtime. Delivery cursors, ordinary calls,
 //! durable host requests and cleanup are deliberately independent.
-use super::host::{Book, DEFAULT_PENDING_LOG_CAPACITY, DrainGate, Policy};
+use super::host::{Book, DEFAULT_PENDING_LOG_CAPACITY, DrainGate, Policy, PublishDisposal};
 use super::*;
 #[cfg(feature = "qa")]
 use crate::{Divergence, QaLimits, QaMode, QaTape, runtime::capture::Capture};
 use futures_util::{StreamExt, stream};
-use rust_runtime::actor::{
-    self, Actor, ActorContext, ActorOwner, ActorRef, Handler, Message, TrySendError,
+use rust_runtime::{
+    SharedTask,
+    actor::{self, Actor, ActorContext, ActorOwner, ActorRef, Handler, Message, TrySendError},
 };
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{oneshot, watch};
 
@@ -46,6 +50,21 @@ pub struct Publication<'a, S: RuntimeFeature> {
     pub batch: &'a DispatchBatch<S>,
     pub outstanding: &'a Pending<S::Work>,
     pub pending_changed: bool,
+}
+
+/// Redacted observation of a commit safe for sessions with isolated sensitive host work.
+/// Never exposes raw inputs, effects, or unredacted host work payloads.
+pub struct RedactedPublication<'a, S: RuntimeFeature> {
+    pub sequence: u64,
+    pub time_ms: u64,
+    pub admission: Admission,
+    pub facts: &'a [S::Fact],
+    pub view: &'a S::View,
+    pub revision: u64,
+    pub changed: bool,
+    pub pending_revision: u64,
+    pub pending_changed: bool,
+    pub pending: &'a [PendingMeta],
 }
 
 /// A one-shot executor cannot correct a malformed reply. These values never
@@ -101,6 +120,18 @@ where
     }
 }
 
+trait RedactedObserver<S: RuntimeFeature>: SendOutsideWasm {
+    fn publish(&mut self, frame: RedactedPublication<'_, S>) -> Result<(), ActorError>;
+}
+impl<S: RuntimeFeature, F> RedactedObserver<S> for F
+where
+    F: FnMut(RedactedPublication<'_, S>) -> Result<(), ActorError> + SendOutsideWasm,
+{
+    fn publish(&mut self, frame: RedactedPublication<'_, S>) -> Result<(), ActorError> {
+        self(frame)
+    }
+}
+
 trait Driver<S: RuntimeFeature>: SendOutsideWasm {
     fn run(
         &mut self,
@@ -140,6 +171,7 @@ struct Writer<S: RuntimeFeature> {
     #[cfg(feature = "qa")]
     capture: Option<(Capture<S>, RecordingSlot<S>)>,
     observe: Option<Box<dyn Observer<S>>>,
+    observe_redacted: Option<Box<dyn RedactedObserver<S>>>,
     events: Option<EventLog<S::Fact>>,
     retain_terminal_view: bool,
     policy: Option<SessionPolicy<S>>,
@@ -148,6 +180,7 @@ struct Writer<S: RuntimeFeature> {
     followups: fn(&S, &S::Reply) -> usize,
     private: fn(&S::Work) -> usize,
     host: HostBook<S>,
+    host_transition_lock: Arc<Mutex<()>>,
     report: Arc<Mutex<CloseReport>>,
 }
 
@@ -160,6 +193,9 @@ impl<S: RuntimeFeature> Drop for Writer<S> {
             let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
             report.cancelled = self.jobs.len();
             let mut book = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            for id in std::mem::take(&mut book.retire_in_store) {
+                self.hub.retire_task(id);
+            }
             report.draining = self.hub.draining().len() + book.inflight_claimed_count();
             report.outstanding = book.pending.tasks.len();
             report.unacknowledged = book.accepted.len();
@@ -355,6 +391,21 @@ impl<S: RuntimeFeature> Writer<S> {
                 });
             }
         };
+        let transition_guard = self.policy.as_ref().map(|_| {
+            self.host_transition_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        if self.policy.is_some() {
+            let retired_ids = {
+                let mut book = self.host.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut book.retire_in_store)
+            };
+            for id in retired_ids {
+                self.hub.retire_task(id);
+                self.reservations.remove(&id);
+            }
+        }
         let host_ref = match (&msg.input, msg.origin) {
             (Input::Receive { reply, .. }, Origin::Host { task, auto_ack }) => {
                 let (disposition, revision) = self
@@ -364,6 +415,7 @@ impl<S: RuntimeFeature> Writer<S> {
                         Book::inspect(&self.host, task, reply, policy, auto_ack)
                     });
                 if disposition != Disposition::Outstanding {
+                    drop(transition_guard);
                     reject(disposition == Disposition::Busy);
                     let admission = match disposition {
                         Disposition::Duplicate | Disposition::Retired => Admission::Stale,
@@ -407,6 +459,7 @@ impl<S: RuntimeFeature> Writer<S> {
             if slots > policy.capacity.saturating_sub(used) {
                 let pending_revision = book.pending.revision;
                 drop(book);
+                drop(transition_guard);
                 reject(true);
                 return Ok(Decision {
                     sequence: self.hub.store().sequence(),
@@ -431,6 +484,9 @@ impl<S: RuntimeFeature> Writer<S> {
         let admission = batch.step.admission;
         let mut pending = Pending::default();
         let mut pending_changed = false;
+        let mut pending_meta: Vec<PendingMeta> = Vec::new();
+        let mut disposal: Option<PublishDisposal<S::Work, S::Reply>> = None;
+        let mut had_sensitive = false;
         if let Some(policy) = &self.policy {
             if admission == Admission::Applied {
                 if let Input::Receive { id, .. } = &batch.input {
@@ -459,13 +515,45 @@ impl<S: RuntimeFeature> Writer<S> {
                 .values()
                 .copied()
                 .fold(0usize, usize::saturating_add);
-            let (next, changed) =
-                Book::publish(&self.host, &batch, policy, &self.hub, host_ref, reserved)?;
-            pending_changed = changed;
-            pending.revision = next.revision;
+            let input_reply = match &batch.input {
+                Input::Receive { reply, .. } => Some(reply),
+                Input::Send(_) => None,
+            };
+            let allow_sensitive = self.observe.is_none();
+            let capture_meta = self.observe_redacted.is_some();
+            let published = Book::publish(
+                &self.host,
+                admission,
+                input_reply,
+                &mut batch.step.effects,
+                policy,
+                &self.hub,
+                host_ref,
+                reserved,
+                allow_sensitive,
+                capture_meta,
+            );
+            let outcome = match published {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    drop(transition_guard);
+                    return Err(error);
+                }
+            };
+            pending_changed = outcome.pending_changed;
+            had_sensitive = outcome.had_sensitive;
+            pending_meta = outcome.pending_meta;
+            pending.revision = outcome.pending.revision;
+            disposal = Some(outcome.disposal);
             if self.observe.is_some() {
-                pending = next.materialize(policy.copy);
+                pending = outcome.pending.materialize(policy.copy);
             }
+        }
+        // Release host transition serialization BEFORE running disposal drops,
+        // notifications, publication callbacks, or event-log fan-out.
+        drop(transition_guard);
+        if let Some(disposal) = disposal {
+            disposal.finish();
         }
         #[cfg(feature = "qa")]
         if let Some((capture, _)) = &mut self.capture {
@@ -499,14 +587,42 @@ impl<S: RuntimeFeature> Writer<S> {
             }));
         }
         if let Some(callback) = &mut self.observe {
+            if had_sensitive {
+                return Err(ActorError::ExecutorStopped);
+            }
             callback.publish(Publication {
                 batch: &batch,
                 outstanding: &pending,
                 pending_changed,
             })?;
         }
+        // Destructure `batch` and drop `input` immediately so sensitive input payloads
+        // cannot linger across redacted observation or effect spawning.
+        let DispatchBatch {
+            input,
+            step,
+            view,
+            revision,
+            changed,
+            ..
+        } = batch;
+        drop(input);
+        if let Some(callback) = &mut self.observe_redacted {
+            callback.publish(RedactedPublication {
+                sequence: step.seq,
+                time_ms: step.time_ms,
+                admission,
+                facts: &step.facts,
+                view: &view,
+                revision,
+                changed,
+                pending_revision: pending.revision,
+                pending_changed,
+                pending: &pending_meta,
+            })?;
+        }
         if let Some(log) = &self.events {
-            for fact in &batch.step.facts {
+            for fact in &step.facts {
                 log.push(fact.clone());
             }
         }
@@ -520,7 +636,7 @@ impl<S: RuntimeFeature> Writer<S> {
             None
         };
         let mut registration_closed = false;
-        for effect in batch.step.effects {
+        for effect in step.effects {
             match effect {
                 Effect::Cancel { id } => {
                     if let Some(token) = self.jobs.remove(&id) {
@@ -593,10 +709,10 @@ impl<S: RuntimeFeature> Writer<S> {
             }
         }
         Ok(Decision {
-            sequence: batch.step.seq,
+            sequence: step.seq,
             admission,
-            facts: batch.step.facts,
-            revision: batch.revision,
+            facts: step.facts,
+            revision,
             pending_revision: pending.revision,
             disposition,
         })
@@ -609,6 +725,7 @@ pub struct EngineBuilder<S: RuntimeFeature> {
     clock: ClockRef,
     policy: Option<SessionPolicy<S>>,
     classify: fn(&S::Work) -> WorkClassification,
+    has_custom_classifier: bool,
     sensitive: Option<fn(&S::Work) -> bool>,
     claim_authority: Option<ClaimAuthority>,
     pending_log_capacity: NonZeroUsize,
@@ -617,6 +734,7 @@ pub struct EngineBuilder<S: RuntimeFeature> {
     followups: fn(&S, &S::Reply) -> usize,
     private: fn(&S::Work) -> usize,
     observer: Option<Box<dyn Observer<S>>>,
+    redacted_observer: Option<Box<dyn RedactedObserver<S>>>,
     #[cfg(feature = "qa")]
     capture: Option<Capture<S>>,
     events: Option<EventLog<S::Fact>>,
@@ -630,6 +748,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             clock: Arc::new(MonotonicClock::default()),
             policy: None,
             classify: |_| WorkClassification::default(),
+            has_custom_classifier: false,
             sensitive: None,
             claim_authority: None,
             pending_log_capacity: NonZeroUsize::new(DEFAULT_PENDING_LOG_CAPACITY).unwrap(),
@@ -638,6 +757,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             followups: |_, _| 0,
             private: |_| 0,
             observer: None,
+            redacted_observer: None,
             #[cfg(feature = "qa")]
             capture: None,
             events: None,
@@ -672,6 +792,19 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         observer: impl FnMut(Publication<'_, S>) -> Result<(), ActorError> + SendOutsideWasm + 'static,
     ) -> Self {
         self.observer = Some(Box::new(observer));
+        self
+    }
+
+    /// Observe commits through a redacted projection that never exposes raw inputs,
+    /// effects, or sensitive host work payloads. Use this instead of [`Self::observe`]
+    /// on sessions with isolated sensitive work or a [`ClaimAuthority`].
+    pub fn observe_redacted(
+        mut self,
+        observer: impl FnMut(RedactedPublication<'_, S>) -> Result<(), ActorError>
+        + SendOutsideWasm
+        + 'static,
+    ) -> Self {
+        self.redacted_observer = Some(Box::new(observer));
         self
     }
     /// Map an executor failure to one independent, typed terminal reply.
@@ -741,6 +874,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
     /// privilege requirements, and two-phase lease acknowledgement rules.
     pub fn classify_host_work(mut self, classify: fn(&S::Work) -> WorkClassification) -> Self {
         self.classify = classify;
+        self.has_custom_classifier = true;
         if let Some(policy) = &mut self.policy {
             policy.classify = classify;
         }
@@ -785,6 +919,16 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
     where
         Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
     {
+        // Reject configurations where raw inputs/effects could bypass sensitive vault isolation.
+        let vault_configured = self.sensitive.is_some() || self.claim_authority.is_some();
+        if self.observer.is_some() && vault_configured {
+            return Err(ActorError::StartFailed);
+        }
+        #[cfg(feature = "qa")]
+        if self.capture.is_some() && (vault_configured || self.has_custom_classifier) {
+            return Err(ActorError::StartFailed);
+        }
+
         let (tx, views) = watch::channel(Some(Published {
             revision: self.hub.revision(),
             view: self.hub.view().clone(),
@@ -804,6 +948,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         );
         let drain_gate = Arc::clone(&book.drain_gate);
         let host: HostBook<S> = Arc::new(Mutex::new(book));
+        let host_transition_lock = Arc::new(Mutex::new(()));
         let report = Arc::new(Mutex::new(CloseReport {
             outcome: Ok(()),
             first_failure: None,
@@ -825,6 +970,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             #[cfg(feature = "qa")]
             capture,
             observe: self.observer,
+            observe_redacted: self.redacted_observer,
             events: self.events.clone(),
             retain_terminal_view: self.retain_terminal_view,
             policy: self.policy,
@@ -834,6 +980,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             private: self.private,
             reservations: BTreeMap::new(),
             host: host.clone(),
+            host_transition_lock: Arc::clone(&host_transition_lock),
             report: report.clone(),
         };
         let (owner, address) = actor::start(writer, self.capacity)?;
@@ -850,7 +997,9 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             #[cfg(feature = "qa")]
             recording,
             host,
+            host_transition_lock,
             drain_gate,
+            close_started: Arc::default(),
             events: self.events,
             report,
         })
@@ -940,7 +1089,9 @@ pub struct Engine<S: RuntimeFeature> {
     recording: Option<RecordingSlot<S>>,
     events: Option<EventLog<S::Fact>>,
     host: HostBook<S>,
+    host_transition_lock: Arc<Mutex<()>>,
     drain_gate: Arc<DrainGate>,
+    close_started: Arc<OnceLock<SharedTask<CloseReport>>>,
     report: Arc<Mutex<CloseReport>>,
 }
 
@@ -1110,22 +1261,17 @@ impl<S: RuntimeFeature> Engine<S> {
             .collect()
     }
     /// Claim one queued host task strictly once while open and authorized, moving
-    /// any isolated sensitive payload out of engine memory.
+    /// any isolated sensitive payload out of engine memory. Linearized with [`Self::begin_close`].
     pub fn claim(
         &self,
         task: TaskRef,
         auth: &ClaimToken,
     ) -> Result<ClaimedTask<S::Work>, ClaimError> {
-        if self.inbox.closing.load(Ordering::Acquire) {
-            return Err(ClaimError::Closed);
-        }
         Book::claim_one(&self.host, task, auth)
     }
     /// Claim all currently queued host tasks permitted by `auth` strictly once while open.
+    /// Linearized with [`Self::begin_close`].
     pub fn claim_ready(&self, auth: &ClaimToken) -> Result<Vec<ClaimedTask<S::Work>>, ClaimError> {
-        if self.inbox.closing.load(Ordering::Acquire) {
-            return Err(ClaimError::Closed);
-        }
         Book::claim_ready(&self.host, auth)
     }
     pub fn disposition(&self, task: TaskRef) -> Disposition {
@@ -1144,14 +1290,14 @@ impl<S: RuntimeFeature> Engine<S> {
     pub fn acknowledge_batch(&self, tasks: &[TaskRef]) -> usize {
         Book::acknowledge_batch(&self.host, tasks)
     }
-    /// Confirm host-side abort of a claimed or cancel-requested task, unblocking
-    /// graceful close once all claimed host tasks have settled.
+    /// Confirm host-side abort of a `CancelRequested` task, serialized with host
+    /// completion so Store and host book cannot disagree on retirement.
     pub fn acknowledge_cancelled(&self, task: TaskRef) -> bool {
-        Book::acknowledge_cancelled_batch(&self.host, &[task]) == 1
+        Book::acknowledge_cancelled_batch(&self.host_transition_lock, &self.host, &[task]) == 1
     }
-    /// Confirm host-side abort for a batch of claimed or cancel-requested tasks.
+    /// Confirm host-side abort for a batch of `CancelRequested` tasks.
     pub fn acknowledge_cancelled_batch(&self, tasks: &[TaskRef]) -> usize {
-        Book::acknowledge_cancelled_batch(&self.host, tasks)
+        Book::acknowledge_cancelled_batch(&self.host_transition_lock, &self.host, tasks)
     }
     pub fn snapshot(&self) -> Option<Published<S::View>> {
         self.views.borrow().clone()
@@ -1281,11 +1427,12 @@ impl<S: RuntimeFeature> Engine<S> {
     /// `CloseHandle::wait()` until completed or confirmed via `acknowledge_cancelled`.
     pub fn begin_close(&self) -> CloseHandle {
         self.inbox.closing.store(true, Ordering::Release);
-        Book::mark_claimed_cancelling(&self.host);
+        Book::begin_close(&self.host);
         CloseHandle {
             owner: self.owner.clone(),
             report: self.report.clone(),
             drain_gate: Arc::clone(&self.drain_gate),
+            started: Arc::clone(&self.close_started),
         }
     }
     pub async fn cleanup(&self, intent: S::Intent) -> ResultOf<S> {
@@ -1295,7 +1442,7 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     pub fn cancel(&self) {
         self.inbox.closing.store(true, Ordering::Release);
-        self.drain_gate.force_cancel();
+        Book::force_cancel(&self.host);
         self.owner.cancel();
     }
     pub async fn shutdown(&self) -> Result<(), ActorError> {
@@ -1309,21 +1456,39 @@ pub struct CloseHandle {
     owner: ActorOwner,
     report: Arc<Mutex<CloseReport>>,
     drain_gate: Arc<DrainGate>,
+    started: Arc<OnceLock<SharedTask<CloseReport>>>,
 }
 impl CloseHandle {
-    /// Once initiated, actor shutdown and cleanup survive cancellation of this
-    /// waiter. Waits for claimed/cancelling host tasks to settle before closing
-    /// the actor. Each subsequent waiter observes the same terminal report.
+    /// Once initiated, actor shutdown and cleanup run independently and survive
+    /// cancellation or dropping of any individual waiter. Waits for claimed/cancelling
+    /// host tasks to settle before closing the actor. Each subsequent waiter observes
+    /// the same terminal report.
     pub async fn wait(&self) -> CloseReport {
-        self.drain_gate.wait_drained().await;
-        let outcome = self.owner.close().await;
-        let mut result = self
-            .report
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        result.outcome = outcome;
-        result
+        let task = self.started.get_or_init(|| {
+            let owner = self.owner.clone();
+            let report = Arc::clone(&self.report);
+            let drain_gate = Arc::clone(&self.drain_gate);
+            rust_runtime::spawn(async move {
+                drain_gate.wait_drained().await;
+                let outcome = owner.close().await;
+                let mut result = report.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                result.outcome = outcome;
+                result
+            })
+            .shared()
+        });
+        match task.wait().await.business {
+            Ok(report) => report,
+            Err(_) => {
+                let mut result = self
+                    .report
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                result.outcome = Err(ActorError::ExecutorStopped);
+                result
+            }
+        }
     }
 }
 impl<S: RuntimeFeature> Drop for Engine<S> {

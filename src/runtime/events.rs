@@ -55,9 +55,20 @@ impl<T> EventLog<T> {
     }
     /// Returns None after close. Drop displaced values outside the lock.
     pub fn push(&self, value: T) -> Option<u64> {
+        let (cursor, evicted) = self.push_deferred(value);
+        if cursor.is_some() {
+            self.notify();
+        }
+        drop(evicted);
+        cursor
+    }
+
+    /// Append in strict caller-locked order, returning any evicted item for
+    /// out-of-lock destruction. Caller must call [`Self::notify`] after unlocking.
+    pub(crate) fn push_deferred(&self, value: T) -> (Option<u64>, Option<T>) {
         let mut log = self.log.lock().unwrap();
         if log.closed {
-            return None;
+            return (None, Some(value));
         }
         let last = log.last.checked_add(1).expect("event cursor exhausted");
         let evicted = if log.values.len() == self.limit {
@@ -67,10 +78,11 @@ impl<T> EventLog<T> {
         };
         log.values.push_back(value);
         log.last = last;
-        drop(log);
+        (Some(last), evicted)
+    }
+
+    pub(crate) fn notify(&self) {
         self.wake.send_replace(());
-        drop(evicted);
-        Some(last)
     }
     pub fn close(&self) {
         self.log.lock().unwrap().closed = true;

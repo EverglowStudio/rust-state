@@ -4,6 +4,7 @@
 #![cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 
 use futures_util::{FutureExt, StreamExt};
+use rust_runtime::actor::ActorError;
 use rust_state::{
     Admission, ClaimAuthority, ClaimError, Context, Disposition, Engine, Event, Feature,
     HostWorkStatus, Input, PendingEvent, PendingRemoval, TaskId, TaskRef, WorkClassification,
@@ -11,7 +12,7 @@ use rust_state::{
 use std::{
     num::NonZeroUsize,
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, Barrier, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -54,12 +55,43 @@ impl Drop for SecretTracker {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct HostJob {
     kind: WorkKind,
     privileged: bool,
     payload: Option<SecretTracker>,
     code: u32,
+    on_drop: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl PartialEq for HostJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.privileged == other.privileged
+            && self.payload == other.payload
+            && self.code == other.code
+    }
+}
+impl Eq for HostJob {}
+
+impl Drop for HostJob {
+    fn drop(&mut self) {
+        if let Some(hook) = self.on_drop.take() {
+            if Arc::strong_count(&hook) == 1 {
+                hook();
+            }
+        }
+    }
+}
+
+fn job(kind: WorkKind, privileged: bool, payload: Option<SecretTracker>, code: u32) -> HostJob {
+    HostJob {
+        kind,
+        privileged,
+        payload,
+        code,
+        on_drop: None,
+    }
 }
 
 #[derive(Clone)]
@@ -195,12 +227,12 @@ async fn sensitive_payload_is_isolated_from_pending_updates_snapshots_facts_and_
     let mut fact_stream = engine.facts(0).unwrap();
 
     engine
-        .dispatch(HostIntent::Enqueue(HostJob {
-            kind: WorkKind::SecretImport,
-            privileged: true,
-            payload: Some(SecretTracker::new(secret, Arc::clone(&live_secrets))),
-            code: 101,
-        }))
+        .dispatch(HostIntent::Enqueue(job(
+            WorkKind::SecretImport,
+            true,
+            Some(SecretTracker::new(secret, Arc::clone(&live_secrets))),
+            101,
+        )))
         .await
         .unwrap();
 
@@ -310,12 +342,12 @@ async fn one_time_claim_exhaustion_authorization_and_closed_rejection() {
     // Unconfigured authority fails closed.
     let locked_engine = build_engine(None, 2);
     locked_engine
-        .dispatch(HostIntent::Enqueue(HostJob {
-            kind: WorkKind::SecretImport,
-            privileged: false,
-            payload: Some(SecretTracker::new("s0", Arc::clone(&live_secrets))),
-            code: 1,
-        }))
+        .dispatch(HostIntent::Enqueue(job(
+            WorkKind::SecretImport,
+            false,
+            Some(SecretTracker::new("s0", Arc::clone(&live_secrets))),
+            1,
+        )))
         .await
         .unwrap();
     assert_eq!(
@@ -334,33 +366,33 @@ async fn one_time_claim_exhaustion_authorization_and_closed_rejection() {
     // revocation, one-time exhaustion, and closed rejection.
     let engine = build_engine(Some(auth.clone()), 6);
     engine
-        .dispatch(HostIntent::Enqueue(HostJob {
-            kind: WorkKind::SecretImport,
-            privileged: true,
-            payload: Some(SecretTracker::new("priv-secret", Arc::clone(&live_secrets))),
-            code: 10,
-        }))
+        .dispatch(HostIntent::Enqueue(job(
+            WorkKind::SecretImport,
+            true,
+            Some(SecretTracker::new("priv-secret", Arc::clone(&live_secrets))),
+            10,
+        )))
         .await
         .unwrap();
     engine
-        .dispatch(HostIntent::Enqueue(HostJob {
-            kind: WorkKind::SecretImport,
-            privileged: false,
-            payload: Some(SecretTracker::new("read-secret", Arc::clone(&live_secrets))),
-            code: 20,
-        }))
+        .dispatch(HostIntent::Enqueue(job(
+            WorkKind::SecretImport,
+            false,
+            Some(SecretTracker::new("read-secret", Arc::clone(&live_secrets))),
+            20,
+        )))
         .await
         .unwrap();
     engine
-        .dispatch(HostIntent::Enqueue(HostJob {
-            kind: WorkKind::SecretImport,
-            privileged: false,
-            payload: Some(SecretTracker::new(
+        .dispatch(HostIntent::Enqueue(job(
+            WorkKind::SecretImport,
+            false,
+            Some(SecretTracker::new(
                 "cancel-unclaimed",
                 Arc::clone(&live_secrets),
             )),
-            code: 30,
-        }))
+            30,
+        )))
         .await
         .unwrap();
     assert_eq!(live_secrets.load(Ordering::SeqCst), 3);
@@ -475,12 +507,12 @@ async fn cancellation_drain_gate_blocks_close_until_acknowledge_cancelled() {
     let engine = build_engine(Some(auth.clone()), 1);
     let mut updates = engine.pending_updates();
     engine
-        .dispatch(HostIntent::Enqueue(HostJob {
-            kind: WorkKind::PublicCommand,
-            privileged: false,
-            payload: None,
-            code: 7,
-        }))
+        .dispatch(HostIntent::Enqueue(job(
+            WorkKind::PublicCommand,
+            false,
+            None,
+            7,
+        )))
         .await
         .unwrap();
     let _ = updates.next().await.unwrap(); // Added
@@ -508,12 +540,12 @@ async fn cancellation_drain_gate_blocks_close_until_acknowledge_cancelled() {
 
     // Capacity of 1 is still occupied by the unacknowledged CancelRequested task!
     let busy = engine
-        .dispatch(HostIntent::Enqueue(HostJob {
-            kind: WorkKind::PublicCommand,
-            privileged: false,
-            payload: None,
-            code: 8,
-        }))
+        .dispatch(HostIntent::Enqueue(job(
+            WorkKind::PublicCommand,
+            false,
+            None,
+            8,
+        )))
         .await
         .unwrap();
     assert_eq!(busy.admission, Admission::Busy);
@@ -535,12 +567,12 @@ async fn cancellation_drain_gate_blocks_close_until_acknowledge_cancelled() {
     let engine_b = build_engine(Some(auth.clone()), 4);
     for code in [11, 22] {
         engine_b
-            .dispatch(HostIntent::Enqueue(HostJob {
-                kind: WorkKind::PublicCommand,
-                privileged: false,
-                payload: None,
+            .dispatch(HostIntent::Enqueue(job(
+                WorkKind::PublicCommand,
+                false,
+                None,
                 code,
-            }))
+            )))
             .await
             .unwrap();
     }
@@ -582,12 +614,12 @@ async fn cancellation_drain_gate_blocks_close_until_acknowledge_cancelled() {
     // Path C: force cancel() unblocks without deadlock and reports draining == 1 (!is_clean).
     let engine_c = build_engine(Some(auth), 2);
     engine_c
-        .dispatch(HostIntent::Enqueue(HostJob {
-            kind: WorkKind::PublicCommand,
-            privileged: false,
-            payload: None,
-            code: 33,
-        }))
+        .dispatch(HostIntent::Enqueue(job(
+            WorkKind::PublicCommand,
+            false,
+            None,
+            33,
+        )))
         .await
         .unwrap();
     let _ = engine_c.claim(task_ref(1), &token).unwrap();
@@ -627,12 +659,7 @@ async fn batch_acknowledge_tiered_lease_enforcement_and_reentrant_drop_outside_l
         (WorkKind::ResourceLease, 4),
     ] {
         engine
-            .dispatch(HostIntent::Enqueue(HostJob {
-                kind,
-                privileged: false,
-                payload: None,
-                code,
-            }))
+            .dispatch(HostIntent::Enqueue(job(kind, false, None, code)))
             .await
             .unwrap();
     }
@@ -695,5 +722,546 @@ async fn batch_acknowledge_tiered_lease_enforcement_and_reentrant_drop_outside_l
     assert!(engine.unacknowledged().is_empty());
     // All 4 reply drop hooks executed outside the host lock!
     assert_eq!(drop_checks.load(Ordering::SeqCst), 4);
+    assert!(engine.begin_close().wait().await.is_clean());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn p0_1_sensitive_vault_blocks_unrestricted_observe_and_qa_and_supports_observe_redacted() {
+    let auth = ClaimAuthority::new();
+    let token = auth.privileged_token();
+
+    // 1) Unrestricted `.observe(...)` is rejected at startup when sensitive or vault-authorized.
+    assert!(matches!(
+        Engine::builder(HostFeature::default())
+            .external(42, |_| Some(7), NonZeroUsize::new(2).unwrap())
+            .sensitive_host_work(|j| j.kind == WorkKind::SecretImport)
+            .observe(|_| Ok(()))
+            .start(|_, _, _| async { unreachable!() }),
+        Err(ActorError::StartFailed)
+    ));
+    assert!(matches!(
+        Engine::builder(HostFeature::default())
+            .external(42, |_| Some(7), NonZeroUsize::new(2).unwrap())
+            .claim_authority(auth.clone())
+            .observe(|_| Ok(()))
+            .start(|_, _, _| async { unreachable!() }),
+        Err(ActorError::StartFailed)
+    ));
+
+    // 2) Dynamic `.classify_host_work(...)` + unrestricted `.observe(...)` fails closed BEFORE
+    //    invoking `.observe(...)` if a sensitive job is ever emitted!
+    let observer_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&observer_calls);
+    let live_secrets = Arc::new(AtomicUsize::new(0));
+    let dynamic_engine = Engine::builder(HostFeature::default())
+        .external(42, |_| Some(7), NonZeroUsize::new(2).unwrap())
+        .classify_host_work(classify_job)
+        .observe(move |_| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .start(|_, _, _| async { unreachable!() })
+        .unwrap();
+    let err = dynamic_engine
+        .dispatch(HostIntent::Enqueue(job(
+            WorkKind::SecretImport,
+            true,
+            Some(SecretTracker::new(
+                "never-observed",
+                Arc::clone(&live_secrets),
+            )),
+            1,
+        )))
+        .await;
+    assert!(err.is_err());
+    assert_eq!(observer_calls.load(Ordering::SeqCst), 0);
+    drop(dynamic_engine);
+    assert_eq!(live_secrets.load(Ordering::SeqCst), 0);
+
+    // 3) `.observe_redacted(...)` works cleanly: raw input is dropped before the callback runs
+    //    and sensitive Effect::Run is moved straight into the private vault (exactly 1 live copy).
+    let seen_in_redacted = Arc::new(AtomicUsize::new(0));
+    let live_in_cb = Arc::clone(&live_secrets);
+    let seen_cb = Arc::clone(&seen_in_redacted);
+    let redacted_engine = Engine::builder(HostFeature::default())
+        .external(42, |_| Some(7), NonZeroUsize::new(4).unwrap())
+        .classify_host_work(classify_job)
+        .claim_authority(auth)
+        .observe_redacted(move |frame| {
+            let n = seen_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                assert_eq!(frame.pending.len(), 1);
+                assert!(frame.pending[0].sensitive);
+                // Input and Effect::Run copies are already gone; ONLY the single vault copy exists!
+                assert_eq!(live_in_cb.load(Ordering::SeqCst), 1);
+            } else {
+                assert!(frame.pending.is_empty());
+                assert_eq!(live_in_cb.load(Ordering::SeqCst), 0);
+            }
+            Ok(())
+        })
+        .start(|_, _, _| async { unreachable!() })
+        .unwrap();
+    redacted_engine
+        .dispatch(HostIntent::Enqueue(job(
+            WorkKind::SecretImport,
+            true,
+            Some(SecretTracker::new("vault-only", Arc::clone(&live_secrets))),
+            77,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(seen_in_redacted.load(Ordering::SeqCst), 1);
+    let claimed = redacted_engine.claim(task_ref(1), &token).unwrap();
+    drop(claimed);
+    assert_eq!(live_secrets.load(Ordering::SeqCst), 0);
+    redacted_engine
+        .complete_and_acknowledge(
+            task_ref(1),
+            HostReply {
+                code: 77,
+                on_drop: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(redacted_engine.begin_close().wait().await.is_clean());
+}
+
+#[cfg(feature = "qa")]
+#[test]
+fn p0_1_qa_recording_rejects_sensitive_vault_in_both_full_and_compact_modes() {
+    use rust_state::{QaLimits, QaMode};
+
+    #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+    struct QaSensitive;
+    impl Feature for QaSensitive {
+        const SCHEMA: &'static str = "p0-1-qa-sensitive/v1";
+        type Intent = String;
+        type Reply = ();
+        type Work = String;
+        type ExpectedReply = ();
+        type Fact = ();
+        type View = ();
+        type Metric = ();
+        fn expected(_: &String) {}
+        fn accepts(&self, _: TaskId, _: &(), _: &()) -> bool {
+            true
+        }
+        fn view(&self) {}
+        fn reduce(&mut self, input: &Input<String, ()>, cx: &mut Context<String, ()>) {
+            if let Input::Send(secret) = input {
+                cx.run(secret.clone());
+            }
+        }
+    }
+
+    let limits = QaLimits::new(
+        NonZeroUsize::new(8).unwrap(),
+        NonZeroUsize::new(4096).unwrap(),
+    );
+    let auth = ClaimAuthority::new();
+    for mode in [QaMode::Full, QaMode::Compact] {
+        assert!(matches!(
+            Engine::builder(QaSensitive)
+                .external(1, |_| Some(1), NonZeroUsize::new(2).unwrap())
+                .sensitive_host_work(|_| true)
+                .record(mode, limits)
+                .unwrap()
+                .start(|_, _, _| async { unreachable!() }),
+            Err(ActorError::StartFailed)
+        ));
+        assert!(matches!(
+            Engine::builder(QaSensitive)
+                .external(1, |_| Some(1), NonZeroUsize::new(2).unwrap())
+                .claim_authority(auth.clone())
+                .record(mode, limits)
+                .unwrap()
+                .start(|_, _, _| async { unreachable!() }),
+            Err(ActorError::StartFailed)
+        ));
+        assert!(matches!(
+            Engine::builder(QaSensitive)
+                .external(1, |_| Some(1), NonZeroUsize::new(2).unwrap())
+                .classify_host_work(|_| WorkClassification {
+                    sensitive: true,
+                    ..WorkClassification::default()
+                })
+                .record(mode, limits)
+                .unwrap()
+                .start(|_, _, _| async { unreachable!() }),
+            Err(ActorError::StartFailed)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn p0_2_claim_and_begin_close_linearize_without_stale_drain_counts() {
+    for _ in 0..32 {
+        let auth = ClaimAuthority::new();
+        let token = auth.privileged_token();
+        let engine = Arc::new(build_engine(Some(auth), 4));
+        engine
+            .dispatch(HostIntent::Enqueue(job(
+                WorkKind::SecretImport,
+                true,
+                None,
+                1,
+            )))
+            .await
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let eng_claim = Arc::clone(&engine);
+        let b_claim = Arc::clone(&barrier);
+        let claim_thread = std::thread::spawn(move || {
+            b_claim.wait();
+            eng_claim.claim(task_ref(1), &token)
+        });
+
+        let eng_close = Arc::clone(&engine);
+        let b_close = Arc::clone(&barrier);
+        let close_thread = std::thread::spawn(move || {
+            b_close.wait();
+            eng_close.begin_close()
+        });
+
+        let claim_result = claim_thread.join().unwrap();
+        let close_handle = close_thread.join().unwrap();
+        match claim_result {
+            Ok(_claimed) => {
+                // Claim linearized BEFORE begin_close: task MUST be CancelRequested and
+                // close MUST remain blocked until acknowledge_cancelled!
+                assert_eq!(
+                    engine.host_work_status(task_ref(1)),
+                    Some(HostWorkStatus::CancelRequested)
+                );
+                let mut wait = Box::pin(close_handle.wait());
+                assert!(wait.as_mut().now_or_never().is_none());
+                assert!(engine.acknowledge_cancelled(task_ref(1)));
+                assert!(wait.await.is_clean());
+            }
+            Err(ClaimError::Closed) => {
+                // begin_close linearized BEFORE claim: no claimed task leaked, close completes.
+                assert!(engine.unacknowledged_cancellations().is_empty());
+                let report = close_handle.wait().await;
+                assert_eq!(report.draining, 0);
+                assert_eq!(report.outstanding, 1);
+            }
+            Err(other) => panic!("unexpected claim error: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn p1_1_observe_pending_and_concurrent_updates_are_atomic_and_revision_ordered() {
+    let auth = ClaimAuthority::new();
+    let token = auth.privileged_token();
+    let engine = Arc::new(build_engine(Some(auth), 32));
+    for code in 1..=16u32 {
+        engine
+            .dispatch(HostIntent::Enqueue(job(
+                WorkKind::PublicCommand,
+                false,
+                None,
+                code,
+            )))
+            .await
+            .unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(3));
+    let e1 = Arc::clone(&engine);
+    let t1 = token.clone();
+    let b1 = Arc::clone(&barrier);
+    let h1 = std::thread::spawn(move || {
+        b1.wait();
+        for id in 1..=8u64 {
+            let _ = e1.claim(task_ref(id), &t1);
+        }
+    });
+
+    let e2 = Arc::clone(&engine);
+    let t2 = token.clone();
+    let b2 = Arc::clone(&barrier);
+    let h2 = std::thread::spawn(move || {
+        b2.wait();
+        for id in 9..=16u64 {
+            let _ = e2.claim(task_ref(id), &t2);
+        }
+    });
+
+    let e3 = Arc::clone(&engine);
+    let b3 = Arc::clone(&barrier);
+    let h3 = std::thread::spawn(move || {
+        b3.wait();
+        let mut snaps = Vec::new();
+        for _ in 0..8 {
+            snaps.push(e3.observe_pending());
+        }
+        snaps
+    });
+
+    h1.join().unwrap();
+    h2.join().unwrap();
+    let observed = h3.join().unwrap();
+
+    // Every update on the full pending log has strictly ascending revision numbers!
+    let mut full = engine.pending_updates_after(0);
+    let close = engine.begin_close();
+    assert_eq!(
+        engine.acknowledge_cancelled_batch(&(1..=16u64).map(task_ref).collect::<Vec<_>>()),
+        16
+    );
+    assert!(close.wait().await.is_clean());
+
+    let mut prev_rev = 0u64;
+    let mut prev_cursor = 0u64;
+    while let Some(event) = full.next().await {
+        match event {
+            Event::Item { cursor, value } => {
+                assert_eq!(cursor, prev_cursor + 1);
+                assert!(
+                    value.revision > prev_rev,
+                    "out-of-order pending revision: {} after {}",
+                    value.revision,
+                    prev_rev
+                );
+                prev_rev = value.revision;
+                prev_cursor = cursor;
+            }
+            Event::Gap { .. } => panic!("unexpected gap with ample log capacity"),
+        }
+    }
+
+    // Every atomic observe_pending() snapshot's stream starts strictly after snapshot.revision & cursor!
+    for (snap, mut stream) in observed {
+        if let Some(Event::Item { cursor, value }) = stream.next().await {
+            assert_eq!(cursor, snap.cursor + 1);
+            assert!(
+                value.revision > snap.revision,
+                "snapshot cursor lagged revision: snap={snap:?}, next={value:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn p1_2_acknowledge_cancelled_requires_cancel_requested_and_serializes_with_complete() {
+    let auth = ClaimAuthority::new();
+    let token = auth.privileged_token();
+
+    // 1) A live uncancelled Claimed task MUST NOT be accepted by acknowledge_cancelled.
+    let engine = build_engine(Some(auth.clone()), 4);
+    engine
+        .dispatch(HostIntent::Enqueue(job(
+            WorkKind::PublicCommand,
+            false,
+            None,
+            1,
+        )))
+        .await
+        .unwrap();
+    let _ = engine.claim(task_ref(1), &token).unwrap();
+    assert_eq!(
+        engine.host_work_status(task_ref(1)),
+        Some(HostWorkStatus::Claimed)
+    );
+    assert!(!engine.acknowledge_cancelled(task_ref(1)));
+    assert_eq!(
+        engine.host_work_status(task_ref(1)),
+        Some(HostWorkStatus::Claimed)
+    );
+    // Task 1 can still complete normally!
+    assert_eq!(
+        engine
+            .complete_and_acknowledge(
+                task_ref(1),
+                HostReply {
+                    code: 1,
+                    on_drop: None,
+                },
+            )
+            .await
+            .unwrap()
+            .disposition,
+        Some(Disposition::Accepted)
+    );
+    assert!(engine.begin_close().wait().await.is_clean());
+
+    // 2) Concurrent race between complete() and acknowledge_cancelled() after begin_close():
+    //    EXACTLY ONE wins; Store and host book never disagree.
+    for _ in 0..24 {
+        let engine = Arc::new(build_engine(Some(auth.clone()), 2));
+        engine
+            .dispatch(HostIntent::Enqueue(job(
+                WorkKind::PublicCommand,
+                false,
+                None,
+                5,
+            )))
+            .await
+            .unwrap();
+        let _ = engine.claim(task_ref(1), &token).unwrap();
+        let close = engine.begin_close();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let e_ack = Arc::clone(&engine);
+        let b_ack = Arc::clone(&barrier);
+        let ack_thread = std::thread::spawn(move || {
+            b_ack.wait();
+            e_ack.acknowledge_cancelled(task_ref(1))
+        });
+
+        let e_comp = Arc::clone(&engine);
+        let b_comp = Arc::clone(&barrier);
+        let comp_task = tokio::spawn(async move {
+            b_comp.wait();
+            e_comp
+                .complete_and_acknowledge(
+                    task_ref(1),
+                    HostReply {
+                        code: 5,
+                        on_drop: None,
+                    },
+                )
+                .await
+                .unwrap()
+        });
+
+        let decision = comp_task.await.unwrap();
+        let acked = ack_thread.join().unwrap();
+        match (acked, decision.disposition) {
+            (true, Some(Disposition::Retired)) => {
+                assert!(engine.snapshot().unwrap().view.is_empty());
+            }
+            (false, Some(Disposition::Accepted)) => {
+                assert_eq!(engine.snapshot().unwrap().view, vec![5]);
+            }
+            other => panic!("Store and Book disagreed on terminal transition: {other:?}"),
+        }
+        assert!(close.wait().await.is_clean());
+    }
+}
+
+#[tokio::test]
+async fn p1_3_concurrent_claim_and_publish_never_drops_reentrant_work_under_book_lock() {
+    let auth = ClaimAuthority::new();
+    let token = auth.privileged_token();
+    let owner: Arc<OnceLock<Weak<Engine<HostFeature>>>> = Arc::default();
+    let drop_calls = Arc::new(AtomicUsize::new(0));
+    let engine = Arc::new(build_engine(Some(auth), 8));
+    owner.set(Arc::downgrade(&engine)).ok().unwrap();
+
+    for round in 1..=8u32 {
+        let weak = Arc::clone(&owner);
+        let drops = Arc::clone(&drop_calls);
+        let task = task_ref(u64::from(round * 2 - 1));
+        let mut first_job = job(WorkKind::PublicCommand, false, None, round);
+        first_job.on_drop = Some(Arc::new(move || {
+            if let Some(eng) = weak.get().and_then(Weak::upgrade) {
+                let _ = eng.disposition(task);
+                let _ = eng.pending_meta();
+                let _ = eng.unacknowledged();
+                drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        engine
+            .dispatch(HostIntent::Enqueue(first_job))
+            .await
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let e_claim = Arc::clone(&engine);
+        let b_claim = Arc::clone(&barrier);
+        let tok = token.clone();
+        let claimer = std::thread::spawn(move || {
+            b_claim.wait();
+            let claimed = e_claim.claim(task, &tok).unwrap();
+            drop(claimed);
+        });
+
+        let e_pub = Arc::clone(&engine);
+        let b_pub = Arc::clone(&barrier);
+        let publisher = tokio::spawn(async move {
+            b_pub.wait();
+            e_pub
+                .dispatch(HostIntent::Enqueue(job(
+                    WorkKind::PublicCommand,
+                    false,
+                    None,
+                    round + 100,
+                )))
+                .await
+                .unwrap();
+        });
+
+        publisher.await.unwrap();
+        claimer.join().unwrap();
+        // Complete both tasks so capacity resets cleanly.
+        engine
+            .complete_and_acknowledge(
+                task,
+                HostReply {
+                    code: round,
+                    on_drop: None,
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .complete_and_acknowledge(
+                task_ref(u64::from(round * 2)),
+                HostReply {
+                    code: round + 100,
+                    on_drop: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(drop_calls.load(Ordering::SeqCst), 8);
+    assert!(engine.begin_close().wait().await.is_clean());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn p1_4_cancelling_close_handle_waiter_does_not_abandon_engine_shutdown() {
+    let auth = ClaimAuthority::new();
+    let token = auth.privileged_token();
+    let engine = build_engine(Some(auth), 2);
+    engine
+        .dispatch(HostIntent::Enqueue(job(
+            WorkKind::PublicCommand,
+            false,
+            None,
+            9,
+        )))
+        .await
+        .unwrap();
+    let _ = engine.claim(task_ref(1), &token).unwrap();
+
+    let mut updates = engine.pending_updates();
+    let close = engine.begin_close();
+    // Poll wait() once to initiate shutdown, then DROP both the wait future and handle!
+    {
+        let mut abandoned = Box::pin(close.wait());
+        assert!(abandoned.as_mut().now_or_never().is_none());
+    }
+    drop(close);
+
+    // Observe the CancelRequested event from begin_close.
+    let _ = updates.next().await.unwrap();
+    // Acknowledge cancellation with NO active CloseHandle::wait() waiter!
+    assert!(engine.acknowledge_cancelled(task_ref(1)));
+    // Consume the CancelledAcknowledged event, then verify the actor closed on its own (EOF)!
+    let ack_ev = updates.next().await.unwrap();
+    assert!(matches!(
+        ack_ev,
+        Event::Item { value, .. } if matches!(
+            value.events.as_slice(),
+            [PendingEvent::Removed { reason: PendingRemoval::CancelledAcknowledged, .. }]
+        )
+    ));
+    assert!(updates.next().await.is_none());
     assert!(engine.begin_close().wait().await.is_clean());
 }

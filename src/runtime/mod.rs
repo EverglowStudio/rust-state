@@ -26,7 +26,7 @@ pub use call_feature::{CallFeature, CallStart, reduce_call};
 pub use clock::{Clock, ManualClock, MonotonicClock, drive_debounce, drive_debounce_with_epoch};
 pub use engine::{
     CloseHandle, CloseReport, Command, Decision, DriverFailure, DriverFault, Engine, EngineBuilder,
-    Inbox, Observation, Publication, Published, Ticket, TryDispatchError,
+    Inbox, Observation, Publication, Published, RedactedPublication, Ticket, TryDispatchError,
 };
 pub use events::{Event, EventLog};
 pub use host::{
