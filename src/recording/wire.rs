@@ -13,7 +13,8 @@
 //! - `payload_crc32` (4 BE)
 
 use super::{
-    Completion, Continuity, FlightError, ReplayLimits, TapeMeta, crc32, decode_cbor, encode_cbor,
+    Completion, Continuity, FlightError, RecordingProfile, ReplayLimits, TapeMeta, crc32,
+    decode_cbor, encode_cbor,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -76,6 +77,189 @@ pub struct WireTape {
 }
 
 impl WireTape {
+    /// Shared mandatory structural, profile-sidecar, contiguity, and allocation-limit
+    /// validation enforced on BOTH `from_bytes` AND typed `ReplaySession::verify*` calls.
+    pub fn validate(&self, limits: &ReplayLimits) -> Result<(), FlightError> {
+        let h = &self.header;
+        if !(1..=3).contains(&h.profile) {
+            return Err(FlightError::InvalidFormat("unknown profile"));
+        }
+        // Reject incompatible sidecars per profile.
+        if h.profile == RecordingProfile::Flight.wire_code()
+            && (!self.witnesses_compressed.is_empty()
+                || h.witnesses_compressed_len != 0
+                || h.witnesses_uncompressed_len != 0
+                || !self.periodic_digests_compressed.is_empty()
+                || h.periodic_digests_compressed_len != 0
+                || h.periodic_digests_uncompressed_len != 0)
+        {
+            return Err(FlightError::InvalidFormat(
+                "Flight tape must not contain witnesses or periodic digests",
+            ));
+        }
+        if h.profile
+            == (RecordingProfile::Diagnostic {
+                digest_every: std::num::NonZeroUsize::new(1).unwrap(),
+            })
+            .wire_code()
+            && (!self.witnesses_compressed.is_empty()
+                || h.witnesses_compressed_len != 0
+                || h.witnesses_uncompressed_len != 0)
+        {
+            return Err(FlightError::InvalidFormat(
+                "Diagnostic tape must not contain strict witnesses",
+            ));
+        }
+        if h.profile == RecordingProfile::QaStrict.wire_code()
+            && (!self.periodic_digests_compressed.is_empty()
+                || h.periodic_digests_compressed_len != 0
+                || h.periodic_digests_uncompressed_len != 0)
+        {
+            return Err(FlightError::InvalidFormat(
+                "QaStrict tape must not contain periodic digests",
+            ));
+        }
+
+        if h.continuity == Continuity::Truncated && h.end_state_hash.is_some() {
+            return Err(FlightError::InvalidFormat(
+                "truncated tape cannot carry end_state_hash",
+            ));
+        }
+        if h.event_count > limits.max_events as u64 {
+            return Err(FlightError::BudgetExceeded("max_events"));
+        }
+
+        if self.checkpoint_compressed.len() != h.checkpoint_compressed_len as usize {
+            return Err(FlightError::InvalidFormat(
+                "checkpoint compressed length mismatch",
+            ));
+        }
+        if self.chunks_compressed.len() != h.chunk_directory.len() {
+            return Err(FlightError::InvalidFormat(
+                "chunk directory length mismatch",
+            ));
+        }
+        if self.witnesses_compressed.len() != h.witnesses_compressed_len as usize {
+            return Err(FlightError::InvalidFormat(
+                "witnesses compressed length mismatch",
+            ));
+        }
+        if self.periodic_digests_compressed.len() != h.periodic_digests_compressed_len as usize {
+            return Err(FlightError::InvalidFormat(
+                "periodic_digests compressed length mismatch",
+            ));
+        }
+        if self.witnesses_compressed.is_empty() && h.witnesses_uncompressed_len != 0 {
+            return Err(FlightError::InvalidFormat(
+                "empty witnesses with nonzero uncompressed len",
+            ));
+        }
+        if self.periodic_digests_compressed.is_empty() && h.periodic_digests_uncompressed_len != 0 {
+            return Err(FlightError::InvalidFormat(
+                "empty periodic_digests with nonzero uncompressed len",
+            ));
+        }
+
+        // Validate single continuous window coordinates and chunk contiguity.
+        if h.event_count == 0 {
+            if !h.chunk_directory.is_empty()
+                || h.first_event_index != h.window_start_event_index
+                || h.last_event_index != h.window_start_event_index
+            {
+                return Err(FlightError::InvalidFormat("inconsistent empty window"));
+            }
+        } else {
+            let expected_first = h
+                .window_start_event_index
+                .checked_add(1)
+                .ok_or(FlightError::IntegerOverflow("first_event_index"))?;
+            let expected_last = h
+                .window_start_event_index
+                .checked_add(h.event_count)
+                .ok_or(FlightError::IntegerOverflow("last_event_index"))?;
+            if h.first_event_index != expected_first || h.last_event_index != expected_last {
+                return Err(FlightError::InvalidFormat("non-contiguous window bounds"));
+            }
+        }
+
+        // Validate anti-zip-bomb uncompressed limits before any decompression.
+        let mut total_uncompressed: usize = 0;
+        let add_uncompressed =
+            |acc: &mut usize, len: u32, limit: usize| -> Result<(), FlightError> {
+                let n = usize::try_from(len)
+                    .map_err(|_| FlightError::BudgetExceeded("uncompressed"))?;
+                if n > limit {
+                    return Err(FlightError::BudgetExceeded("uncompressed_chunk"));
+                }
+                *acc = acc
+                    .checked_add(n)
+                    .ok_or(FlightError::BudgetExceeded("uncompressed_total"))?;
+                if *acc > limits.max_uncompressed_bytes {
+                    return Err(FlightError::BudgetExceeded("uncompressed_total"));
+                }
+                Ok(())
+            };
+
+        add_uncompressed(
+            &mut total_uncompressed,
+            h.checkpoint_uncompressed_len,
+            limits.max_uncompressed_bytes,
+        )?;
+
+        let mut next_event_index = h
+            .window_start_event_index
+            .checked_add(1)
+            .ok_or(FlightError::IntegerOverflow("chunk.first_event_index"))?;
+        let mut counted_events: u64 = 0;
+        for (entry, chunk) in h.chunk_directory.iter().zip(&self.chunks_compressed) {
+            if chunk.len() != entry.compressed_len as usize {
+                return Err(FlightError::InvalidFormat(
+                    "chunk compressed length mismatch",
+                ));
+            }
+            if entry.event_count == 0 {
+                return Err(FlightError::InvalidFormat("empty chunk entry"));
+            }
+            if entry.first_event_index != next_event_index {
+                return Err(FlightError::InvalidFormat("gap in chunk directory"));
+            }
+            let expected_chunk_last = entry
+                .first_event_index
+                .checked_add(entry.event_count - 1)
+                .ok_or(FlightError::IntegerOverflow("chunk.last_event_index"))?;
+            if entry.last_event_index != expected_chunk_last {
+                return Err(FlightError::InvalidFormat("bad chunk event bounds"));
+            }
+            next_event_index = entry
+                .last_event_index
+                .checked_add(1)
+                .ok_or(FlightError::IntegerOverflow("chunk.next_event_index"))?;
+            counted_events = counted_events
+                .checked_add(entry.event_count)
+                .ok_or(FlightError::IntegerOverflow("chunk.event_count"))?;
+            add_uncompressed(
+                &mut total_uncompressed,
+                entry.uncompressed_len,
+                limits.max_chunk_uncompressed_bytes,
+            )?;
+        }
+        if counted_events != h.event_count {
+            return Err(FlightError::InvalidFormat("chunk event_count sum mismatch"));
+        }
+
+        add_uncompressed(
+            &mut total_uncompressed,
+            h.witnesses_uncompressed_len,
+            limits.max_uncompressed_bytes,
+        )?;
+        add_uncompressed(
+            &mut total_uncompressed,
+            h.periodic_digests_uncompressed_len,
+            limits.max_uncompressed_bytes,
+        )?;
+        Ok(())
+    }
+
     /// Serialize directly into the `RST4` binary format without re-compressing cold chunks.
     pub fn to_bytes(&self) -> Result<Vec<u8>, FlightError> {
         if self.header.continuity == Continuity::Truncated && self.header.end_state_hash.is_some() {
@@ -143,8 +327,7 @@ impl WireTape {
     }
 
     /// Parse and validate the `RST4` container envelope strictly before any decompression
-    /// or domain deserialization. Rejects truncated files, bad CRCs, trailing garbage,
-    /// zip-bomb uncompressed bounds, and inconsistent window metadata.
+    /// or domain deserialization.
     pub fn from_bytes(bytes: &[u8], limits: &ReplayLimits) -> Result<Self, FlightError> {
         if bytes.len() > limits.max_import_bytes {
             return Err(FlightError::BudgetExceeded("import_bytes"));
@@ -220,109 +403,6 @@ impl WireTape {
         if header.profile != profile {
             return Err(FlightError::InvalidFormat("header profile mismatch"));
         }
-        if header.continuity == Continuity::Truncated && header.end_state_hash.is_some() {
-            return Err(FlightError::InvalidFormat(
-                "truncated tape cannot carry end_state_hash",
-            ));
-        }
-        if header.event_count > limits.max_events as u64 {
-            return Err(FlightError::BudgetExceeded("max_events"));
-        }
-
-        // Validate single continuous window coordinates and chunk contiguity.
-        if header.event_count == 0 {
-            if !header.chunk_directory.is_empty()
-                || header.first_event_index != header.window_start_event_index
-                || header.last_event_index != header.window_start_event_index
-            {
-                return Err(FlightError::InvalidFormat("inconsistent empty window"));
-            }
-        } else {
-            let expected_first = header
-                .window_start_event_index
-                .checked_add(1)
-                .ok_or(FlightError::IntegerOverflow("first_event_index"))?;
-            let expected_last = header
-                .window_start_event_index
-                .checked_add(header.event_count)
-                .ok_or(FlightError::IntegerOverflow("last_event_index"))?;
-            if header.first_event_index != expected_first
-                || header.last_event_index != expected_last
-            {
-                return Err(FlightError::InvalidFormat("non-contiguous window bounds"));
-            }
-        }
-
-        // Validate anti-zip-bomb uncompressed limits before slicing payload.
-        let mut total_uncompressed: usize = 0;
-        let add_uncompressed =
-            |acc: &mut usize, len: u32, limit: usize| -> Result<(), FlightError> {
-                let n = usize::try_from(len)
-                    .map_err(|_| FlightError::BudgetExceeded("uncompressed"))?;
-                if n > limit {
-                    return Err(FlightError::BudgetExceeded("uncompressed_chunk"));
-                }
-                *acc = acc
-                    .checked_add(n)
-                    .ok_or(FlightError::BudgetExceeded("uncompressed_total"))?;
-                if *acc > limits.max_uncompressed_bytes {
-                    return Err(FlightError::BudgetExceeded("uncompressed_total"));
-                }
-                Ok(())
-            };
-
-        add_uncompressed(
-            &mut total_uncompressed,
-            header.checkpoint_uncompressed_len,
-            limits.max_uncompressed_bytes,
-        )?;
-
-        let mut next_event_index = header
-            .window_start_event_index
-            .checked_add(1)
-            .ok_or(FlightError::IntegerOverflow("chunk.first_event_index"))?;
-        let mut counted_events: u64 = 0;
-        for entry in &header.chunk_directory {
-            if entry.event_count == 0 {
-                return Err(FlightError::InvalidFormat("empty chunk entry"));
-            }
-            if entry.first_event_index != next_event_index {
-                return Err(FlightError::InvalidFormat("gap in chunk directory"));
-            }
-            let expected_chunk_last = entry
-                .first_event_index
-                .checked_add(entry.event_count - 1)
-                .ok_or(FlightError::IntegerOverflow("chunk.last_event_index"))?;
-            if entry.last_event_index != expected_chunk_last {
-                return Err(FlightError::InvalidFormat("bad chunk event bounds"));
-            }
-            next_event_index = entry
-                .last_event_index
-                .checked_add(1)
-                .ok_or(FlightError::IntegerOverflow("chunk.next_event_index"))?;
-            counted_events = counted_events
-                .checked_add(entry.event_count)
-                .ok_or(FlightError::IntegerOverflow("chunk.event_count"))?;
-            add_uncompressed(
-                &mut total_uncompressed,
-                entry.uncompressed_len,
-                limits.max_chunk_uncompressed_bytes,
-            )?;
-        }
-        if counted_events != header.event_count {
-            return Err(FlightError::InvalidFormat("chunk event_count sum mismatch"));
-        }
-
-        add_uncompressed(
-            &mut total_uncompressed,
-            header.witnesses_uncompressed_len,
-            limits.max_uncompressed_bytes,
-        )?;
-        add_uncompressed(
-            &mut total_uncompressed,
-            header.periodic_digests_uncompressed_len,
-            limits.max_uncompressed_bytes,
-        )?;
 
         let payload = &bytes[payload_start..payload_end];
         let mut pos = 0usize;
@@ -351,12 +431,14 @@ impl WireTape {
             return Err(FlightError::InvalidFormat("trailing bytes in payload"));
         }
 
-        Ok(Self {
+        let tape = Self {
             header,
             checkpoint_compressed,
             chunks_compressed,
             witnesses_compressed,
             periodic_digests_compressed,
-        })
+        };
+        tape.validate(limits)?;
+        Ok(tape)
     }
 }

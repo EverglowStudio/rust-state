@@ -1,13 +1,14 @@
 //! Bounded runtime flight recorder (`FlightLog<S>`), metadata-only recorder
-//! (`MetadataFlightLog`), two-phase lock-free export (`FrozenExport`),
-//! embedded `RecordedHub<S>`, and `run_operation_recorded`.
+//! (`MetadataFlightLog`), two-phase lock-free export (`FrozenExport`) with
+//! authorization-generation revocation, embedded `RecordedHub<S>`, and `run_operation_recorded`.
 
 use super::{
     ChunkDirectoryEntry, Completion, Continuity, DispatchMeta, EndReason, FlightConfig,
-    FlightError, FlightRecordable, MetadataEvent, Origin, PeriodicDigest, RecordEnvelope,
-    RecordEventPayload, RecordingPolicy, RecordingProfile, RecordingStats, StepWitness,
-    StrictRecordable, TapeMeta, TimeDeltaOrAbs, WireHeader, WireTape, compress_raw_deflate,
-    encode_cbor, encode_cbor_into, hash_cbor, hash_store_canonical, hash_store_tasks, sha256,
+    FlightError, FlightRecordable, MetadataEvent, OpaqueCorrelation, Origin, PeriodicDigest,
+    RecordEnvelope, RecordEventPayload, RecordingPolicy, RecordingProfile, RecordingStats,
+    StepWitness, StrictRecordable, TapeMeta, TimeDeltaOrAbs, WireHeader, WireTape,
+    compress_raw_deflate, encode_cbor, encode_cbor_bounded, hash_cbor, hash_store_canonical,
+    hash_store_tasks, sha256,
 };
 use crate::{
     Admission, DispatchBatch, Effect, Feature, Hub, Input, Operation, OperationError, Serial, Step,
@@ -75,18 +76,26 @@ struct AnchorEntry {
 type WitnessFn<S> = fn(
     u64,
     &Store<S>,
+    &Input<<S as Feature>::Intent, <S as Feature>::Reply>,
     &Step<<S as Feature>::Work, <S as Feature>::Fact>,
     &<S as Feature>::View,
-    &[<S as Feature>::Metric],
 ) -> Result<StepWitness, FlightError>;
 
+/// Compute layered per-step witnesses purely from the committed transition.
+/// Projects metrics independently of analytics consent so observers never receive
+/// unconsented metrics and default `RecordedHub` matches replay 100%.
 fn compute_step_witness<S: StrictRecordable>(
     event_index: u64,
     store: &Store<S>,
+    input: &Input<S::Intent, S::Reply>,
     step: &Step<S::Work, S::Fact>,
     view: &S::View,
-    metrics: &[S::Metric],
 ) -> Result<StepWitness, FlightError> {
+    let projected_metrics: Vec<S::Metric> = if step.admission == Admission::Applied {
+        store.state().metrics(input, step)
+    } else {
+        Vec::new()
+    };
     Ok(StepWitness {
         event_index,
         store_seq: step.seq,
@@ -96,13 +105,16 @@ fn compute_step_witness<S: StrictRecordable>(
         state_hash: hash_cbor(store.state(), "witness.state")?,
         tasks_hash: hash_store_tasks(store)?,
         view_hash: hash_cbor(view, "witness.view")?,
-        metrics_hash: hash_cbor(&metrics, "witness.metrics")?,
+        metrics_hash: hash_cbor(&projected_metrics, "witness.metrics")?,
     })
 }
 
 /// Owned, lock-free snapshot returned by Phase A (`FlightLog::freeze`).
-/// Assemble into a [`WireTape`] or bytes strictly outside any actor/mutex lock.
+/// Bound to a shared authorization generation so revoking or resetting the recorder
+/// immediately invalidates any in-flight handle before delivery.
 pub struct FrozenExport {
+    auth_generation: Arc<AtomicU64>,
+    captured_generation: u64,
     schema: String,
     meta: TapeMeta,
     profile: u8,
@@ -128,9 +140,18 @@ pub struct FrozenExport {
 }
 
 impl FrozenExport {
-    /// Phase B: compress only the unsealed active tail (if any), compute terminal hash,
-    /// and assemble the immutable [`WireTape`] without re-compressing cold chunks.
+    fn check_authorized(&self) -> Result<(), FlightError> {
+        if self.auth_generation.load(Ordering::Acquire) != self.captured_generation {
+            return Err(FlightError::Revoked);
+        }
+        Ok(())
+    }
+
+    /// Phase B: re-verify authorization generation, compress only the unsealed active tail
+    /// (if any), compute terminal hash, and assemble the immutable [`WireTape`].
     pub fn into_wire_tape(self) -> Result<WireTape, FlightError> {
+        self.check_authorized()?;
+
         let mut directory = Vec::with_capacity(self.sealed_chunks.len() + 1);
         let mut chunks_compressed = Vec::with_capacity(self.sealed_chunks.len() + 1);
         let mut total_uncompressed: u64 = u64::from(self.checkpoint.uncompressed_len);
@@ -187,6 +208,11 @@ impl FrozenExport {
             self.end_store_raw.as_deref().map(sha256)
         };
 
+        // Re-check authorization right before returning the assembled tape.
+        if self.auth_generation.load(Ordering::Acquire) != self.captured_generation {
+            return Err(FlightError::Revoked);
+        }
+
         let header = WireHeader {
             schema: self.schema,
             meta: self.meta,
@@ -232,6 +258,8 @@ pub struct FlightLog<S: Feature> {
     profile: RecordingProfile,
     config: FlightConfig,
     session_instance_id: u64,
+    auth_generation: Arc<AtomicU64>,
+    revoked: bool,
     start_checkpoint: CompressedBlock,
     start_time_ms: u64,
     window_start_event_index: u64,
@@ -252,6 +280,7 @@ pub struct FlightLog<S: Feature> {
     local_global_seq: u64,
     dropped_frames: u64,
     resident_bytes: usize,
+    retained_uncompressed_bytes: usize,
     marker: PhantomData<fn() -> S>,
 }
 
@@ -330,13 +359,18 @@ impl<S: FlightRecordable> FlightLog<S> {
         verify_checkpoint(store).map_err(|d| FlightError::CheckpointInvalid(d.path))?;
         let start_checkpoint = CompressedBlock::from_store(store, config.compression_level)?;
         let initial_bytes = start_checkpoint.compressed.len();
-        if initial_bytes > config.max_session_bytes {
+        let initial_uncompressed = start_checkpoint.uncompressed_len as usize;
+        if initial_bytes > config.max_session_bytes
+            || initial_uncompressed > config.max_retained_uncompressed_bytes
+        {
             return Err(FlightError::BudgetExceeded("start_checkpoint"));
         }
         Ok(Self {
             profile,
             config,
             session_instance_id,
+            auth_generation: Arc::new(AtomicU64::new(1)),
+            revoked: false,
             start_checkpoint,
             start_time_ms: store.time_ms(),
             window_start_event_index: 0,
@@ -357,6 +391,7 @@ impl<S: FlightRecordable> FlightLog<S> {
             local_global_seq: 0,
             dropped_frames: 0,
             resident_bytes: initial_bytes,
+            retained_uncompressed_bytes: initial_uncompressed,
             marker: PhantomData,
         })
     }
@@ -369,6 +404,10 @@ impl<S: FlightRecordable> FlightLog<S> {
         self.session_instance_id
     }
 
+    pub fn is_revoked(&self) -> bool {
+        self.revoked
+    }
+
     pub fn last_event_index(&self) -> u64 {
         self.last_event_index
     }
@@ -379,7 +418,11 @@ impl<S: FlightRecordable> FlightLog<S> {
             .saturating_sub(self.window_start_event_index);
         RecordingStats {
             session_instance_id: self.session_instance_id,
-            policy: RecordingPolicy::Replayable,
+            policy: if self.revoked {
+                RecordingPolicy::Disabled
+            } else {
+                RecordingPolicy::Replayable
+            },
             total_events: self.last_event_index,
             retained_events,
             evicted_prefix_events: self.evicted_prefix_events,
@@ -401,7 +444,7 @@ impl<S: FlightRecordable> FlightLog<S> {
         }
     }
 
-    fn recompute_resident_bytes(&mut self) {
+    fn recompute_accounting(&mut self) {
         let chunks_bytes: usize = self.chunks.iter().map(SealedChunk::resident_bytes).sum();
         let anchors_bytes: usize = self
             .anchors
@@ -412,10 +455,32 @@ impl<S: FlightRecordable> FlightLog<S> {
         let digests_bytes = self.periodic_digests.len() * std::mem::size_of::<PeriodicDigest>();
         self.resident_bytes = self.start_checkpoint.compressed.len()
             + chunks_bytes
-            + self.active_raw.len()
+            + self.active_raw.capacity()
             + anchors_bytes
             + witnesses_bytes
             + digests_bytes;
+
+        let chunks_uncompressed: usize = self
+            .chunks
+            .iter()
+            .map(|c| c.block.uncompressed_len as usize)
+            .sum();
+        self.retained_uncompressed_bytes = (self.start_checkpoint.uncompressed_len as usize)
+            .saturating_add(chunks_uncompressed)
+            .saturating_add(self.active_raw.len())
+            .saturating_add(witnesses_bytes)
+            .saturating_add(digests_bytes);
+    }
+
+    fn retained_events(&self) -> u64 {
+        self.last_event_index
+            .saturating_sub(self.window_start_event_index)
+    }
+
+    fn over_limits(&self) -> bool {
+        self.resident_bytes > self.config.max_session_bytes
+            || self.retained_uncompressed_bytes > self.config.max_retained_uncompressed_bytes
+            || self.retained_events() > self.config.max_retained_events as u64
     }
 
     fn seal_active_page(&mut self, store: &Store<S>) -> Result<(), FlightError> {
@@ -432,16 +497,17 @@ impl<S: FlightRecordable> FlightLog<S> {
             end_checkpoint,
         });
         self.active_raw.clear();
+        self.active_raw.shrink_to(self.config.page_bytes);
         self.active_first_event_index = 0;
         self.active_last_event_index = 0;
         self.active_event_count = 0;
-        self.recompute_resident_bytes();
+        self.recompute_accounting();
         self.enforce_budget();
         Ok(())
     }
 
     fn enforce_budget(&mut self) {
-        while self.resident_bytes > self.config.max_session_bytes && !self.chunks.is_empty() {
+        while self.over_limits() && !self.chunks.is_empty() {
             let Some(oldest) = self.chunks.pop_front() else {
                 break;
             };
@@ -459,7 +525,29 @@ impl<S: FlightRecordable> FlightLog<S> {
             self.witnesses.retain(|w| w.event_index > cutoff);
             self.periodic_digests.retain(|d| d.event_index > cutoff);
             self.anchors.retain(|_, a| a.event_index > cutoff);
-            self.recompute_resident_bytes();
+            self.recompute_accounting();
+        }
+        // Evict anchors independently if resident bytes still exceed budget.
+        while self.resident_bytes > self.config.max_session_bytes && !self.anchors.is_empty() {
+            if let Some(oldest_key) = self.anchors.keys().next().copied() {
+                self.anchors.remove(&oldest_key);
+                self.recompute_accounting();
+            }
+        }
+        // If even the promoted start checkpoint alone exceeds budget, suspend recording
+        // rather than retaining an over-budget checkpoint indefinitely.
+        if self.start_checkpoint.compressed.len() > self.config.max_session_bytes
+            || (self.start_checkpoint.uncompressed_len as usize)
+                > self.config.max_retained_uncompressed_bytes
+        {
+            self.chunks.clear();
+            self.active_raw = Vec::new();
+            self.active_event_count = 0;
+            self.witnesses.clear();
+            self.periodic_digests.clear();
+            self.anchors.clear();
+            self.continuity = Continuity::Truncated;
+            self.recompute_accounting();
         }
     }
 
@@ -470,9 +558,7 @@ impl<S: FlightRecordable> FlightLog<S> {
         meta: &DispatchMeta,
         payload: RecordEventPayload<S::Intent, S::Reply>,
     ) -> Option<u64> {
-        // Once truncated by an encoding/frame failure, never fabricate a continuous
-        // window across the damaged gap.
-        if self.continuity == Continuity::Truncated {
+        if self.revoked || self.continuity == Continuity::Truncated {
             self.dropped_frames = self.dropped_frames.saturating_add(1);
             return None;
         }
@@ -488,7 +574,7 @@ impl<S: FlightRecordable> FlightLog<S> {
             global_event_seq,
             observed_ms,
             origin: meta.origin,
-            action_name: meta.action_name.clone(),
+            action_name: meta.action_name.map(str::to_owned),
             correlation_id: meta.correlation_id.clone(),
             parent_event: meta.parent_event,
             payload,
@@ -496,19 +582,24 @@ impl<S: FlightRecordable> FlightLog<S> {
 
         let prev_len = self.active_raw.len();
         self.active_raw.extend_from_slice(&0u32.to_be_bytes());
-        if encode_cbor_into(&envelope, &mut self.active_raw, "record.envelope").is_err() {
-            self.active_raw.truncate(prev_len);
-            self.continuity = Continuity::Truncated;
-            self.dropped_frames = self.dropped_frames.saturating_add(1);
-            return None;
-        }
-        let frame_len = self.active_raw.len() - prev_len - 4;
-        if frame_len > self.config.max_frame_bytes || u32::try_from(frame_len).is_err() {
-            self.active_raw.truncate(prev_len);
-            self.continuity = Continuity::Truncated;
-            self.dropped_frames = self.dropped_frames.saturating_add(1);
-            return None;
-        }
+        let frame_limit = self.config.max_frame_bytes.min(u32::MAX as usize);
+        let frame_len = match encode_cbor_bounded(
+            &envelope,
+            &mut self.active_raw,
+            frame_limit,
+            "record.envelope",
+        ) {
+            Ok(len) => len,
+            Err(_) => {
+                self.active_raw.truncate(prev_len);
+                self.active_raw
+                    .shrink_to(self.config.page_bytes.max(prev_len));
+                self.continuity = Continuity::Truncated;
+                self.dropped_frames = self.dropped_frames.saturating_add(1);
+                self.recompute_accounting();
+                return None;
+            }
+        };
         let len_bytes = (frame_len as u32).to_be_bytes();
         self.active_raw[prev_len..prev_len + 4].copy_from_slice(&len_bytes);
 
@@ -518,7 +609,7 @@ impl<S: FlightRecordable> FlightLog<S> {
         self.active_last_event_index = event_index;
         self.active_event_count += 1;
         self.last_event_index = event_index;
-        self.recompute_resident_bytes();
+        self.recompute_accounting();
 
         if let RecordingProfile::Diagnostic { digest_every } = self.profile {
             if (event_index as usize) % digest_every.get() == 0 {
@@ -532,8 +623,7 @@ impl<S: FlightRecordable> FlightLog<S> {
             }
         }
 
-        if (self.active_raw.len() >= self.config.page_bytes
-            || self.resident_bytes > self.config.max_session_bytes)
+        if (self.active_raw.len() >= self.config.page_bytes || self.over_limits())
             && self.seal_active_page(store).is_err()
         {
             self.continuity = Continuity::Truncated;
@@ -554,18 +644,16 @@ impl<S: FlightRecordable> FlightLog<S> {
         input: &Input<S::Intent, S::Reply>,
         step: &Step<S::Work, S::Fact>,
         view: &S::View,
-        metrics: &[S::Metric],
         meta: &DispatchMeta,
     ) -> Option<u64> {
         let time_delta = TimeDeltaOrAbs::encode(pre_step_store_time_ms, input_time_ms);
-        // Encode directly from borrowed input using a zero-clone mirror to avoid requiring Clone.
         let event_index =
             self.append_borrowed_input(store, observed_ms, meta, time_delta, input)?;
         if let Some(witness_fn) = self.witness_fn {
-            match witness_fn(event_index, store, step, view, metrics) {
+            match witness_fn(event_index, store, input, step, view) {
                 Ok(witness) => {
                     self.witnesses.push(witness);
-                    self.recompute_resident_bytes();
+                    self.recompute_accounting();
                     self.enforce_budget();
                 }
                 Err(_) => {
@@ -576,8 +664,8 @@ impl<S: FlightRecordable> FlightLog<S> {
         Some(event_index)
     }
 
-    /// Borrowed zero-clone encoding path so `FlightLog::record_input` works even when
-    /// `S::Intent` and `S::Reply` do not implement `Clone`.
+    /// Borrowed zero-clone bounded encoding path so `FlightLog::record_input` works even when
+    /// `S::Intent` and `S::Reply` do not implement `Clone`, and never allocates past `max_frame_bytes`.
     fn append_borrowed_input(
         &mut self,
         store: &Store<S>,
@@ -601,15 +689,15 @@ impl<S: FlightRecordable> FlightLog<S> {
             observed_ms: u64,
             origin: Origin,
             #[serde(skip_serializing_if = "Option::is_none")]
-            action_name: &'a Option<String>,
+            action_name: Option<&'static str>,
             #[serde(skip_serializing_if = "Option::is_none")]
-            correlation_id: &'a Option<String>,
+            correlation_id: &'a Option<OpaqueCorrelation>,
             #[serde(skip_serializing_if = "Option::is_none")]
             parent_event: &'a Option<super::EventRef>,
             payload: BorrowedPayload<'a, I, R>,
         }
 
-        if self.continuity == Continuity::Truncated {
+        if self.revoked || self.continuity == Continuity::Truncated {
             self.dropped_frames = self.dropped_frames.saturating_add(1);
             return None;
         }
@@ -625,7 +713,7 @@ impl<S: FlightRecordable> FlightLog<S> {
             global_event_seq,
             observed_ms,
             origin: meta.origin,
-            action_name: &meta.action_name,
+            action_name: meta.action_name,
             correlation_id: &meta.correlation_id,
             parent_event: &meta.parent_event,
             payload: BorrowedPayload::Input { time_ms, input },
@@ -633,19 +721,24 @@ impl<S: FlightRecordable> FlightLog<S> {
 
         let prev_len = self.active_raw.len();
         self.active_raw.extend_from_slice(&0u32.to_be_bytes());
-        if encode_cbor_into(&envelope, &mut self.active_raw, "record.envelope").is_err() {
-            self.active_raw.truncate(prev_len);
-            self.continuity = Continuity::Truncated;
-            self.dropped_frames = self.dropped_frames.saturating_add(1);
-            return None;
-        }
-        let frame_len = self.active_raw.len() - prev_len - 4;
-        if frame_len > self.config.max_frame_bytes || u32::try_from(frame_len).is_err() {
-            self.active_raw.truncate(prev_len);
-            self.continuity = Continuity::Truncated;
-            self.dropped_frames = self.dropped_frames.saturating_add(1);
-            return None;
-        }
+        let frame_limit = self.config.max_frame_bytes.min(u32::MAX as usize);
+        let frame_len = match encode_cbor_bounded(
+            &envelope,
+            &mut self.active_raw,
+            frame_limit,
+            "record.envelope",
+        ) {
+            Ok(len) => len,
+            Err(_) => {
+                self.active_raw.truncate(prev_len);
+                self.active_raw
+                    .shrink_to(self.config.page_bytes.max(prev_len));
+                self.continuity = Continuity::Truncated;
+                self.dropped_frames = self.dropped_frames.saturating_add(1);
+                self.recompute_accounting();
+                return None;
+            }
+        };
         let len_bytes = (frame_len as u32).to_be_bytes();
         self.active_raw[prev_len..prev_len + 4].copy_from_slice(&len_bytes);
 
@@ -655,7 +748,7 @@ impl<S: FlightRecordable> FlightLog<S> {
         self.active_last_event_index = event_index;
         self.active_event_count += 1;
         self.last_event_index = event_index;
-        self.recompute_resident_bytes();
+        self.recompute_accounting();
 
         if let RecordingProfile::Diagnostic { digest_every } = self.profile {
             if (event_index as usize) % digest_every.get() == 0 {
@@ -669,8 +762,7 @@ impl<S: FlightRecordable> FlightLog<S> {
             }
         }
 
-        if (self.active_raw.len() >= self.config.page_bytes
-            || self.resident_bytes > self.config.max_session_bytes)
+        if (self.active_raw.len() >= self.config.page_bytes || self.over_limits())
             && self.seal_active_page(store).is_err()
         {
             self.continuity = Continuity::Truncated;
@@ -720,22 +812,70 @@ impl<S: FlightRecordable> FlightLog<S> {
         )
     }
 
-    /// Register a lightweight checkpoint anchor at the current `event_index`.
-    /// Seals the active page so anchored exports reuse cold chunks directly with zero
-    /// decompression or re-compression.
+    /// Register a lightweight checkpoint anchor at the current `event_index`, enforcing
+    /// both `max_anchors` and `max_session_bytes` admission.
     pub fn mark_checkpoint(&mut self, store: &Store<S>) -> Result<u64, FlightError> {
+        if self.revoked {
+            return Err(FlightError::Revoked);
+        }
+        if self.config.max_anchors == 0 {
+            return Err(FlightError::BudgetExceeded("anchors_disabled"));
+        }
         self.seal_active_page(store)?;
         let checkpoint = CompressedBlock::from_store(store, self.config.compression_level)?;
+        let cp_len = checkpoint.compressed.len();
+        if cp_len > self.config.max_session_bytes
+            || (checkpoint.uncompressed_len as usize) > self.config.max_retained_uncompressed_bytes
+        {
+            return Err(FlightError::BudgetExceeded("anchor_checkpoint"));
+        }
+        while self.anchors.len() >= self.config.max_anchors {
+            let Some(oldest_key) = self.anchors.keys().next().copied() else {
+                break;
+            };
+            self.anchors.remove(&oldest_key);
+        }
+        self.recompute_accounting();
+        // Evict oldest chunks then oldest anchors until new anchor fits within session budget.
+        while self.resident_bytes.saturating_add(cp_len) > self.config.max_session_bytes
+            && !self.chunks.is_empty()
+        {
+            let Some(oldest) = self.chunks.pop_front() else {
+                break;
+            };
+            self.start_checkpoint = oldest.end_checkpoint;
+            self.window_start_event_index = oldest.last_event_index;
+            self.evicted_prefix_events = self
+                .evicted_prefix_events
+                .saturating_add(oldest.event_count);
+            if self.continuity != Continuity::Truncated {
+                self.continuity = Continuity::PrefixEvicted {
+                    evicted_events: self.evicted_prefix_events,
+                };
+            }
+            let cutoff = self.window_start_event_index;
+            self.witnesses.retain(|w| w.event_index > cutoff);
+            self.periodic_digests.retain(|d| d.event_index > cutoff);
+            self.anchors.retain(|_, a| a.event_index > cutoff);
+            self.recompute_accounting();
+        }
+        while self.resident_bytes.saturating_add(cp_len) > self.config.max_session_bytes
+            && !self.anchors.is_empty()
+        {
+            if let Some(oldest_key) = self.anchors.keys().next().copied() {
+                self.anchors.remove(&oldest_key);
+                self.recompute_accounting();
+            }
+        }
+        if self.resident_bytes.saturating_add(cp_len) > self.config.max_session_bytes {
+            return Err(FlightError::BudgetExceeded("anchor_budget"));
+        }
+
         self.next_anchor_id = self
             .next_anchor_id
             .checked_add(1)
             .ok_or(FlightError::IntegerOverflow("anchor_id"))?;
         let anchor_id = self.next_anchor_id;
-        if self.config.max_anchors > 0 && self.anchors.len() >= self.config.max_anchors {
-            if let Some(oldest_key) = self.anchors.keys().next().copied() {
-                self.anchors.remove(&oldest_key);
-            }
-        }
         self.anchors.insert(
             anchor_id,
             AnchorEntry {
@@ -744,31 +884,73 @@ impl<S: FlightRecordable> FlightLog<S> {
                 checkpoint,
             },
         );
-        self.recompute_resident_bytes();
-        self.enforce_budget();
+        self.recompute_accounting();
         Ok(anchor_id)
     }
 
-    /// Reset all buffered recording data immediately (e.g. on logout, account switch, or revocation)
-    /// and establish a fresh clean checkpoint at `store`.
-    pub fn clear(&mut self, store: &Store<S>) -> Result<(), FlightError> {
-        verify_checkpoint(store).map_err(|d| FlightError::CheckpointInvalid(d.path))?;
-        let checkpoint = CompressedBlock::from_store(store, self.config.compression_level)?;
-        self.start_checkpoint = checkpoint;
-        self.start_time_ms = store.time_ms();
-        self.window_start_event_index = self.last_event_index;
-        self.evicted_prefix_events = 0;
-        self.continuity = Continuity::Complete;
-        self.ended_reason = None;
+    /// Infallibly revoke recording authorization (e.g. logout, account switch, consent withdrawal):
+    /// 1. Bumps `auth_generation` so ALL previously frozen [`FrozenExport`] handles fail with [`FlightError::Revoked`].
+    /// 2. Permanently disables further recording on this `FlightLog`.
+    /// 3. Immediately drops all buffered chunks, checkpoints, anchors, witnesses, and active bytes
+    ///    without performing any fallible serialization.
+    pub fn revoke(&mut self) {
+        self.auth_generation.fetch_add(1, Ordering::AcqRel);
+        self.revoked = true;
+        self.start_checkpoint = CompressedBlock {
+            compressed: Arc::from([] as [u8; 0]),
+            uncompressed_len: 0,
+        };
         self.chunks.clear();
-        self.active_raw.clear();
+        self.active_raw = Vec::new();
         self.active_first_event_index = 0;
         self.active_last_event_index = 0;
         self.active_event_count = 0;
         self.witnesses.clear();
         self.periodic_digests.clear();
         self.anchors.clear();
-        self.recompute_resident_bytes();
+        self.continuity = Continuity::Truncated;
+        self.ended_reason = Some(EndReason::Revoked);
+        self.recompute_accounting();
+    }
+
+    /// Reset all buffered recording data immediately and establish a fresh checkpoint at `store`.
+    /// Bumps `auth_generation` and drops ALL old buffers BEFORE attempting fallible serialization
+    /// so previous data can never survive a failure.
+    pub fn clear(&mut self, store: &Store<S>) -> Result<(), FlightError> {
+        if self.revoked {
+            return Err(FlightError::Revoked);
+        }
+        // Invalidate prior exports and wipe all old buffers FIRST before any fallible work!
+        self.auth_generation.fetch_add(1, Ordering::AcqRel);
+        self.chunks.clear();
+        self.active_raw = Vec::new();
+        self.active_first_event_index = 0;
+        self.active_last_event_index = 0;
+        self.active_event_count = 0;
+        self.witnesses.clear();
+        self.periodic_digests.clear();
+        self.anchors.clear();
+        self.start_checkpoint = CompressedBlock {
+            compressed: Arc::from([] as [u8; 0]),
+            uncompressed_len: 0,
+        };
+        self.evicted_prefix_events = 0;
+        self.window_start_event_index = self.last_event_index;
+        self.ended_reason = None;
+        self.recompute_accounting();
+
+        verify_checkpoint(store).map_err(|d| FlightError::CheckpointInvalid(d.path))?;
+        let checkpoint = CompressedBlock::from_store(store, self.config.compression_level)?;
+        if checkpoint.compressed.len() > self.config.max_session_bytes
+            || (checkpoint.uncompressed_len as usize) > self.config.max_retained_uncompressed_bytes
+        {
+            self.continuity = Continuity::Truncated;
+            return Err(FlightError::BudgetExceeded("start_checkpoint"));
+        }
+        self.start_checkpoint = checkpoint;
+        self.start_time_ms = store.time_ms();
+        self.continuity = Continuity::Complete;
+        self.recompute_accounting();
         Ok(())
     }
 
@@ -794,6 +976,10 @@ impl<S: FlightRecordable> FlightLog<S> {
         anchor_id: Option<u64>,
         meta: TapeMeta,
     ) -> Result<FrozenExport, FlightError> {
+        if self.revoked {
+            return Err(FlightError::Revoked);
+        }
+        let captured_generation = self.auth_generation.load(Ordering::Acquire);
         let (window_start, start_time_ms, checkpoint, evicted_prefix, continuity) =
             if let Some(id) = anchor_id {
                 match self.anchors.get(&id) {
@@ -885,6 +1071,8 @@ impl<S: FlightRecordable> FlightLog<S> {
         };
 
         Ok(FrozenExport {
+            auth_generation: Arc::clone(&self.auth_generation),
+            captured_generation,
             schema: S::SCHEMA.to_owned(),
             meta,
             profile: self.profile.wire_code(),
@@ -922,9 +1110,11 @@ impl<S: FlightRecordable> FlightLog<S> {
 }
 
 /// Metadata-only ring buffer for [`RecordingPolicy::MetadataOnly`] (safe for R3 sensitive sessions).
+/// Only accepts compile-time static action names and validated [`OpaqueCorrelation`] identifiers.
 pub struct MetadataFlightLog {
     session_instance_id: u64,
     max_events: usize,
+    revoked: bool,
     global_sequence: Option<Arc<AtomicU64>>,
     local_global_seq: u64,
     last_event_index: u64,
@@ -938,6 +1128,7 @@ impl MetadataFlightLog {
         Self {
             session_instance_id,
             max_events,
+            revoked: false,
             global_sequence: config.global_sequence.clone(),
             local_global_seq: 0,
             last_event_index: 0,
@@ -965,6 +1156,9 @@ impl MetadataFlightLog {
         metrics_len: usize,
         meta: &DispatchMeta,
     ) -> u64 {
+        if self.revoked {
+            return self.last_event_index;
+        }
         let mut runs = 0usize;
         let mut cancels = 0usize;
         let mut notifications = 0usize;
@@ -975,14 +1169,19 @@ impl MetadataFlightLog {
                 Effect::Notify { .. } => notifications += 1,
             }
         }
+        let safe_corr = meta
+            .correlation_id
+            .as_ref()
+            .filter(|c| OpaqueCorrelation::is_valid(c.as_str()))
+            .cloned();
         self.push_event(MetadataEvent {
             event_index: 0,
             store_seq: step.seq,
             global_event_seq: 0,
             observed_ms,
             origin: meta.origin,
-            action_name: meta.action_name.clone(),
-            correlation_id: meta.correlation_id.clone(),
+            action_name: meta.action_name,
+            correlation_id: safe_corr,
             parent_event: meta.parent_event,
             input_kind: match input {
                 Input::Send(_) => "send",
@@ -1005,13 +1204,16 @@ impl MetadataFlightLog {
         observed_ms: u64,
         kind: &'static str,
     ) -> u64 {
+        if self.revoked {
+            return self.last_event_index;
+        }
         self.push_event(MetadataEvent {
             event_index: 0,
             store_seq: store.sequence(),
             global_event_seq: 0,
             observed_ms,
             origin: Origin::Lifecycle,
-            action_name: Some(kind.to_owned()),
+            action_name: Some(kind),
             correlation_id: None,
             parent_event: None,
             input_kind: kind,
@@ -1039,6 +1241,9 @@ impl MetadataFlightLog {
     }
 
     pub fn snapshot(&self) -> Vec<MetadataEvent> {
+        if self.revoked {
+            return Vec::new();
+        }
         self.events.iter().cloned().collect()
     }
 
@@ -1047,10 +1252,20 @@ impl MetadataFlightLog {
         self.evicted_prefix_events = 0;
     }
 
+    pub fn revoke(&mut self) {
+        self.revoked = true;
+        self.events.clear();
+        self.evicted_prefix_events = 0;
+    }
+
     pub fn stats(&self) -> RecordingStats {
         RecordingStats {
             session_instance_id: self.session_instance_id,
-            policy: RecordingPolicy::MetadataOnly,
+            policy: if self.revoked {
+                RecordingPolicy::Disabled
+            } else {
+                RecordingPolicy::MetadataOnly
+            },
             total_events: self.last_event_index,
             retained_events: self.events.len() as u64,
             evicted_prefix_events: self.evicted_prefix_events,
@@ -1153,7 +1368,14 @@ impl<S: FlightRecordable<View: Clone + PartialEq>> RecordedHub<S> {
     }
 
     pub fn disable_recording(&mut self) {
+        if let Some(flight) = &mut self.flight {
+            flight.revoke();
+        }
         self.flight = None;
+    }
+
+    pub fn revoke_recording(&mut self) {
+        self.disable_recording();
     }
 
     pub fn recording_stats(&self) -> Option<RecordingStats> {
@@ -1211,7 +1433,6 @@ impl<S: FlightRecordable<View: Clone + PartialEq>> RecordedHub<S> {
                 &batch.input,
                 &batch.step,
                 &batch.view,
-                &batch.metrics,
                 meta,
             )
         } else {
@@ -1225,15 +1446,12 @@ impl<S: FlightRecordable<View: Clone + PartialEq>> RecordedHub<S> {
         flight.record_session_ended(self.hub.store(), reason, observed_ms)
     }
 
-    /// Retire a single active task directly (mirroring host-side cancellation retirement)
-    /// and record `RecordEventPayload::TaskRetired`.
     pub fn retire_task(&mut self, id: TaskId, observed_ms: u64) -> Option<u64> {
         self.hub.retire_task_for_recording(id);
         let flight = self.flight.as_mut()?;
         flight.record_task_retired(self.hub.store(), id, observed_ms)
     }
 
-    /// Retire all active tasks directly and record `RecordEventPayload::TasksRetired`.
     pub fn retire_tasks(&mut self, observed_ms: u64) -> Option<u64> {
         self.hub.retire_tasks_for_recording();
         let flight = self.flight.as_mut()?;
@@ -1242,7 +1460,7 @@ impl<S: FlightRecordable<View: Clone + PartialEq>> RecordedHub<S> {
 }
 
 /// Drop-safe archival sink for [`run_operation_recorded`]. Archives the recorded tape
-/// on normal completion, error abort, OR early Future drop/cancellation.
+/// (or initialization error) on normal completion, error abort, OR early Future cancellation.
 pub struct OperationRecorderSink<O: Operation> {
     archive: Arc<std::sync::Mutex<Vec<Result<WireTape, FlightError>>>>,
     meta: TapeMeta,
@@ -1271,15 +1489,20 @@ impl<O: Operation> OperationRecorderSink<O> {
         config: FlightConfig,
         session_instance_id: u64,
         meta: TapeMeta,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, FlightError> {
+        if matches!(profile, RecordingProfile::QaStrict) {
+            return Err(FlightError::PolicyRejected(
+                "OperationRecorderSink supports Flight and Diagnostic profiles only",
+            ));
+        }
+        Ok(Self {
             archive: Arc::new(std::sync::Mutex::new(Vec::new())),
             meta,
             config,
             profile,
             session_instance_id,
             marker: PhantomData,
-        }
+        })
     }
 
     pub fn drain(&self) -> Vec<Result<WireTape, FlightError>> {
@@ -1326,7 +1549,7 @@ where
 }
 
 /// Execute a planned serial [`Operation`] while recording every step into `sink`.
-/// Guarantees archival on completion, error abort, and future cancellation/drop.
+/// Guarantees archival (including initialization errors) on completion, abort, or drop.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_operation_recorded<O, E, D, Pl, Fut, P>(
     operation: O,
@@ -1349,13 +1572,21 @@ where
     Fut: Future<Output = Result<(D, O::Reply), E>>,
 {
     let hub = Hub::new(Serial::new(operation));
-    let flight = FlightLog::new(
+    let flight = match FlightLog::new(
         hub.store(),
         sink.profile,
         sink.config.clone(),
         sink.session_instance_id,
-    )
-    .ok();
+    ) {
+        Ok(log) => Some(log),
+        Err(err) => {
+            sink.archive
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Err(err));
+            None
+        }
+    };
     let mut state_guard = OpArchiveGuard {
         hub: Some(hub),
         flight,
@@ -1393,7 +1624,6 @@ where
                     &batch.input,
                     &batch.step,
                     &batch.view,
-                    &batch.metrics,
                     &step_meta,
                 );
             }
@@ -1472,7 +1702,6 @@ type RecordInputFn<S> = fn(
     &Input<<S as Feature>::Intent, <S as Feature>::Reply>,
     &Step<<S as Feature>::Work, <S as Feature>::Fact>,
     &<S as Feature>::View,
-    &[<S as Feature>::Metric],
     &DispatchMeta,
 ) -> Option<u64>;
 
@@ -1483,7 +1712,6 @@ type FreezeFn<S> =
 #[cfg(feature = "runtime-recording")]
 pub(crate) struct ReplayableCapture<S: Feature> {
     log: FlightLog<S>,
-    needs_metrics: bool,
     record_input_fn: RecordInputFn<S>,
     record_task_retired_fn: fn(&mut FlightLog<S>, &Store<S>, TaskId, u64) -> Option<u64>,
     record_tasks_retired_fn: fn(&mut FlightLog<S>, &Store<S>, u64) -> Option<u64>,
@@ -1491,6 +1719,7 @@ pub(crate) struct ReplayableCapture<S: Feature> {
     mark_checkpoint_fn: fn(&mut FlightLog<S>, &Store<S>) -> Result<u64, FlightError>,
     freeze_fn: FreezeFn<S>,
     clear_fn: fn(&mut FlightLog<S>, &Store<S>) -> Result<(), FlightError>,
+    revoke_fn: fn(&mut FlightLog<S>),
     stats_fn: fn(&FlightLog<S>) -> RecordingStats,
 }
 
@@ -1506,7 +1735,7 @@ impl<S: Feature> FlightCapture<S> {
         S: FlightRecordable,
     {
         let log = FlightLog::new(store, profile, config, session_instance_id)?;
-        Ok(Self::from_log(log, false))
+        Ok(Self::from_log(log))
     }
 
     pub(crate) fn new_strict(
@@ -1518,16 +1747,15 @@ impl<S: Feature> FlightCapture<S> {
         S: StrictRecordable,
     {
         let log = FlightLog::new_strict(store, config, session_instance_id)?;
-        Ok(Self::from_log(log, true))
+        Ok(Self::from_log(log))
     }
 
-    fn from_log(log: FlightLog<S>, needs_metrics: bool) -> Self
+    fn from_log(log: FlightLog<S>) -> Self
     where
         S: FlightRecordable,
     {
         Self::Replayable(Box::new(ReplayableCapture {
             log,
-            needs_metrics,
             record_input_fn: FlightLog::<S>::record_input,
             record_task_retired_fn: FlightLog::<S>::record_task_retired,
             record_tasks_retired_fn: FlightLog::<S>::record_tasks_retired,
@@ -1535,6 +1763,7 @@ impl<S: Feature> FlightCapture<S> {
             mark_checkpoint_fn: FlightLog::<S>::mark_checkpoint,
             freeze_fn: FlightLog::<S>::freeze,
             clear_fn: FlightLog::<S>::clear,
+            revoke_fn: FlightLog::<S>::revoke,
             stats_fn: FlightLog::<S>::stats,
         }))
     }
@@ -1547,13 +1776,6 @@ impl<S: Feature> FlightCapture<S> {
         matches!(self, Self::Replayable(_))
     }
 
-    pub(crate) fn needs_metrics(&self) -> bool {
-        match self {
-            Self::Replayable(cap) => cap.needs_metrics,
-            Self::MetadataOnly(_) => false,
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_input(
         &mut self,
@@ -1564,7 +1786,7 @@ impl<S: Feature> FlightCapture<S> {
         input: &Input<S::Intent, S::Reply>,
         step: &Step<S::Work, S::Fact>,
         view: &S::View,
-        metrics: &[S::Metric],
+        metrics_len: usize,
         meta: &DispatchMeta,
     ) {
         match self {
@@ -1578,12 +1800,11 @@ impl<S: Feature> FlightCapture<S> {
                     input,
                     step,
                     view,
-                    metrics,
                     meta,
                 );
             }
             Self::MetadataOnly(log) => {
-                let _ = log.record_step(store, observed_ms, input, step, metrics.len(), meta);
+                let _ = log.record_step(store, observed_ms, input, step, metrics_len, meta);
             }
         }
     }
@@ -1656,6 +1877,13 @@ impl<S: Feature> FlightCapture<S> {
                 log.clear();
                 Ok(())
             }
+        }
+    }
+
+    pub(crate) fn revoke(&mut self) {
+        match self {
+            Self::Replayable(cap) => (cap.revoke_fn)(&mut cap.log),
+            Self::MetadataOnly(log) => log.revoke(),
         }
     }
 

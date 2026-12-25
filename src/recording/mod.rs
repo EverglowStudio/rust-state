@@ -11,6 +11,8 @@ mod replay;
 mod wire;
 
 use crate::{Admission, Divergence, Feature, Input, Store, TaskId};
+use miniz_oxide::inflate::stream::{InflateState, inflate};
+use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{fmt, io::Cursor, num::NonZeroUsize, sync::Arc, sync::atomic::AtomicU64};
@@ -107,6 +109,55 @@ impl Origin {
     }
 }
 
+/// Validated low-cardinality opaque correlation identifier safe for `MetadataOnly`
+/// logs and R3 sensitive sessions. Rejects URLs, slashes, whitespace, and strings > 64 bytes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct OpaqueCorrelation(String);
+
+impl OpaqueCorrelation {
+    pub const MAX_LEN: usize = 64;
+
+    pub fn new(raw: impl Into<String>) -> Result<Self, FlightError> {
+        let s = raw.into();
+        if Self::is_valid(&s) {
+            Ok(Self(s))
+        } else {
+            Err(FlightError::PolicyRejected(
+                "correlation_id must be 1..=64 ASCII [A-Za-z0-9_.-] characters",
+            ))
+        }
+    }
+
+    pub fn is_valid(s: &str) -> bool {
+        !s.is_empty()
+            && s.len() <= Self::MAX_LEN
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for OpaqueCorrelation {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if Self::is_valid(&value) {
+            Ok(Self(value))
+        } else {
+            Err("invalid opaque correlation identifier")
+        }
+    }
+}
+
+impl From<OpaqueCorrelation> for String {
+    fn from(value: OpaqueCorrelation) -> Self {
+        value.0
+    }
+}
+
 /// Reference to a specific recorded event in another (or the same) session instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EventRef {
@@ -115,13 +166,14 @@ pub struct EventRef {
 }
 
 /// Optional call-site attribution attached when dispatching an intent.
-/// Avoids orphan-rule traits on product `Intent` types.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Uses static action names and validated [`OpaqueCorrelation`] identifiers so
+/// arbitrary secret strings cannot bypass R3 `MetadataOnly` isolation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DispatchMeta {
     pub origin: Origin,
     pub parent_event: Option<EventRef>,
-    pub correlation_id: Option<String>,
-    pub action_name: Option<String>,
+    pub correlation_id: Option<OpaqueCorrelation>,
+    pub action_name: Option<&'static str>,
 }
 
 impl DispatchMeta {
@@ -168,8 +220,10 @@ impl DispatchMeta {
         }
     }
 
-    pub fn with_correlation(mut self, id: impl Into<String>) -> Self {
-        self.correlation_id = Some(id.into());
+    /// Attach a validated opaque correlation ID; invalid strings (URLs, secrets with
+    /// whitespace/slashes, > 64 bytes) are dropped silently or rejected by [`OpaqueCorrelation::new`].
+    pub fn with_correlation(mut self, id: OpaqueCorrelation) -> Self {
+        self.correlation_id = Some(id);
         self
     }
 
@@ -178,8 +232,8 @@ impl DispatchMeta {
         self
     }
 
-    pub fn with_action(mut self, action: impl Into<String>) -> Self {
-        self.action_name = Some(action.into());
+    pub fn with_action(mut self, action: &'static str) -> Self {
+        self.action_name = Some(action);
         self
     }
 }
@@ -191,7 +245,7 @@ pub enum RecordingPolicy {
     /// No raw state or inputs are recorded (production default).
     #[default]
     Disabled = 0,
-    /// Only static action names, origins, admissions, counts, and correlation IDs.
+    /// Only static action names, origins, admissions, counts, and validated opaque correlation IDs.
     /// Safe for R3 sensitive sessions.
     MetadataOnly = 1,
     /// Full replayable state checkpoint and typed input envelopes.
@@ -301,15 +355,13 @@ pub struct RecordEnvelope<I, R> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub correlation_id: Option<String>,
+    pub correlation_id: Option<OpaqueCorrelation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_event: Option<EventRef>,
     pub payload: RecordEventPayload<I, R>,
 }
 
 /// Layered per-step witness emitted under [`RecordingProfile::QaStrict`].
-/// Enables pinpointing the exact mismatch category (`Admission`, `Effects`, `Facts`,
-/// `State`, `Tasks`, `View`, `Metrics`) without canonical AST key sorting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepWitness {
     pub event_index: u64,
@@ -332,7 +384,7 @@ pub struct PeriodicDigest {
 }
 
 /// Safe metadata-only event emitted under [`RecordingPolicy::MetadataOnly`].
-/// Never contains raw state, inputs, replies, or sensitive work payloads.
+/// Never contains raw state, inputs, replies, arbitrary strings, or sensitive work payloads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataEvent {
     pub event_index: u64,
@@ -340,8 +392,8 @@ pub struct MetadataEvent {
     pub global_event_seq: u64,
     pub observed_ms: u64,
     pub origin: Origin,
-    pub action_name: Option<String>,
-    pub correlation_id: Option<String>,
+    pub action_name: Option<&'static str>,
+    pub correlation_id: Option<OpaqueCorrelation>,
     pub parent_event: Option<EventRef>,
     pub input_kind: &'static str,
     pub admission: Option<Admission>,
@@ -399,7 +451,11 @@ pub struct FlightConfig {
     pub max_frame_bytes: usize,
     /// Maximum resident compressed+active bytes per session before rolling the window forward.
     pub max_session_bytes: usize,
-    /// Maximum retained checkpoints registered via `mark_checkpoint`.
+    /// Compatible retained uncompressed byte bound (aligned below [`ReplayLimits::max_uncompressed_bytes`]).
+    pub max_retained_uncompressed_bytes: usize,
+    /// Compatible retained event count bound (aligned below [`ReplayLimits::max_events`]).
+    pub max_retained_events: usize,
+    /// Maximum retained checkpoints registered via `mark_checkpoint` (`0` disables anchors).
     pub max_anchors: usize,
     /// Raw DEFLATE compression level (1..=10; default 1 for lowest latency).
     pub compression_level: u8,
@@ -413,6 +469,8 @@ impl FlightConfig {
             page_bytes: 16 * 1024,
             max_frame_bytes: 4 * 1024 * 1024,
             max_session_bytes: 16 * 1024 * 1024,
+            max_retained_uncompressed_bytes: 64 * 1024 * 1024,
+            max_retained_events: 250_000,
             max_anchors: 64,
             compression_level: 1,
             global_sequence: None,
@@ -424,6 +482,8 @@ impl FlightConfig {
             page_bytes: 16 * 1024,
             max_frame_bytes: 1024 * 1024,
             max_session_bytes: 4 * 1024 * 1024,
+            max_retained_uncompressed_bytes: 16 * 1024 * 1024,
+            max_retained_events: 50_000,
             max_anchors: 32,
             compression_level: 1,
             global_sequence: None,
@@ -493,6 +553,7 @@ pub struct ReplayLimits {
     pub max_uncompressed_bytes: usize,
     pub max_chunk_uncompressed_bytes: usize,
     pub max_events: usize,
+    pub max_bundle_sessions: usize,
     pub max_checkpoint_bytes: usize,
     pub max_cached_checkpoints: usize,
     pub checkpoint_stride: usize,
@@ -506,6 +567,7 @@ impl ReplayLimits {
             max_uncompressed_bytes: 128 * 1024 * 1024,
             max_chunk_uncompressed_bytes: 8 * 1024 * 1024,
             max_events: 500_000,
+            max_bundle_sessions: 256,
             max_checkpoint_bytes: 32 * 1024 * 1024,
             max_cached_checkpoints: 64,
             checkpoint_stride: 32,
@@ -519,6 +581,7 @@ impl ReplayLimits {
             max_uncompressed_bytes: 32 * 1024 * 1024,
             max_chunk_uncompressed_bytes: 2 * 1024 * 1024,
             max_events: 100_000,
+            max_bundle_sessions: 128,
             max_checkpoint_bytes: 8 * 1024 * 1024,
             max_cached_checkpoints: 24,
             checkpoint_stride: 32,
@@ -543,6 +606,7 @@ impl Default for ReplayLimits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlightError {
     Disabled,
+    Revoked,
     PolicyRejected(&'static str),
     Encoding(&'static str),
     Decoding(&'static str),
@@ -564,6 +628,7 @@ impl fmt::Display for FlightError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Disabled => f.write_str("flight recording is disabled"),
+            Self::Revoked => f.write_str("flight recording authorization revoked"),
             Self::PolicyRejected(msg) => write!(f, "recording policy rejected: {msg}"),
             Self::Encoding(ctx) => write!(f, "recording encoding failed at {ctx}"),
             Self::Decoding(ctx) => write!(f, "recording decoding failed at {ctx}"),
@@ -595,6 +660,51 @@ impl From<Divergence> for FlightError {
     }
 }
 
+/// Bounded `io::Write` adapter rejecting oversized frames BEFORE allocation grows past `limit`.
+pub(crate) struct BoundedWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    limit: usize,
+    written: usize,
+}
+
+impl<'a> BoundedWriter<'a> {
+    pub(crate) fn new(buf: &'a mut Vec<u8>, limit: usize) -> Self {
+        Self {
+            buf,
+            limit,
+            written: 0,
+        }
+    }
+
+    pub(crate) fn written(&self) -> usize {
+        self.written
+    }
+}
+
+impl std::io::Write for BoundedWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let Some(next) = self.written.checked_add(data.len()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "frame size overflow",
+            ));
+        };
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "frame budget exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        self.written = next;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn encode_cbor<T: Serialize>(
     value: &T,
     ctx: &'static str,
@@ -604,12 +714,15 @@ pub(crate) fn encode_cbor<T: Serialize>(
     Ok(buf)
 }
 
-pub(crate) fn encode_cbor_into<T: Serialize>(
+pub(crate) fn encode_cbor_bounded<T: Serialize>(
     value: &T,
     out: &mut Vec<u8>,
+    limit: usize,
     ctx: &'static str,
-) -> Result<(), FlightError> {
-    ciborium::ser::into_writer(value, out).map_err(|_| FlightError::Encoding(ctx))
+) -> Result<usize, FlightError> {
+    let mut writer = BoundedWriter::new(out, limit);
+    ciborium::ser::into_writer(value, &mut writer).map_err(|_| FlightError::Encoding(ctx))?;
+    Ok(writer.written())
 }
 
 pub(crate) fn decode_cbor<T: DeserializeOwned>(
@@ -629,13 +742,59 @@ pub(crate) fn compress_raw_deflate(raw: &[u8], level: u8) -> Vec<u8> {
     miniz_oxide::deflate::compress_to_vec(raw, level.clamp(1, 10))
 }
 
+/// Strictly bounded Raw DEFLATE decompression requiring:
+/// 1. Total output `<= max_bytes` (anti-zip-bomb),
+/// 2. Complete single DEFLATE stream (`MZStatus::StreamEnd`),
+/// 3. Exact consumption of ALL compressed input bytes (zero trailing garbage).
 pub(crate) fn decompress_raw_deflate(
     compressed: &[u8],
     max_bytes: usize,
     ctx: &'static str,
 ) -> Result<Vec<u8>, FlightError> {
-    miniz_oxide::inflate::decompress_to_vec_with_limit(compressed, max_bytes)
-        .map_err(|_| FlightError::Decompression(ctx))
+    let mut state = InflateState::new_boxed(DataFormat::Raw);
+    let mut out = Vec::new();
+    let mut in_pos = 0usize;
+    let mut chunk_buf = vec![0u8; 8192];
+
+    loop {
+        let res = inflate(
+            &mut state,
+            &compressed[in_pos..],
+            &mut chunk_buf,
+            MZFlush::None,
+        );
+        in_pos = in_pos
+            .checked_add(res.bytes_consumed)
+            .ok_or(FlightError::IntegerOverflow("inflate_in"))?;
+        if res.bytes_written > 0 {
+            let next_len = out
+                .len()
+                .checked_add(res.bytes_written)
+                .ok_or(FlightError::BudgetExceeded(ctx))?;
+            if next_len > max_bytes {
+                return Err(FlightError::BudgetExceeded(ctx));
+            }
+            out.extend_from_slice(&chunk_buf[..res.bytes_written]);
+        }
+        match res.status {
+            Ok(MZStatus::StreamEnd) => {
+                if in_pos != compressed.len() {
+                    return Err(FlightError::InvalidFormat(
+                        "trailing garbage after Raw DEFLATE stream",
+                    ));
+                }
+                return Ok(out);
+            }
+            Ok(MZStatus::Ok) => {
+                if res.bytes_consumed == 0 && res.bytes_written == 0 {
+                    return Err(FlightError::Decompression(ctx));
+                }
+            }
+            Ok(MZStatus::NeedDict) | Err(_) => {
+                return Err(FlightError::Decompression(ctx));
+            }
+        }
+    }
 }
 
 pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {

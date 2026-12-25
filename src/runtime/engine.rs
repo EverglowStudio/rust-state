@@ -197,35 +197,37 @@ impl<S: RuntimeFeature> Drop for Writer<S> {
         for token in self.jobs.values() {
             token.cancel();
         }
-        let (remaining_vault, pending_log) = {
+        let (retired_ids, remaining_vault, pending_log) = {
             let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
             report.cancelled = self.jobs.len();
             let mut book = self.host.lock().unwrap_or_else(|e| e.into_inner());
-            for id in std::mem::take(&mut book.retire_in_store) {
-                self.hub.retire_task(id);
-                #[cfg(feature = "runtime-recording")]
-                if let Some(flight) = &mut self.flight {
-                    let obs = self.epoch.saturating_add(self.clock.now_ms());
-                    flight.record_task_retired(self.hub.store(), id, obs);
-                }
-            }
-            #[cfg(feature = "runtime-recording")]
-            if let Some(flight) = &mut self.flight {
-                let obs = self.epoch.saturating_add(self.clock.now_ms());
-                let reason = if self.closing.load(Ordering::Acquire) {
-                    EndReason::GracefulClose
-                } else {
-                    EndReason::Dropped
-                };
-                flight.record_session_ended(self.hub.store(), reason, obs);
-            }
+            let retired_ids = std::mem::take(&mut book.retire_in_store);
             report.draining = self.hub.draining().len() + book.inflight_claimed_count();
             report.outstanding = book.pending.tasks.len();
             report.unacknowledged = book.accepted.len();
             let remaining_vault = std::mem::take(&mut book.vault);
             let pending_log = book.pending_log.clone();
-            (remaining_vault, pending_log)
+            (retired_ids, remaining_vault, pending_log)
         };
+        // Retire Store tasks and invoke Clock/recording strictly outside report and host locks.
+        for id in retired_ids {
+            self.hub.retire_task(id);
+            #[cfg(feature = "runtime-recording")]
+            if let Some(flight) = &mut self.flight {
+                let obs = self.epoch.saturating_add(self.clock.now_ms());
+                flight.record_task_retired(self.hub.store(), id, obs);
+            }
+        }
+        #[cfg(feature = "runtime-recording")]
+        if let Some(flight) = &mut self.flight {
+            let obs = self.epoch.saturating_add(self.clock.now_ms());
+            let reason = if self.closing.load(Ordering::Acquire) {
+                EndReason::GracefulClose
+            } else {
+                EndReason::Dropped
+            };
+            flight.record_session_ended(self.hub.store(), reason, obs);
+        }
         pending_log.close();
         drop(remaining_vault);
         if !self.retain_terminal_view {
@@ -425,6 +427,23 @@ impl<S: RuntimeFeature> Handler<FlightClearMsg> for Writer<S> {
 }
 
 #[cfg(feature = "runtime-recording")]
+struct FlightRevokeMsg;
+#[cfg(feature = "runtime-recording")]
+impl Message for FlightRevokeMsg {
+    type Reply = ();
+}
+#[cfg(feature = "runtime-recording")]
+impl<S: RuntimeFeature> Handler<FlightRevokeMsg> for Writer<S> {
+    type Future<'a> = std::future::Ready<()>;
+    fn handle(&mut self, _: FlightRevokeMsg, _: ActorContext) -> Self::Future<'_> {
+        if let Some(mut flight) = self.flight.take() {
+            flight.revoke();
+        }
+        std::future::ready(())
+    }
+}
+
+#[cfg(feature = "runtime-recording")]
 struct FlightExportMetadataMsg;
 #[cfg(feature = "runtime-recording")]
 impl Message for FlightExportMetadataMsg {
@@ -607,12 +626,6 @@ impl<S: RuntimeFeature> Writer<S> {
         #[cfg(feature = "runtime-recording")]
         let pre_step_store_time = self.hub.store().time_ms();
         let collect = permit.is_some();
-        #[cfg(feature = "runtime-recording")]
-        let collect = collect
-            || self
-                .flight
-                .as_ref()
-                .is_some_and(FlightCapture::needs_metrics);
         #[cfg(feature = "qa")]
         let collect = self
             .capture
@@ -709,7 +722,7 @@ impl<S: RuntimeFeature> Writer<S> {
                 &batch.input,
                 &batch.step,
                 &batch.view,
-                &batch.metrics,
+                batch.metrics.len(),
                 &flight_meta,
             );
         }
@@ -1463,6 +1476,14 @@ impl<S: RuntimeFeature> Engine<S> {
             .ask(FlightClearMsg)
             .await
             .map_err(|_| FlightError::Closed)?
+    }
+    #[cfg(feature = "runtime-recording")]
+    pub async fn revoke_flight_recording(&self) -> Result<(), FlightError> {
+        self.inbox
+            .address
+            .ask(FlightRevokeMsg)
+            .await
+            .map_err(|_| FlightError::Closed)
     }
     #[cfg(feature = "runtime-recording")]
     pub async fn export_metadata_events(&self) -> Result<Vec<MetadataEvent>, ActorError> {

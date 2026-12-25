@@ -227,6 +227,9 @@ impl RsBundle {
             ));
         }
         let bundle: Self = decode_cbor(&raw, "bundle.body")?;
+        if bundle.manifest.sessions.len() > limits.max_bundle_sessions {
+            return Err(FlightError::BudgetExceeded("bundle_max_sessions"));
+        }
         if bundle.global_event_index.len() > limits.max_events {
             return Err(FlightError::BudgetExceeded("bundle_max_events"));
         }
@@ -237,9 +240,9 @@ impl RsBundle {
         Ok(bundle)
     }
 
-    /// Build the deterministic prefix index mapping `global_cursor (0..=G)` to each
+    /// Build the O(S + G) sparse prefix index mapping `global_cursor (0..=G)` to each
     /// session's exact local cursor state without ever projecting future checkpoints
-    /// into earlier global positions.
+    /// into earlier global positions or allocating quadratic `S × G` maps.
     pub fn build_timeline_index(&self) -> Result<BundleTimelineIndex, FlightError> {
         BundleTimelineIndex::from_bundle(self)
     }
@@ -264,18 +267,17 @@ pub enum SessionCursorState {
     },
 }
 
-/// Pre-built prefix map supporting O(1) lookup of every session's local cursor at any
-/// `global_cursor` in `0..=global_event_index.len()`.
+/// Linear-memory O(S + G) sparse per-session prefix index supporting O(log K) lookup of
+/// every session's local cursor at any `global_cursor` in `0..=global_event_index.len()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BundleTimelineIndex {
     entries: Vec<GlobalEventEntry>,
-    /// `states[global_cursor]` gives every session's [`SessionCursorState`].
-    states: Vec<BTreeMap<u64, SessionCursorState>>,
+    /// Per-session strictly ascending `(global_cursor, state)` change points.
+    per_session: BTreeMap<u64, Vec<(usize, SessionCursorState)>>,
 }
 
 impl BundleTimelineIndex {
     pub fn from_bundle(bundle: &RsBundle) -> Result<Self, FlightError> {
-        // Verify strictly increasing global_event_seq.
         let mut prev_seq = 0u64;
         for entry in &bundle.global_event_index {
             if entry.global_event_seq <= prev_seq {
@@ -286,14 +288,17 @@ impl BundleTimelineIndex {
             prev_seq = entry.global_event_seq;
         }
 
+        let gseqs: Vec<u64> = bundle
+            .global_event_index
+            .iter()
+            .map(|e| e.global_event_seq)
+            .collect();
+
+        let mut per_session: BTreeMap<u64, Vec<(usize, SessionCursorState)>> = BTreeMap::new();
         let mut spans: BTreeMap<u64, &SessionSpan> = BTreeMap::new();
         for span in &bundle.manifest.sessions {
             spans.insert(span.instance_id, span);
-        }
-
-        let mut current: BTreeMap<u64, SessionCursorState> = BTreeMap::new();
-        for (&id, span) in &spans {
-            let st = if span.created_global_seq > 0 {
+            let initial_st = if span.created_global_seq > 0 {
                 SessionCursorState::NotCreated
             } else if span.evicted_prefix_events > 0 {
                 SessionCursorState::PrefixEvicted {
@@ -305,48 +310,57 @@ impl BundleTimelineIndex {
                     event_index: span.window_start_event_index,
                 }
             };
-            current.insert(id, st);
-        }
-
-        let mut states = Vec::with_capacity(bundle.global_event_index.len() + 1);
-        states.push(current.clone());
-
-        for entry in &bundle.global_event_index {
-            let gseq = entry.global_event_seq;
-            // Transition any newly created sessions at `gseq`.
-            for (&id, span) in &spans {
-                if let Some(SessionCursorState::NotCreated) = current.get(&id) {
-                    if span.created_global_seq <= gseq {
-                        let next_st = if span.evicted_prefix_events > 0 {
-                            SessionCursorState::PrefixEvicted {
-                                evicted_events: span.evicted_prefix_events,
-                            }
-                        } else {
-                            SessionCursorState::At {
-                                local_cursor: 0,
-                                event_index: span.window_start_event_index,
-                            }
-                        };
-                        current.insert(id, next_st);
-                    }
-                }
-            }
-
-            // Advance the session that owns this event.
-            if let Some(span) = spans.get(&entry.session_instance_id) {
-                if entry.event_index <= span.window_start_event_index {
-                    current.insert(
-                        entry.session_instance_id,
+            let mut changes = vec![(0usize, initial_st)];
+            if span.created_global_seq > 0 {
+                let first_created_idx = gseqs.partition_point(|&s| s < span.created_global_seq);
+                if first_created_idx < gseqs.len() {
+                    let created_cursor = first_created_idx + 1;
+                    let created_st = if span.evicted_prefix_events > 0 {
                         SessionCursorState::PrefixEvicted {
                             evicted_events: span.evicted_prefix_events,
-                        },
-                    );
+                        }
+                    } else {
+                        SessionCursorState::At {
+                            local_cursor: 0,
+                            event_index: span.window_start_event_index,
+                        }
+                    };
+                    changes.push((created_cursor, created_st));
+                }
+            }
+            per_session.insert(span.instance_id, changes);
+        }
+
+        let push_change =
+            |list: &mut Vec<(usize, SessionCursorState)>, cursor: usize, st: SessionCursorState| {
+                if let Some(last) = list.last_mut() {
+                    if last.0 == cursor {
+                        last.1 = st;
+                        return;
+                    }
+                    if last.1 == st {
+                        return;
+                    }
+                }
+                list.push((cursor, st));
+            };
+
+        for (idx, entry) in bundle.global_event_index.iter().enumerate() {
+            let cursor = idx + 1;
+            let gseq = entry.global_event_seq;
+            if let (Some(span), Some(changes)) = (
+                spans.get(&entry.session_instance_id),
+                per_session.get_mut(&entry.session_instance_id),
+            ) {
+                let st = if entry.event_index <= span.window_start_event_index {
+                    SessionCursorState::PrefixEvicted {
+                        evicted_events: span.evicted_prefix_events,
+                    }
                 } else {
                     let local_cursor =
                         usize::try_from(entry.event_index - span.window_start_event_index)
                             .map_err(|_| FlightError::IntegerOverflow("local_cursor"))?;
-                    let ended = span.ended_global_seq.is_some_and(|e| gseq >= e);
-                    let st = if ended {
+                    if span.ended_global_seq.is_some_and(|e| gseq >= e) {
                         SessionCursorState::Ended {
                             local_cursor,
                             event_index: entry.event_index,
@@ -356,36 +370,47 @@ impl BundleTimelineIndex {
                             local_cursor,
                             event_index: entry.event_index,
                         }
-                    };
-                    current.insert(entry.session_instance_id, st);
-                }
+                    }
+                };
+                push_change(changes, cursor, st);
             }
+        }
 
-            // Mark any other sessions whose ended_global_seq <= gseq.
-            for (&id, span) in &spans {
-                if span.ended_global_seq.is_some_and(|e| gseq >= e) {
-                    if let Some(SessionCursorState::At {
-                        local_cursor,
-                        event_index,
-                    }) = current.get(&id).copied()
-                    {
-                        current.insert(
-                            id,
-                            SessionCursorState::Ended {
+        for (&id, span) in &spans {
+            if let Some(end_seq) = span.ended_global_seq {
+                let first_ended_idx = gseqs.partition_point(|&s| s < end_seq);
+                if first_ended_idx < gseqs.len() {
+                    let end_cursor = first_ended_idx + 1;
+                    if let Some(changes) = per_session.get_mut(&id) {
+                        let insert_pos = changes.partition_point(|(c, _)| *c <= end_cursor);
+                        let prior = if insert_pos > 0 {
+                            changes[insert_pos - 1].1
+                        } else {
+                            SessionCursorState::NotCreated
+                        };
+                        if let SessionCursorState::At {
+                            local_cursor,
+                            event_index,
+                        } = prior
+                        {
+                            let ended_st = SessionCursorState::Ended {
                                 local_cursor,
                                 event_index,
-                            },
-                        );
+                            };
+                            if insert_pos > 0 && changes[insert_pos - 1].0 == end_cursor {
+                                changes[insert_pos - 1].1 = ended_st;
+                            } else {
+                                changes.insert(insert_pos, (end_cursor, ended_st));
+                            }
+                        }
                     }
                 }
             }
-
-            states.push(current.clone());
         }
 
         Ok(Self {
             entries: bundle.global_event_index.clone(),
-            states,
+            per_session,
         })
     }
 
@@ -410,13 +435,26 @@ impl BundleTimelineIndex {
         global_cursor: usize,
         session_instance_id: u64,
     ) -> Option<SessionCursorState> {
-        self.states
-            .get(global_cursor)
-            .and_then(|map| map.get(&session_instance_id).copied())
+        if global_cursor > self.entries.len() {
+            return None;
+        }
+        let changes = self.per_session.get(&session_instance_id)?;
+        let pos = changes.partition_point(|(c, _)| *c <= global_cursor);
+        pos.checked_sub(1).map(|i| changes[i].1)
     }
 
-    pub fn snapshot(&self, global_cursor: usize) -> Option<&BTreeMap<u64, SessionCursorState>> {
-        self.states.get(global_cursor)
+    pub fn snapshot(&self, global_cursor: usize) -> Option<BTreeMap<u64, SessionCursorState>> {
+        if global_cursor > self.entries.len() {
+            return None;
+        }
+        let mut out = BTreeMap::new();
+        for (&id, changes) in &self.per_session {
+            let pos = changes.partition_point(|(c, _)| *c <= global_cursor);
+            if let Some(i) = pos.checked_sub(1) {
+                out.insert(id, changes[i].1);
+            }
+        }
+        Some(out)
     }
 }
 

@@ -364,6 +364,13 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
     }
 
     #[cfg(feature = "runtime-recording")]
+    pub fn revoke_flight_recording(&mut self) {
+        if let Some(mut flight) = self.flight.take() {
+            flight.revoke();
+        }
+    }
+
+    #[cfg(feature = "runtime-recording")]
     pub fn export_metadata_events(&self) -> Vec<MetadataEvent> {
         self.flight
             .as_ref()
@@ -379,12 +386,6 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         #[cfg(feature = "runtime-recording")]
         let pre_step_time = self.hub.store().time_ms();
         let collect = self.metrics.enabled();
-        #[cfg(feature = "runtime-recording")]
-        let collect = collect
-            || self
-                .flight
-                .as_ref()
-                .is_some_and(FlightCapture::needs_metrics);
         #[cfg(feature = "qa")]
         let collect = self
             .qa
@@ -411,7 +412,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
                 &tx.input,
                 &tx.step,
                 &tx.view,
-                &tx.metrics,
+                tx.metrics.len(),
                 &meta,
             );
         }

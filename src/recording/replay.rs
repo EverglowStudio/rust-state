@@ -3,10 +3,10 @@
 //! checkpoint cache (`from_cloneable`, strict `k < target` rule).
 
 use super::{
-    Completion, Continuity, EndReason, EventRef, FlightError, FlightReplayable, Integrity, Origin,
-    PeriodicDigest, RecordEnvelope, RecordEventPayload, RecordingProfile, ReplayLimits,
-    StepWitness, StrictReplayable, TapeMeta, WireTape, decode_cbor, decompress_raw_deflate,
-    hash_cbor, hash_store_canonical, hash_store_tasks,
+    Completion, Continuity, EndReason, EventRef, FlightError, FlightReplayable, Integrity,
+    OpaqueCorrelation, Origin, PeriodicDigest, RecordEnvelope, RecordEventPayload,
+    RecordingProfile, ReplayLimits, StepWitness, StrictReplayable, TapeMeta, WireTape, decode_cbor,
+    decompress_raw_deflate, hash_cbor, hash_store_canonical, hash_store_tasks,
 };
 use crate::{
     Admission, Divergence, Effect, Feature, Input, Mismatch, Store, TaskId,
@@ -15,8 +15,11 @@ use crate::{
 use std::collections::{BTreeMap, VecDeque};
 
 /// Optional product-level executability validator applied to decoded checkpoints
-/// and every replayed state (e.g. verifying `Next::Remote.offset <= candidates.len()`).
+/// and immediately after every replayed transition (before view/metrics projections).
 pub type StepValidator<S> = fn(&S) -> Result<(), &'static str>;
+
+/// Safe headroom bound preventing untrusted checkpoints from panicking on `TaskId` allocation.
+const MAX_SAFE_REPLAY_TASK_ID: TaskId = u64::MAX / 2;
 
 /// Classification of one frame in [`ReplayPlayer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +45,7 @@ pub struct ReplayFrame<S: Feature> {
     pub input_time_ms: Option<u64>,
     pub origin: Option<Origin>,
     pub action_name: Option<String>,
-    pub correlation_id: Option<String>,
+    pub correlation_id: Option<OpaqueCorrelation>,
     pub parent_event: Option<EventRef>,
     pub kind: ReplayFrameKind,
     pub admission: Option<Admission>,
@@ -100,6 +103,7 @@ struct DecodedTape<S: FlightReplayable> {
     tape: WireTape,
     checkpoint_raw: Vec<u8>,
     events: Vec<RecordEnvelope<S::Intent, S::Reply>>,
+    input_event_count: u64,
     witnesses: BTreeMap<u64, StepWitness>,
     periodic_digests: BTreeMap<u64, PeriodicDigest>,
 }
@@ -155,6 +159,8 @@ fn decode_tape<S: FlightReplayable>(
     tape: WireTape,
     limits: &ReplayLimits,
 ) -> Result<DecodedTape<S>, FlightError> {
+    // Always enforce mandatory structural, sidecar, and allocation bounds even on typed WireTape!
+    tape.validate(limits)?;
     if tape.header.schema != S::SCHEMA {
         return Err(FlightError::SchemaMismatch {
             expected: S::SCHEMA.to_owned(),
@@ -193,6 +199,11 @@ fn decode_tape<S: FlightReplayable>(
             decode_chunk_envelopes::<S>(&raw, entry.event_count, entry.first_event_index)?;
         events.append(&mut decoded);
     }
+
+    let input_event_count = events
+        .iter()
+        .filter(|e| matches!(e.payload, RecordEventPayload::Input { .. }))
+        .count() as u64;
 
     let mut witnesses = BTreeMap::new();
     if !tape.witnesses_compressed.is_empty() {
@@ -234,6 +245,7 @@ fn decode_tape<S: FlightReplayable>(
         tape,
         checkpoint_raw,
         events,
+        input_event_count,
         witnesses,
         periodic_digests,
     })
@@ -241,10 +253,17 @@ fn decode_tape<S: FlightReplayable>(
 
 fn decode_and_validate_checkpoint<S: FlightReplayable>(
     raw: &[u8],
+    input_event_count: u64,
     validator: Option<StepValidator<S>>,
 ) -> Result<Store<S>, FlightError> {
     let store: Store<S> = decode_cbor(raw, "store.checkpoint")?;
     verify_checkpoint(&store).map_err(|d| FlightError::CheckpointInvalid(d.path))?;
+    if store.sequence().checked_add(input_event_count).is_none() {
+        return Err(FlightError::IntegerOverflow("checkpoint.seq"));
+    }
+    if store.last_task_id() > MAX_SAFE_REPLAY_TASK_ID {
+        return Err(FlightError::IntegerOverflow("checkpoint.tasks.last"));
+    }
     if let Some(check_state) = validator {
         if let Err(path) = check_state(store.state()) {
             return Err(FlightError::CheckpointInvalid(path.to_owned()));
@@ -266,6 +285,16 @@ fn check_store<S: Feature>(
         }
     }
     None
+}
+
+fn check_headroom<S: Feature>(store: &Store<S>) -> Result<(), FlightError> {
+    if store.sequence() == u64::MAX {
+        return Err(FlightError::IntegerOverflow("store.seq"));
+    }
+    if store.last_task_id() > MAX_SAFE_REPLAY_TASK_ID {
+        return Err(FlightError::IntegerOverflow("store.tasks.last"));
+    }
+    Ok(())
 }
 
 /// Single canonical execution & verification core shared by CLI, tests, and [`ReplayPlayer`].
@@ -304,12 +333,15 @@ impl<S: FlightReplayable> ReplaySession<S> {
     }
 
     /// Fast-forward one event without computing view projection or metrics.
+    /// Fails closed immediately on overflow headroom or executability invariant failure.
     pub fn apply_event_fast(
         store: &mut Store<S>,
         env: &RecordEnvelope<S::Intent, S::Reply>,
+        validator: Option<StepValidator<S>>,
     ) -> Result<(), FlightError> {
         match &env.payload {
             RecordEventPayload::Input { time_ms, input } => {
+                check_headroom(store)?;
                 let resolved = time_ms.resolve(store.time_ms())?;
                 let _ = store.step_at(resolved, input);
             }
@@ -321,24 +353,45 @@ impl<S: FlightReplayable> ReplaySession<S> {
             }
             RecordEventPayload::SessionEnded { .. } => {}
         }
+        if let Some(path) = check_store(store, validator) {
+            let at = Location::of(store);
+            return Err(FlightError::Divergence(Divergence {
+                mismatch: Mismatch::State(store.sequence()),
+                path: format!("after.{path}"),
+                schema: S::SCHEMA,
+                phase: at.phase,
+                seq: store.sequence(),
+            }));
+        }
         Ok(())
     }
 
     /// Execute one event completely and emit the exact [`ReplayFrame`].
-    /// Calls `Store::step_at` strictly once and computes pure `projected_metrics`
-    /// only when `Admission::Applied`.
+    /// Fails closed IMMEDIATELY after transition if `Store::check()` or `validator` fails,
+    /// BEFORE invoking `metrics()` or `view()` projections.
     pub fn apply_event_observed(
         store: &mut Store<S>,
         env: &RecordEnvelope<S::Intent, S::Reply>,
         cursor: usize,
         validator: Option<StepValidator<S>>,
     ) -> Result<ReplayFrame<S>, FlightError> {
-        let (kind, input_time_ms, admission, effects, facts, projected_metrics) = match &env.payload
-        {
+        match &env.payload {
             RecordEventPayload::Input { time_ms, input } => {
+                check_headroom(store)?;
                 let resolved = time_ms.resolve(store.time_ms())?;
                 let step = store.step_at(resolved, input);
-                let metrics = if step.admission == Admission::Applied {
+                // Validate state executability BEFORE projecting metrics or view!
+                if let Some(path) = check_store(store, validator) {
+                    let at = Location::of(store);
+                    return Err(FlightError::Divergence(Divergence {
+                        mismatch: Mismatch::State(store.sequence()),
+                        path: format!("after.{path}"),
+                        schema: S::SCHEMA,
+                        phase: at.phase,
+                        seq: store.sequence(),
+                    }));
+                }
+                let projected_metrics = if step.admission == Admission::Applied {
                     store.state().metrics(input, &step)
                 } else {
                     Vec::new()
@@ -347,74 +400,133 @@ impl<S: FlightReplayable> ReplaySession<S> {
                     Input::Send(_) => ReplayFrameKind::InputSend,
                     Input::Receive { id, .. } => ReplayFrameKind::InputReceive { task_id: *id },
                 };
-                (
+                let view = store.state().view();
+                Ok(ReplayFrame {
+                    cursor,
+                    event_index: env.event_index,
+                    store_seq: store.sequence(),
+                    global_event_seq: env.global_event_seq,
+                    observed_ms: env.observed_ms,
+                    store_time_ms: store.time_ms(),
+                    input_time_ms: Some(resolved),
+                    origin: Some(env.origin),
+                    action_name: env.action_name.clone(),
+                    correlation_id: env.correlation_id.clone(),
+                    parent_event: env.parent_event,
                     kind,
-                    Some(resolved),
-                    Some(step.admission),
-                    step.effects,
-                    step.facts,
-                    metrics,
-                )
+                    admission: Some(step.admission),
+                    effects: step.effects,
+                    facts: step.facts,
+                    projected_metrics,
+                    view,
+                    pending_count: store.pending().len(),
+                    draining_count: store.draining().len(),
+                    check_error: None,
+                })
             }
             RecordEventPayload::TaskRetired { id } => {
                 store.retire_task_for_replay(*id);
-                (
-                    ReplayFrameKind::TaskRetired { task_id: *id },
-                    None,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                )
+                if let Some(path) = check_store(store, validator) {
+                    let at = Location::of(store);
+                    return Err(FlightError::Divergence(Divergence {
+                        mismatch: Mismatch::State(store.sequence()),
+                        path: format!("after.{path}"),
+                        schema: S::SCHEMA,
+                        phase: at.phase,
+                        seq: store.sequence(),
+                    }));
+                }
+                let view = store.state().view();
+                Ok(ReplayFrame {
+                    cursor,
+                    event_index: env.event_index,
+                    store_seq: store.sequence(),
+                    global_event_seq: env.global_event_seq,
+                    observed_ms: env.observed_ms,
+                    store_time_ms: store.time_ms(),
+                    input_time_ms: None,
+                    origin: Some(env.origin),
+                    action_name: env.action_name.clone(),
+                    correlation_id: env.correlation_id.clone(),
+                    parent_event: env.parent_event,
+                    kind: ReplayFrameKind::TaskRetired { task_id: *id },
+                    admission: None,
+                    effects: Vec::new(),
+                    facts: Vec::new(),
+                    projected_metrics: Vec::new(),
+                    view,
+                    pending_count: store.pending().len(),
+                    draining_count: store.draining().len(),
+                    check_error: None,
+                })
             }
             RecordEventPayload::TasksRetired => {
                 store.retire_tasks_for_replay();
-                (
-                    ReplayFrameKind::TasksRetired,
-                    None,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                )
+                if let Some(path) = check_store(store, validator) {
+                    let at = Location::of(store);
+                    return Err(FlightError::Divergence(Divergence {
+                        mismatch: Mismatch::State(store.sequence()),
+                        path: format!("after.{path}"),
+                        schema: S::SCHEMA,
+                        phase: at.phase,
+                        seq: store.sequence(),
+                    }));
+                }
+                let view = store.state().view();
+                Ok(ReplayFrame {
+                    cursor,
+                    event_index: env.event_index,
+                    store_seq: store.sequence(),
+                    global_event_seq: env.global_event_seq,
+                    observed_ms: env.observed_ms,
+                    store_time_ms: store.time_ms(),
+                    input_time_ms: None,
+                    origin: Some(env.origin),
+                    action_name: env.action_name.clone(),
+                    correlation_id: env.correlation_id.clone(),
+                    parent_event: env.parent_event,
+                    kind: ReplayFrameKind::TasksRetired,
+                    admission: None,
+                    effects: Vec::new(),
+                    facts: Vec::new(),
+                    projected_metrics: Vec::new(),
+                    view,
+                    pending_count: store.pending().len(),
+                    draining_count: store.draining().len(),
+                    check_error: None,
+                })
             }
-            RecordEventPayload::SessionEnded { reason } => (
-                ReplayFrameKind::SessionEnded { reason: *reason },
-                None,
-                None,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ),
-        };
-
-        let check_error = check_store(store, validator);
-        let view = store.state().view();
-        Ok(ReplayFrame {
-            cursor,
-            event_index: env.event_index,
-            store_seq: store.sequence(),
-            global_event_seq: env.global_event_seq,
-            observed_ms: env.observed_ms,
-            store_time_ms: store.time_ms(),
-            input_time_ms,
-            origin: Some(env.origin),
-            action_name: env.action_name.clone(),
-            correlation_id: env.correlation_id.clone(),
-            parent_event: env.parent_event,
-            kind,
-            admission,
-            effects,
-            facts,
-            projected_metrics,
-            view,
-            pending_count: store.pending().len(),
-            draining_count: store.draining().len(),
-            check_error,
-        })
+            RecordEventPayload::SessionEnded { reason } => {
+                let view = store.state().view();
+                Ok(ReplayFrame {
+                    cursor,
+                    event_index: env.event_index,
+                    store_seq: store.sequence(),
+                    global_event_seq: env.global_event_seq,
+                    observed_ms: env.observed_ms,
+                    store_time_ms: store.time_ms(),
+                    input_time_ms: None,
+                    origin: Some(env.origin),
+                    action_name: env.action_name.clone(),
+                    correlation_id: env.correlation_id.clone(),
+                    parent_event: env.parent_event,
+                    kind: ReplayFrameKind::SessionEnded { reason: *reason },
+                    admission: None,
+                    effects: Vec::new(),
+                    facts: Vec::new(),
+                    projected_metrics: Vec::new(),
+                    view,
+                    pending_count: store.pending().len(),
+                    draining_count: store.draining().len(),
+                    check_error: None,
+                })
+            }
+        }
     }
 
     /// Verify a `Flight` or `Diagnostic` tape from start to end using canonical execution.
+    /// Note: `QaStrict` tapes passed here will report [`Integrity::MissingWitness`] instead of
+    /// `Verified`; use [`Self::verify_strict`] to check layered step witnesses.
     pub fn verify(
         tape: &WireTape,
         limits: &ReplayLimits,
@@ -443,13 +555,24 @@ impl<S: FlightReplayable> ReplaySession<S> {
         validator: Option<StepValidator<S>>,
         strict_checker: Option<WitnessCheckFn<S>>,
     ) -> Result<ReplayVerification<S>, FlightError> {
-        let mut store = decode_and_validate_checkpoint::<S>(&decoded.checkpoint_raw, validator)?;
+        let mut store = decode_and_validate_checkpoint::<S>(
+            &decoded.checkpoint_raw,
+            decoded.input_event_count,
+            validator,
+        )?;
         let mut markers = Vec::with_capacity(decoded.events.len());
-        let mut integrity = Integrity::Verified;
+        let is_strict = decoded.tape.header.profile == RecordingProfile::QaStrict.wire_code();
+        // A QaStrict tape can NEVER receive Integrity::Verified without a strict checker!
+        let mut integrity = if is_strict && strict_checker.is_none() {
+            Integrity::MissingWitness
+        } else {
+            Integrity::Verified
+        };
         let mut saw_ended: Option<EndReason> = None;
 
         for (idx, env) in decoded.events.iter().enumerate() {
             let cursor = idx + 1;
+            // Fail closed immediately on any executability / state invariant failure!
             let frame = Self::apply_event_observed(&mut store, env, cursor, validator)?;
 
             if let ReplayFrameKind::SessionEnded { reason } = frame.kind {
@@ -466,18 +589,14 @@ impl<S: FlightReplayable> ReplaySession<S> {
                         phase: at.phase,
                         seq: store.sequence(),
                     });
-                } else if let Some(path) = frame.check_error {
-                    integrity = Integrity::Mismatch(Divergence {
-                        mismatch: Mismatch::State(store.sequence()),
-                        path: format!("after.{path}"),
-                        schema: S::SCHEMA,
-                        phase: at.phase,
-                        seq: store.sequence(),
-                    });
-                } else if let Some(expected_digest) = decoded.periodic_digests.get(&env.event_index)
-                {
+                }
+            }
+
+            if integrity == Integrity::Verified {
+                if let Some(expected_digest) = decoded.periodic_digests.get(&env.event_index) {
                     let actual_hash = hash_store_canonical(&store)?;
                     if actual_hash != expected_digest.state_hash {
+                        let at = Location::of(&store);
                         integrity = Integrity::Mismatch(Divergence {
                             mismatch: Mismatch::Digest(store.sequence()),
                             path: "diagnostic.state_hash".into(),
@@ -486,18 +605,21 @@ impl<S: FlightReplayable> ReplaySession<S> {
                             seq: store.sequence(),
                         });
                     }
-                } else if decoded.tape.header.profile == RecordingProfile::QaStrict.wire_code()
-                    && matches!(env.payload, RecordEventPayload::Input { .. })
+                }
+            }
+
+            if integrity == Integrity::Verified
+                && is_strict
+                && matches!(env.payload, RecordEventPayload::Input { .. })
+            {
+                if let (Some(check_fn), Some(witness)) =
+                    (strict_checker, decoded.witnesses.get(&env.event_index))
                 {
-                    if let (Some(check_fn), Some(witness)) =
-                        (strict_checker, decoded.witnesses.get(&env.event_index))
-                    {
-                        if let Err(div) = check_fn(&store, &frame, witness) {
-                            integrity = Integrity::Mismatch(div);
-                        }
-                    } else if strict_checker.is_some() {
-                        integrity = Integrity::MissingWitness;
+                    if let Err(div) = check_fn(&store, &frame, witness) {
+                        integrity = Integrity::Mismatch(div);
                     }
+                } else {
+                    integrity = Integrity::MissingWitness;
                 }
             }
 
@@ -658,7 +780,6 @@ pub struct ReplayPlayer<S: FlightReplayable> {
 
 impl<S: FlightReplayable> ReplayPlayer<S> {
     /// Reference implementation requiring NO `S: Clone` bound.
-    /// Backward seeks decode the immutable start checkpoint and replay forward.
     pub fn from_encoded(bytes: &[u8], limits: ReplayLimits) -> Result<Self, FlightError> {
         Self::from_encoded_with_validator(bytes, limits, None)
     }
@@ -671,8 +792,11 @@ impl<S: FlightReplayable> ReplayPlayer<S> {
         let tape = WireTape::from_bytes(bytes, &limits)?;
         let decoded = decode_tape::<S>(tape, &limits)?;
         let verification = ReplaySession::<S>::verify_decoded(&decoded, validator, None)?;
-        let initial_store =
-            decode_and_validate_checkpoint::<S>(&decoded.checkpoint_raw, validator)?;
+        let initial_store = decode_and_validate_checkpoint::<S>(
+            &decoded.checkpoint_raw,
+            decoded.input_event_count,
+            validator,
+        )?;
         let initial_frame = ReplaySession::<S>::initial_frame(
             &initial_store,
             decoded.tape.header.window_start_event_index,
@@ -712,11 +836,80 @@ impl<S: FlightReplayable> ReplayPlayer<S> {
         S: Clone,
         S::ExpectedReply: Clone,
     {
+        Self::build_cloneable(bytes, limits, validator, None)
+    }
+
+    /// Strict verification variant for `QaStrict` tapes (non-`Clone` compatible).
+    pub fn from_strict(
+        bytes: &[u8],
+        limits: ReplayLimits,
+        validator: Option<StepValidator<S>>,
+    ) -> Result<Self, FlightError>
+    where
+        S: StrictReplayable,
+    {
         let tape = WireTape::from_bytes(bytes, &limits)?;
         let decoded = decode_tape::<S>(tape, &limits)?;
-        let verification = ReplaySession::<S>::verify_decoded(&decoded, validator, None)?;
-        let initial_store =
-            decode_and_validate_checkpoint::<S>(&decoded.checkpoint_raw, validator)?;
+        let verification = ReplaySession::<S>::verify_decoded(
+            &decoded,
+            validator,
+            Some(verify_step_witness::<S>),
+        )?;
+        let initial_store = decode_and_validate_checkpoint::<S>(
+            &decoded.checkpoint_raw,
+            decoded.input_event_count,
+            validator,
+        )?;
+        let initial_frame = ReplaySession::<S>::initial_frame(
+            &initial_store,
+            decoded.tape.header.window_start_event_index,
+            decoded.tape.header.start_time_ms,
+            validator,
+        );
+        Ok(Self {
+            decoded,
+            limits,
+            validator,
+            summary: verification.summary,
+            markers: verification.markers,
+            cursor: 0,
+            current_store: initial_store,
+            current_frame: initial_frame,
+            cache: CacheBackend::EncodedOnly,
+        })
+    }
+
+    /// Strict verification variant with cloneable sparse checkpoint cache.
+    pub fn from_strict_cloneable(
+        bytes: &[u8],
+        limits: ReplayLimits,
+        validator: Option<StepValidator<S>>,
+    ) -> Result<Self, FlightError>
+    where
+        S: StrictReplayable + Clone,
+        S::ExpectedReply: Clone,
+    {
+        Self::build_cloneable(bytes, limits, validator, Some(verify_step_witness::<S>))
+    }
+
+    fn build_cloneable(
+        bytes: &[u8],
+        limits: ReplayLimits,
+        validator: Option<StepValidator<S>>,
+        strict_checker: Option<WitnessCheckFn<S>>,
+    ) -> Result<Self, FlightError>
+    where
+        S: Clone,
+        S::ExpectedReply: Clone,
+    {
+        let tape = WireTape::from_bytes(bytes, &limits)?;
+        let decoded = decode_tape::<S>(tape, &limits)?;
+        let verification = ReplaySession::<S>::verify_decoded(&decoded, validator, strict_checker)?;
+        let initial_store = decode_and_validate_checkpoint::<S>(
+            &decoded.checkpoint_raw,
+            decoded.input_event_count,
+            validator,
+        )?;
         let initial_frame = ReplaySession::<S>::initial_frame(
             &initial_store,
             decoded.tape.header.window_start_event_index,
@@ -736,12 +929,11 @@ impl<S: FlightReplayable> ReplayPlayer<S> {
         let mut cached_bytes = est_initial;
         let mut lru_order = VecDeque::new();
 
-        // Populate sparse checkpoints within strict byte + count budget.
         let stride = limits.checkpoint_stride.max(1);
         if limits.max_cached_checkpoints > 1 && decoded.events.len() > stride {
             let mut walk = initial_store.clone();
             for (idx, env) in decoded.events.iter().enumerate() {
-                ReplaySession::<S>::apply_event_fast(&mut walk, env)?;
+                ReplaySession::<S>::apply_event_fast(&mut walk, env, validator)?;
                 let pos = idx + 1;
                 if pos % stride == 0 && pos < decoded.events.len() {
                     let est_bytes = super::encode_cbor(&walk, "cache.est")
@@ -783,43 +975,6 @@ impl<S: FlightReplayable> ReplayPlayer<S> {
         })
     }
 
-    /// Strict verification variant for `QaStrict` tapes (also playable interactively).
-    pub fn from_strict(
-        bytes: &[u8],
-        limits: ReplayLimits,
-        validator: Option<StepValidator<S>>,
-    ) -> Result<Self, FlightError>
-    where
-        S: StrictReplayable,
-    {
-        let tape = WireTape::from_bytes(bytes, &limits)?;
-        let decoded = decode_tape::<S>(tape, &limits)?;
-        let verification = ReplaySession::<S>::verify_decoded(
-            &decoded,
-            validator,
-            Some(verify_step_witness::<S>),
-        )?;
-        let initial_store =
-            decode_and_validate_checkpoint::<S>(&decoded.checkpoint_raw, validator)?;
-        let initial_frame = ReplaySession::<S>::initial_frame(
-            &initial_store,
-            decoded.tape.header.window_start_event_index,
-            decoded.tape.header.start_time_ms,
-            validator,
-        );
-        Ok(Self {
-            decoded,
-            limits,
-            validator,
-            summary: verification.summary,
-            markers: verification.markers,
-            cursor: 0,
-            current_store: initial_store,
-            current_frame: initial_frame,
-            cache: CacheBackend::EncodedOnly,
-        })
-    }
-
     pub fn summary(&self) -> &ReplaySummary {
         &self.summary
     }
@@ -847,27 +1002,19 @@ impl<S: FlightReplayable> ReplayPlayer<S> {
         }
     }
 
-    /// Explicit read-only access to the frame at the current cursor (valid for `cursor == 0` too).
     pub fn current_frame(&self) -> &ReplayFrame<S> {
         &self.current_frame
     }
 
-    /// Lazy read-only inspection of the current `Store<S>`.
     pub fn current_store(&self) -> &Store<S> {
         &self.current_store
     }
 
-    /// Raw decoded envelopes for inspection / fixture export.
     pub fn events(&self) -> &[RecordEnvelope<S::Intent, S::Reply>] {
         &self.decoded.events
     }
 
     /// Seek deterministically to `target` in `0..=len()`.
-    ///
-    /// - `target == 0`: restores start checkpoint (`admission = None`, empty effects/facts/metrics).
-    /// - `target >= 1`: restores the best checkpoint strictly **`k < target`**, fast-forwards
-    ///   `events[k..target - 1]`, and executes `events[target - 1]` with full observation so the
-    ///   returned [`ReplayFrame`] is 100% identical to sequential replay from 0.
     pub fn seek(&mut self, target: usize) -> Result<&ReplayFrame<S>, FlightError> {
         let max = self.decoded.events.len();
         if target > max {
@@ -884,6 +1031,7 @@ impl<S: FlightReplayable> ReplayPlayer<S> {
             let store = match &self.cache {
                 CacheBackend::EncodedOnly => decode_and_validate_checkpoint::<S>(
                     &self.decoded.checkpoint_raw,
+                    self.decoded.input_event_count,
                     self.validator,
                 )?,
                 CacheBackend::Cloneable {
@@ -904,8 +1052,6 @@ impl<S: FlightReplayable> ReplayPlayer<S> {
             return Ok(&self.current_frame);
         }
 
-        // Determine whether to advance from `self.current_store` or jump to the highest
-        // cached checkpoint STRICTLY LESS than `target` (`..target`, NEVER `..=target`).
         let best_cached_k = match &self.cache {
             CacheBackend::EncodedOnly => None,
             CacheBackend::Cloneable { checkpoints, .. } => {
@@ -913,44 +1059,45 @@ impl<S: FlightReplayable> ReplayPlayer<S> {
             }
         };
 
-        let (mut store, start_k) =
-            if target > self.cursor && best_cached_k.is_none_or(|k| k <= self.cursor) {
-                // Fast incremental forward move directly on `self.current_store`.
-                let start_k = self.cursor;
-                for env in &self.decoded.events[start_k..target - 1] {
-                    ReplaySession::<S>::apply_event_fast(&mut self.current_store, env)?;
+        let (mut store, start_k) = if target > self.cursor
+            && best_cached_k.is_none_or(|k| k <= self.cursor)
+        {
+            let start_k = self.cursor;
+            for env in &self.decoded.events[start_k..target - 1] {
+                ReplaySession::<S>::apply_event_fast(&mut self.current_store, env, self.validator)?;
+            }
+            let frame = ReplaySession::<S>::apply_event_observed(
+                &mut self.current_store,
+                &self.decoded.events[target - 1],
+                target,
+                self.validator,
+            )?;
+            self.cursor = target;
+            self.current_frame = frame;
+            return Ok(&self.current_frame);
+        } else {
+            match &mut self.cache {
+                CacheBackend::EncodedOnly => (
+                    decode_and_validate_checkpoint::<S>(
+                        &self.decoded.checkpoint_raw,
+                        self.decoded.input_event_count,
+                        self.validator,
+                    )?,
+                    0usize,
+                ),
+                CacheBackend::Cloneable {
+                    clone_fn,
+                    checkpoints,
+                    ..
+                } => {
+                    let k = best_cached_k.unwrap_or(0);
+                    (clone_fn(&checkpoints[&k].store), k)
                 }
-                let frame = ReplaySession::<S>::apply_event_observed(
-                    &mut self.current_store,
-                    &self.decoded.events[target - 1],
-                    target,
-                    self.validator,
-                )?;
-                self.cursor = target;
-                self.current_frame = frame;
-                return Ok(&self.current_frame);
-            } else {
-                match &mut self.cache {
-                    CacheBackend::EncodedOnly => (
-                        decode_and_validate_checkpoint::<S>(
-                            &self.decoded.checkpoint_raw,
-                            self.validator,
-                        )?,
-                        0usize,
-                    ),
-                    CacheBackend::Cloneable {
-                        clone_fn,
-                        checkpoints,
-                        ..
-                    } => {
-                        let k = best_cached_k.unwrap_or(0);
-                        (clone_fn(&checkpoints[&k].store), k)
-                    }
-                }
-            };
+            }
+        };
 
         for env in &self.decoded.events[start_k..target - 1] {
-            ReplaySession::<S>::apply_event_fast(&mut store, env)?;
+            ReplaySession::<S>::apply_event_fast(&mut store, env, self.validator)?;
         }
         let frame = ReplaySession::<S>::apply_event_observed(
             &mut store,
@@ -959,8 +1106,6 @@ impl<S: FlightReplayable> ReplayPlayer<S> {
             self.validator,
         )?;
 
-        // Opportunistically cache `target` if it sits on a stride boundary and isn't cached yet,
-        // evicting LRU non-zero checkpoints to stay strictly within `max_checkpoint_bytes`.
         let stride = self.limits.checkpoint_stride.max(1);
         if target % stride == 0 && target < max {
             if let CacheBackend::Cloneable {
@@ -1022,7 +1167,6 @@ impl<S: FlightReplayable> ReplayPlayer<S> {
         self.seek(prev)
     }
 
-    /// Lazy store inspection at `target`: seeks if needed and returns `&Store<S>`.
     pub fn inspect_store(&mut self, target: usize) -> Result<&Store<S>, FlightError> {
         let _ = self.seek(target)?;
         Ok(&self.current_store)

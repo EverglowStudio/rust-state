@@ -7,8 +7,9 @@ use rust_state::{
     TaskId, WorkClassification,
     recording::{
         Completion, Continuity, DispatchMeta, EndReason, FlightConfig, FlightError, FlightLog,
-        Integrity, OperationRecorderSink, Origin, RecordedHub, RecordingPolicy, RecordingProfile,
-        ReplayFrameKind, ReplayLimits, ReplayPlayer, ReplaySession, TapeMeta, WireTape,
+        Integrity, OpaqueCorrelation, OperationRecorderSink, Origin, RecordedHub, RecordingPolicy,
+        RecordingProfile, ReplayFrameKind, ReplayLimits, ReplayPlayer, ReplaySession, TapeMeta,
+        WireTape,
         bundle::{
             AttemptRecord, BundleManifest, CausalDeliveryOutcome, CausalLink, ConsistencyMode,
             GlobalEventEntry, ReplayEnvironment, RsBundle, ScheduledExpectation,
@@ -537,10 +538,7 @@ fn r01_r3_sensitive_session_rejects_replayable_and_allows_zero_leak_metadata_onl
         let meta_events = engine.export_metadata_events().await.unwrap();
         assert_eq!(meta_events.len(), 1);
         assert_eq!(meta_events[0].origin, Origin::User);
-        assert_eq!(
-            meta_events[0].action_name.as_deref(),
-            Some("import_route_feed")
-        );
+        assert_eq!(meta_events[0].action_name, Some("import_route_feed"));
         let serialized = format!("{meta_events:?}");
         assert!(
             !serialized.contains(secret_token),
@@ -1006,6 +1004,8 @@ fn r09_r10_v14_budget_rollover_truncation_and_untrusted_wire_defenses() {
         page_bytes: 256,
         max_frame_bytes: 2048,
         max_session_bytes: 1200,
+        max_retained_uncompressed_bytes: 64 * 1024,
+        max_retained_events: 1000,
         max_anchors: 4,
         compression_level: 1,
         global_sequence: None,
@@ -1054,6 +1054,8 @@ fn r09_r10_v14_budget_rollover_truncation_and_untrusted_wire_defenses() {
         page_bytes: 4096,
         max_frame_bytes: 128,
         max_session_bytes: 64 * 1024,
+        max_retained_uncompressed_bytes: 256 * 1024,
+        max_retained_events: 1000,
         max_anchors: 4,
         compression_level: 1,
         global_sequence: None,
@@ -1126,7 +1128,7 @@ fn r09_r10_v14_budget_rollover_truncation_and_untrusted_wire_defenses() {
         Err(FlightError::BudgetExceeded(_))
     ));
 
-    // Part D: Custom state executability validator catches invalid offset cleanly (simulating Next::Remote.offset).
+    // Part D: Custom state executability validator fails closed IMMEDIATELY (before projections/player creation).
     let mut bad_offset_hub = RecordedHub::new(CounterState::default());
     bad_offset_hub
         .enable_recording(RecordingProfile::Flight, FlightConfig::default(), 92)
@@ -1142,7 +1144,7 @@ fn r09_r10_v14_budget_rollover_truncation_and_untrusted_wire_defenses() {
         .unwrap()
         .to_bytes()
         .unwrap();
-    let bad_off_player = ReplayPlayer::<CounterState>::from_cloneable_with_validator(
+    let bad_off_res = ReplayPlayer::<CounterState>::from_cloneable_with_validator(
         &bad_off_bytes,
         ReplayLimits::default(),
         Some(|s| {
@@ -1152,12 +1154,8 @@ fn r09_r10_v14_budget_rollover_truncation_and_untrusted_wire_defenses() {
                 Ok(())
             }
         }),
-    )
-    .unwrap();
-    assert!(matches!(
-        bad_off_player.summary().integrity,
-        Integrity::Mismatch(_)
-    ));
+    );
+    assert!(matches!(bad_off_res, Err(FlightError::Divergence(_))));
 }
 
 #[test]
@@ -1318,7 +1316,6 @@ fn v12_non_clone_feature_records_and_replays_via_from_encoded() {
         &input1,
         &step1,
         &view1,
-        &[],
         &DispatchMeta::user(),
     );
 
@@ -1337,7 +1334,6 @@ fn v12_non_clone_feature_records_and_replays_via_from_encoded() {
         &input2,
         &step2,
         &view2,
-        &[],
         &DispatchMeta::driver_reply(),
     );
 
@@ -1385,7 +1381,8 @@ fn run_operation_planned_and_recorded_archive_on_completion_and_drop() {
             FlightConfig::default(),
             801,
             TapeMeta::default(),
-        );
+        )
+        .unwrap();
         let (out2, op2, _) = run_operation_recorded(
             TwoStepOp::default(),
             OpIntent::Save("world".into()),
@@ -1423,7 +1420,8 @@ fn run_operation_planned_and_recorded_archive_on_completion_and_drop() {
             FlightConfig::default(),
             802,
             TapeMeta::default(),
-        );
+        )
+        .unwrap();
         {
             let fut = run_operation_recorded(
                 TwoStepOp::default(),
@@ -1753,4 +1751,228 @@ fn bridge_in_situ_causal_hook_does_not_double_evaluate_and_bundle_m1_m2_a1_l2() 
         // Once halted, subsequent calls stay fail-closed!
         assert!(env.observe(2, None, "forward_add").is_err());
     });
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct UnitOutputOp {
+    done: bool,
+}
+
+impl Operation for UnitOutputOp {
+    const SCHEMA: &'static str = "test.unit_op.v1";
+    type Intent = ();
+    type Reply = ();
+    type Work = ();
+    type Fact = ();
+    type Metric = ();
+    type Output = ();
+    type ExpectedReply = ();
+
+    fn expected(_: &()) {}
+    fn accepts(&self, _: TaskId, _: &(), _: &()) -> bool {
+        true
+    }
+    fn reduce(&mut self, _: &Input<(), ()>, _: &mut OperationContext<()>) -> OperationStep<(), ()> {
+        self.done = true;
+        OperationStep::Finish(())
+    }
+}
+
+#[test]
+fn pi_review_p0_revocation_invalidates_frozen_export_and_stops_capture() {
+    futures_executor::block_on(async {
+        let engine = Engine::builder(CounterState::default())
+            .flight_recording(
+                RecordingPolicy::Replayable,
+                RecordingProfile::Flight,
+                FlightConfig::default(),
+                501,
+            )
+            .unwrap()
+            .start(|_, _, _| async { Ok(CounterReply::JobDone(0)) })
+            .unwrap();
+
+        let _ = engine
+            .dispatch(CounterIntent::SetNote("account-A-secret".into()))
+            .await
+            .unwrap();
+        // Phase A freeze BEFORE revocation!
+        let frozen_before_revoke = engine
+            .freeze_flight_recording(None, TapeMeta::default())
+            .await
+            .unwrap();
+
+        // Revoke authorization (simulating logout / account switch mid-export)!
+        engine.revoke_flight_recording().await.unwrap();
+
+        // Previously frozen handle MUST fail with FlightError::Revoked!
+        assert!(matches!(
+            frozen_before_revoke.into_bytes(),
+            Err(FlightError::Revoked)
+        ));
+
+        // Recording is permanently disabled; stats return None and subsequent dispatches are NOT recorded!
+        let _ = engine
+            .dispatch(CounterIntent::SetNote("account-B".into()))
+            .await
+            .unwrap();
+        assert!(engine.flight_recording_stats().await.unwrap().is_none());
+        assert!(matches!(
+            engine.export_flight_tape(None, TapeMeta::default()).await,
+            Err(FlightError::Disabled)
+        ));
+        engine.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn pi_review_p0_opaque_correlation_rejects_urls_and_secrets() {
+    assert!(OpaqueCorrelation::new("cmd_12345-ab.1").is_ok());
+    assert!(OpaqueCorrelation::new("https://secret.example.com/feed?token=abc").is_err());
+    assert!(OpaqueCorrelation::new("bearer secret token").is_err());
+    assert!(OpaqueCorrelation::new("").is_err());
+    assert!(OpaqueCorrelation::new("a".repeat(65)).is_err());
+}
+
+#[test]
+fn pi_review_p1_qa_strict_enforces_strict_verifier_default_hub_and_no_observer_metric_leak() {
+    // 1. RecordedHub with DEFAULT metrics=false still verifies QaStrict cleanly!
+    let mut hub = RecordedHub::new(CounterState::default());
+    // Intentionally DO NOT call hub.enable_metrics(true)!
+    hub.enable_strict_recording(FlightConfig::default(), 601)
+        .unwrap();
+    let _ = hub.apply(
+        Input::Send(CounterIntent::Add(5)),
+        1,
+        1,
+        &DispatchMeta::user(),
+    );
+    let tape = hub.export_tape(None, TapeMeta::default()).unwrap();
+    let bytes = tape.to_bytes().unwrap();
+
+    // Ordinary non-strict ReplayPlayer MUST NOT return Integrity::Verified on a QaStrict tape!
+    let ordinary =
+        ReplayPlayer::<CounterState>::from_cloneable(&bytes, ReplayLimits::default()).unwrap();
+    assert_eq!(ordinary.summary().integrity, Integrity::MissingWitness);
+
+    // Strict verifier returns Integrity::Verified!
+    let strict =
+        ReplayPlayer::<CounterState>::from_strict_cloneable(&bytes, ReplayLimits::default(), None)
+            .unwrap();
+    assert_eq!(strict.summary().integrity, Integrity::Verified);
+
+    // 2. Engine with QaStrict + analytics consent DISABLED must NOT leak metrics to observe()!
+    futures_executor::block_on(async {
+        let observed_metrics = Arc::new(AtomicU64::new(0));
+        let observed_clone = Arc::clone(&observed_metrics);
+        let engine = Engine::builder(CounterState::default())
+            .observe(move |pub_frame| {
+                observed_clone.fetch_add(pub_frame.batch.metrics.len() as u64, Ordering::Relaxed);
+                Ok(())
+            })
+            .flight_recording_strict(FlightConfig::default(), 602)
+            .unwrap()
+            .start(|_, _, _| async { Ok(CounterReply::JobDone(0)) })
+            .unwrap();
+
+        let _ = engine.dispatch(CounterIntent::Add(9)).await.unwrap();
+        assert_eq!(
+            observed_metrics.load(Ordering::Relaxed),
+            0,
+            "observer received unconsented metrics under QaStrict"
+        );
+        let eng_tape = engine
+            .export_flight_tape(None, TapeMeta::default())
+            .await
+            .unwrap();
+        let ver =
+            ReplaySession::<CounterState>::verify_strict(&eng_tape, &ReplayLimits::default(), None)
+                .unwrap();
+        assert_eq!(ver.summary.integrity, Integrity::Verified);
+        engine.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn pi_review_p1_serial_unit_output_survives_cbor_roundtrip() {
+    let mut store = Store::new(rust_state::Serial::new(UnitOutputOp::default()));
+    let _ = store.dispatch(Input::Send(()));
+    assert_eq!(store.state().result, Some(()));
+
+    let mut bytes = Vec::new();
+    ciborium::ser::into_writer(&store, &mut bytes).unwrap();
+    let decoded: Store<rust_state::Serial<UnitOutputOp>> =
+        ciborium::de::from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(
+        decoded.state().result,
+        Some(()),
+        "Some(()) must not collapse into None in CBOR"
+    );
+
+    let pending_store = Store::new(rust_state::Serial::new(UnitOutputOp::default()));
+    let mut pending_bytes = Vec::new();
+    ciborium::ser::into_writer(&pending_store, &mut pending_bytes).unwrap();
+    let decoded_pending: Store<rust_state::Serial<UnitOutputOp>> =
+        ciborium::de::from_reader(pending_bytes.as_slice()).unwrap();
+    assert_eq!(decoded_pending.state().result, None);
+}
+
+#[test]
+fn pi_review_p1_deflate_trailing_garbage_typed_validation_and_anchor_budget() {
+    // 1. OperationRecorderSink rejects QaStrict cleanly at construction.
+    assert!(matches!(
+        OperationRecorderSink::<TwoStepOp>::new(
+            RecordingProfile::QaStrict,
+            FlightConfig::default(),
+            701,
+            TapeMeta::default(),
+        ),
+        Err(FlightError::PolicyRejected(_))
+    ));
+
+    // 2. max_anchors == 0 disables anchors cleanly.
+    let mut no_anchor_hub = RecordedHub::new(CounterState::default());
+    no_anchor_hub
+        .enable_recording(
+            RecordingProfile::Flight,
+            FlightConfig {
+                max_anchors: 0,
+                ..FlightConfig::default()
+            },
+            702,
+        )
+        .unwrap();
+    assert!(matches!(
+        no_anchor_hub.mark_checkpoint(),
+        Err(FlightError::BudgetExceeded("anchors_disabled"))
+    ));
+
+    // 3. Raw DEFLATE member with appended trailing garbage inside declared length MUST fail!
+    let mut hub = RecordedHub::new(CounterState::default());
+    hub.enable_recording(RecordingProfile::Flight, FlightConfig::default(), 703)
+        .unwrap();
+    let _ = hub.apply(
+        Input::Send(CounterIntent::Add(1)),
+        1,
+        1,
+        &DispatchMeta::user(),
+    );
+    let mut tape = hub.export_tape(None, TapeMeta::default()).unwrap();
+    let mut poisoned_cp = tape.checkpoint_compressed.to_vec();
+    poisoned_cp.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    tape.header.checkpoint_compressed_len = poisoned_cp.len() as u32;
+    tape.checkpoint_compressed = Arc::from(poisoned_cp);
+    let poisoned_bytes = tape.to_bytes().unwrap();
+    assert!(matches!(
+        ReplayPlayer::<CounterState>::from_encoded(&poisoned_bytes, ReplayLimits::default()),
+        Err(FlightError::InvalidFormat(_))
+    ));
+
+    // 4. Typed ReplaySession::verify rejects unchecked WireTape with absurd event_count / sidecar!
+    let mut bogus = hub.export_tape(None, TapeMeta::default()).unwrap();
+    bogus.header.event_count = u64::MAX;
+    assert!(matches!(
+        ReplaySession::<CounterState>::verify(&bogus, &ReplayLimits::default(), None),
+        Err(FlightError::BudgetExceeded("max_events"))
+    ));
 }

@@ -95,6 +95,36 @@ pub trait Operation: Sized {
     }
 }
 
+#[cfg(feature = "serde")]
+mod serial_result_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    enum TaggedResult<T> {
+        Pending,
+        Finished(T),
+    }
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        value: &Option<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            None => TaggedResult::<&T>::Pending.serialize(serializer),
+            Some(v) => TaggedResult::Finished(v).serialize(serializer),
+        }
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<T>, D::Error> {
+        match TaggedResult::<T>::deserialize(deserializer)? {
+            TaggedResult::Pending => Ok(None),
+            TaggedResult::Finished(v) => Ok(Some(v)),
+        }
+    }
+}
+
 /// Pure adapter. Extra starts while waiting are ignored. A new start after
 /// completion retains domain state and clears the previous result.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +141,7 @@ pub trait Operation: Sized {
 )]
 pub struct Serial<O: Operation> {
     pub state: O,
+    #[cfg_attr(feature = "serde", serde(with = "serial_result_serde"))]
     pub result: Option<O::Output>,
 }
 
