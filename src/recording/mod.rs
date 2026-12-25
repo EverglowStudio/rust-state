@@ -8,6 +8,8 @@
 pub mod bundle;
 mod flight;
 mod replay;
+#[cfg(feature = "runtime-core-recording")]
+pub mod replay_env;
 mod wire;
 
 use crate::{Admission, Divergence, Feature, Input, Store, TaskId};
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{fmt, io::Cursor, num::NonZeroUsize, sync::Arc, sync::atomic::AtomicU64};
 
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 pub(crate) use flight::FlightCapture;
 pub use flight::{
     FlightLog, FrozenExport, MetadataFlightLog, OperationRecorderSink, RecordedHub,
@@ -26,6 +28,13 @@ pub use flight::{
 pub use replay::{
     ReplayFrame, ReplayFrameKind, ReplayPlayer, ReplaySession, ReplaySummary, ReplayVerification,
     StepValidator, TimelineMarker,
+};
+#[cfg(all(feature = "runtime-core-recording", feature = "host-bridge"))]
+pub use replay_env::ReplayHostConfig;
+#[cfg(feature = "runtime-core-recording")]
+pub use replay_env::{
+    ReplayClock, ReplayEnvError, ReplayEnvReport, ReplayEnvStep, ReplayEnvironment,
+    ReplayIdGenerator, ScheduleDivergence,
 };
 pub use wire::{ChunkDirectoryEntry, WireHeader, WireTape};
 

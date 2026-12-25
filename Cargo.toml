@@ -21,11 +21,16 @@ default = ["list", "subscriptions", "testing-explore"]
 list = []
 subscriptions = []
 testing-explore = []
-runtime = ["dep:rust-runtime", "dep:futures-util", "dep:tokio", "dep:web-time"]
+runtime-core = ["dep:rust-runtime", "dep:futures-util", "dep:tokio", "dep:web-time"]
+runtime-events = ["runtime-core"]
+supervision = ["runtime-events"]
+host-bridge = ["runtime-events"]
+runtime = ["runtime-core", "runtime-events", "supervision", "host-bridge"]
 serde = ["dep:serde"]
 tracing = ["dep:tracing"]
 recording-core = ["serde", "dep:ciborium", "dep:miniz_oxide", "dep:crc32fast", "dep:sha2"]
-runtime-recording = ["runtime", "recording-core"]
+runtime-core-recording = ["runtime-core", "recording-core"]
+runtime-recording = ["runtime", "runtime-core-recording"]
 qa = ["serde", "dep:ciborium", "dep:sha2"]
 
 [dependencies]
@@ -80,3 +85,7 @@ harness = false
 [[test]]
 name = "recording_v4"
 required-features = ["runtime-recording", "qa"]
+
+[[test]]
+name = "replay_env"
+required-features = ["runtime-core-recording"]

@@ -1,3 +1,4 @@
+#![cfg(feature = "testing-explore")]
 use rust_state::{
     Admission, Context, Feature, Input, Recorder, Scenario, Step, Store, TaskId, TaskSnapshot,
     TestStore, explore,

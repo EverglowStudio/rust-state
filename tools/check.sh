@@ -13,10 +13,18 @@ cargo run -q --locked --offline --manifest-path "$consumer" | grep -Fx 'save req
 
 test "$(cargo tree --locked -e normal --depth 1 | wc -l)" -eq 1
 cargo test --locked
+cargo test --locked --no-default-features
 cargo test --locked --features serde
+cargo test --locked --no-default-features --features runtime-core
+cargo test --locked --no-default-features --features runtime-core,runtime-events
+cargo test --locked --no-default-features --features runtime-core,supervision
+cargo test --locked --no-default-features --features runtime-core,host-bridge
+cargo test --locked --no-default-features --features runtime-core-recording --test replay_env
+cargo test --locked --no-default-features --features runtime-recording --test replay_env
 cargo test --locked --features runtime
 cargo test --locked --all-features
 cargo +1.85.0 check --locked --all-targets --all-features --target-dir "$CARGO_TARGET_DIR/msrv"
+cargo +1.85.0 check --locked --no-default-features --features runtime-core-recording --target-dir "$CARGO_TARGET_DIR/msrv"
 node tools/qa-golden.mjs
 for example in host_lease shared_request serial_write lagging_reader; do
   cargo run -q --locked --features runtime --example "$example"

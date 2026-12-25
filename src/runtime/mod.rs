@@ -5,11 +5,14 @@ mod capture;
 #[cfg(feature = "qa")]
 pub use capture::{Recordable, RecordingError};
 mod clock;
-mod engine;
+pub(crate) mod engine;
+#[cfg(feature = "runtime-events")]
 mod events;
+#[cfg(feature = "host-bridge")]
 mod host;
 mod in_flight;
 mod slot;
+#[cfg(feature = "supervision")]
 mod supervision;
 
 use crate::{
@@ -18,18 +21,21 @@ use crate::{
 use rust_runtime::{
     BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SyncOutsideWasm, actor::ActorError,
 };
-use std::{
-    num::NonZeroUsize,
-    sync::{Arc, Mutex},
-};
+#[cfg(any(feature = "runtime-events", feature = "host-bridge"))]
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
 
 pub use call_feature::{CallFeature, CallStart, reduce_call};
 pub use clock::{Clock, ManualClock, MonotonicClock, drive_debounce, drive_debounce_with_epoch};
 pub use engine::{
     CloseHandle, CloseReport, Command, Decision, DriverFailure, DriverFault, Engine, EngineBuilder,
-    Inbox, Observation, Publication, Published, RedactedPublication, Ticket, TryDispatchError,
+    Inbox, Observation, Published, Ticket, TryDispatchError,
 };
+#[cfg(feature = "host-bridge")]
+pub use engine::{Publication, RedactedPublication};
+#[cfg(feature = "runtime-events")]
 pub use events::{Event, EventLog};
+#[cfg(feature = "host-bridge")]
 pub use host::{
     ClaimAuthority, ClaimError, ClaimToken, ClaimedTask, Disposition, HostWorkStatus, Pending,
     PendingEvent, PendingMeta, PendingRemoval, PendingSnapshot, PendingUpdate, Redacted, TaskRef,
@@ -40,6 +46,7 @@ pub use in_flight::{
     RevokedResources, Settlement,
 };
 pub use slot::{SingleSlot, SlotJob};
+#[cfg(feature = "supervision")]
 pub use supervision::{
     AdoptError, BarrierReport, Bridge, BridgeBuilder, BridgeCausalEvent, BridgeCausalOutcome,
     BridgeHandle, BridgeReport, CloseBarrier, CloseBarrierHandle, ClosingSession, GapPolicy,

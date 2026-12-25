@@ -1,5 +1,6 @@
 //! Deterministic 10,000-row first-frame and single-row update cost & allocation
 //! verification for [`IndexedProjection`].
+#![cfg(feature = "list")]
 use rust_state::{IndexedProjection, IndexedRows, SliceSegment};
 use std::sync::{
     Arc,

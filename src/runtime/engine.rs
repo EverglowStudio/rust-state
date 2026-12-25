@@ -1,8 +1,9 @@
 //! Single writer execution on rust-runtime. Delivery cursors, ordinary calls,
 //! durable host requests and cleanup are deliberately independent.
+#[cfg(feature = "host-bridge")]
 use super::host::{Book, DEFAULT_PENDING_LOG_CAPACITY, DrainGate, Policy, PublishDisposal};
 use super::*;
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 use crate::recording::{
     DispatchMeta, EndReason, FlightCapture, FlightConfig, FlightError, FlightRecordable,
     FrozenExport, MetadataEvent, RecordingPolicy, RecordingProfile, RecordingStats,
@@ -31,7 +32,9 @@ pub struct Decision<F> {
     pub admission: Admission,
     pub facts: Vec<F>,
     pub revision: u64,
+    #[cfg(feature = "host-bridge")]
     pub pending_revision: u64,
+    #[cfg(feature = "host-bridge")]
     pub disposition: Option<Disposition>,
 }
 
@@ -45,13 +48,18 @@ pub struct Published<V> {
 /// strictly after the snapshot. No polling is needed to register a reader.
 pub struct Observation<V, F> {
     pub snapshot: Published<V>,
+    #[cfg(feature = "runtime-events")]
     pub event_cursor: u64,
     pub changes: BoxStream<'static, Result<Published<V>, ActorError>>,
+    #[cfg(feature = "runtime-events")]
     pub facts: Option<BoxStream<'static, Event<F>>>,
+    #[cfg(not(feature = "runtime-events"))]
+    _fact: std::marker::PhantomData<fn() -> F>,
 }
 
 /// One ordered observation of a commit. No engine lock is held during this
 /// callback. Encoding belongs to the adapter, never to the feature.
+#[cfg(feature = "host-bridge")]
 pub struct Publication<'a, S: RuntimeFeature> {
     pub batch: &'a DispatchBatch<S>,
     pub outstanding: &'a Pending<S::Work>,
@@ -60,6 +68,7 @@ pub struct Publication<'a, S: RuntimeFeature> {
 
 /// Redacted observation of a commit safe for sessions with isolated sensitive host work.
 /// Never exposes raw inputs, effects, or unredacted host work payloads.
+#[cfg(feature = "host-bridge")]
 pub struct RedactedPublication<'a, S: RuntimeFeature> {
     pub sequence: u64,
     pub time_ms: u64,
@@ -109,14 +118,46 @@ impl CloseReport {
 type ResultOf<S> = Result<Decision<<S as Feature>::Fact>, ActorError>;
 #[cfg(feature = "qa")]
 type RecordingSlot<S> = Arc<Mutex<Option<Result<QaTape<S>, Divergence>>>>;
+#[cfg(feature = "host-bridge")]
 type HostBook<S> = Arc<Mutex<Book<<S as Feature>::Work, <S as Feature>::Reply>>>;
+#[cfg(feature = "host-bridge")]
 type SessionPolicy<S> = Policy<<S as Feature>::Work, <S as Feature>::Reply>;
 type ClockRef = Arc<dyn Clock>;
 type FailureReply<S> = fn(DriverFault, &<S as Feature>::ExpectedReply) -> <S as Feature>::Reply;
 
+#[cfg(feature = "runtime-core-recording")]
+pub(crate) enum ReplayCommitEvent<'a, I, R> {
+    Input {
+        input: &'a Input<I, R>,
+        input_time_ms: u64,
+        store_seq: u64,
+        admission: Admission,
+    },
+    #[cfg(feature = "host-bridge")]
+    TaskRetired { id: TaskId, store_seq: u64 },
+}
+
+#[cfg(feature = "runtime-core-recording")]
+trait ReplayCommitListener<S: RuntimeFeature>: SendOutsideWasm {
+    fn on_commit(&mut self, event: ReplayCommitEvent<'_, S::Intent, S::Reply>);
+}
+#[cfg(feature = "runtime-core-recording")]
+impl<S: RuntimeFeature, F> ReplayCommitListener<S> for F
+where
+    F: FnMut(ReplayCommitEvent<'_, S::Intent, S::Reply>) + SendOutsideWasm,
+{
+    fn on_commit(&mut self, event: ReplayCommitEvent<'_, S::Intent, S::Reply>) {
+        self(event);
+    }
+}
+#[cfg(feature = "runtime-core-recording")]
+type ReplayCommitHook<S> = Box<dyn ReplayCommitListener<S>>;
+
+#[cfg(feature = "host-bridge")]
 trait Observer<S: RuntimeFeature>: SendOutsideWasm {
     fn publish(&mut self, frame: Publication<'_, S>) -> Result<(), ActorError>;
 }
+#[cfg(feature = "host-bridge")]
 impl<S: RuntimeFeature, F> Observer<S> for F
 where
     F: FnMut(Publication<'_, S>) -> Result<(), ActorError> + SendOutsideWasm,
@@ -126,9 +167,11 @@ where
     }
 }
 
+#[cfg(feature = "host-bridge")]
 trait RedactedObserver<S: RuntimeFeature>: SendOutsideWasm {
     fn publish(&mut self, frame: RedactedPublication<'_, S>) -> Result<(), ActorError>;
 }
+#[cfg(feature = "host-bridge")]
 impl<S: RuntimeFeature, F> RedactedObserver<S> for F
 where
     F: FnMut(RedactedPublication<'_, S>) -> Result<(), ActorError> + SendOutsideWasm,
@@ -168,6 +211,7 @@ struct Writer<S: RuntimeFeature> {
     jobs: BTreeMap<TaskId, CancellationToken>,
     // An internal future cannot retry a result. Reserve the space needed by
     // its successor handoffs before starting the executor.
+    #[cfg(feature = "host-bridge")]
     reservations: BTreeMap<TaskId, usize>,
     driver: Box<dyn Driver<S>>,
     clock: ClockRef,
@@ -176,20 +220,31 @@ struct Writer<S: RuntimeFeature> {
     views: watch::Sender<Option<Published<S::View>>>,
     #[cfg(feature = "qa")]
     capture: Option<(Capture<S>, RecordingSlot<S>)>,
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     flight: Option<FlightCapture<S>>,
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
+    replay_commit_hook: Option<ReplayCommitHook<S>>,
+    #[cfg(all(feature = "runtime-core-recording", feature = "host-bridge"))]
     r3_restricted: bool,
+    #[cfg(feature = "host-bridge")]
     observe: Option<Box<dyn Observer<S>>>,
+    #[cfg(feature = "host-bridge")]
     observe_redacted: Option<Box<dyn RedactedObserver<S>>>,
+    #[cfg(feature = "runtime-events")]
     events: Option<EventLog<S::Fact>>,
     retain_terminal_view: bool,
+    #[cfg(feature = "host-bridge")]
     policy: Option<SessionPolicy<S>>,
     failure_reply: Option<FailureReply<S>>,
+    #[cfg(feature = "host-bridge")]
     reserve: fn(&S, &S::Intent) -> usize,
+    #[cfg(feature = "host-bridge")]
     followups: fn(&S, &S::Reply) -> usize,
+    #[cfg(feature = "host-bridge")]
     private: fn(&S::Work) -> usize,
+    #[cfg(feature = "host-bridge")]
     host: HostBook<S>,
+    #[cfg(feature = "host-bridge")]
     host_transition_lock: Arc<Mutex<()>>,
     report: Arc<Mutex<CloseReport>>,
 }
@@ -199,28 +254,41 @@ impl<S: RuntimeFeature> Drop for Writer<S> {
         for token in self.jobs.values() {
             token.cancel();
         }
-        let (retired_ids, remaining_vault, pending_log) = {
+        #[cfg(feature = "host-bridge")]
+        {
+            let (retired_ids, remaining_vault, pending_log) = {
+                let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
+                report.cancelled = self.jobs.len();
+                let mut book = self.host.lock().unwrap_or_else(|e| e.into_inner());
+                let retired_ids = std::mem::take(&mut book.retire_in_store);
+                report.draining = self.hub.draining().len() + book.inflight_claimed_count();
+                report.outstanding = book.pending.tasks.len();
+                report.unacknowledged = book.accepted.len();
+                let remaining_vault = std::mem::take(&mut book.vault);
+                let pending_log = book.pending_log.clone();
+                (retired_ids, remaining_vault, pending_log)
+            };
+            // Retire Store tasks and invoke Clock/recording strictly outside report and host locks.
+            for id in retired_ids {
+                self.hub.retire_task(id);
+                #[cfg(feature = "runtime-core-recording")]
+                if let Some(flight) = &mut self.flight {
+                    let obs = self.epoch.saturating_add(self.clock.now_ms());
+                    flight.record_task_retired(self.hub.store(), id, obs);
+                }
+            }
+            pending_log.close();
+            drop(remaining_vault);
+        }
+        #[cfg(not(feature = "host-bridge"))]
+        {
             let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
             report.cancelled = self.jobs.len();
-            let mut book = self.host.lock().unwrap_or_else(|e| e.into_inner());
-            let retired_ids = std::mem::take(&mut book.retire_in_store);
-            report.draining = self.hub.draining().len() + book.inflight_claimed_count();
-            report.outstanding = book.pending.tasks.len();
-            report.unacknowledged = book.accepted.len();
-            let remaining_vault = std::mem::take(&mut book.vault);
-            let pending_log = book.pending_log.clone();
-            (retired_ids, remaining_vault, pending_log)
-        };
-        // Retire Store tasks and invoke Clock/recording strictly outside report and host locks.
-        for id in retired_ids {
-            self.hub.retire_task(id);
-            #[cfg(feature = "runtime-recording")]
-            if let Some(flight) = &mut self.flight {
-                let obs = self.epoch.saturating_add(self.clock.now_ms());
-                flight.record_task_retired(self.hub.store(), id, obs);
-            }
+            report.draining = self.hub.draining().len();
+            report.outstanding = 0;
+            report.unacknowledged = 0;
         }
-        #[cfg(feature = "runtime-recording")]
+        #[cfg(feature = "runtime-core-recording")]
         if let Some(flight) = &mut self.flight {
             let obs = self.epoch.saturating_add(self.clock.now_ms());
             let reason = if self.closing.load(Ordering::Acquire) {
@@ -230,11 +298,10 @@ impl<S: RuntimeFeature> Drop for Writer<S> {
             };
             flight.record_session_ended(self.hub.store(), reason, obs);
         }
-        pending_log.close();
-        drop(remaining_vault);
         if !self.retain_terminal_view {
             self.views.send_replace(None);
         }
+        #[cfg(feature = "runtime-events")]
         if let Some(events) = &self.events {
             events.close();
         }
@@ -251,15 +318,21 @@ impl<S: RuntimeFeature> Actor for Writer<S> {}
 pub enum Command<I, R> {
     Send(I),
     Cleanup(I),
+    #[cfg(feature = "host-bridge")]
     Complete(TaskRef, R),
     Inspect,
+    #[cfg(not(feature = "host-bridge"))]
+    #[doc(hidden)]
+    _Reply(std::marker::PhantomData<R>),
 }
 
+#[cfg(feature = "host-bridge")]
 struct ReadCommit<S: RuntimeFeature, F> {
     input: Option<Dispatch<S>>,
     read: F,
 }
 
+#[cfg(feature = "host-bridge")]
 impl<S, F, T> Message for ReadCommit<S, F>
 where
     S: RuntimeFeature,
@@ -269,6 +342,7 @@ where
     type Reply = Result<T, ActorError>;
 }
 
+#[cfg(feature = "host-bridge")]
 impl<S, F, T> Handler<ReadCommit<S, F>> for Writer<S>
 where
     S: RuntimeFeature,
@@ -285,17 +359,46 @@ where
     }
 }
 
+#[cfg(not(feature = "host-bridge"))]
+struct InspectTurn<F>(F);
+
+#[cfg(not(feature = "host-bridge"))]
+impl<F, T> Message for InspectTurn<F>
+where
+    T: SendOutsideWasm + 'static,
+    F: FnOnce() -> T + SendOutsideWasm + 'static,
+{
+    type Reply = T;
+}
+
+#[cfg(not(feature = "host-bridge"))]
+impl<S, F, T> Handler<InspectTurn<F>> for Writer<S>
+where
+    S: RuntimeFeature,
+    T: SendOutsideWasm + 'static,
+    F: FnOnce() -> T + SendOutsideWasm + 'static,
+{
+    type Future<'a> = std::future::Ready<T>;
+    fn handle(&mut self, msg: InspectTurn<F>, _: ActorContext) -> Self::Future<'_> {
+        std::future::ready((msg.0)())
+    }
+}
+
 enum Origin {
     Intent,
     Cleanup,
-    Host { task: TaskRef, auto_ack: bool },
+    #[cfg(feature = "host-bridge")]
+    Host {
+        task: TaskRef,
+        auto_ack: bool,
+    },
     Driver,
 }
 struct Dispatch<S: RuntimeFeature> {
     address: ActorRef<Writer<S>>,
     origin: Origin,
     input: Input<S::Intent, S::Reply>,
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     meta: Option<DispatchMeta>,
 }
 impl<S: RuntimeFeature> Message for Dispatch<S> {
@@ -325,7 +428,7 @@ struct Submit<S: RuntimeFeature> {
     address: ActorRef<Writer<S>>,
     intent: S::Intent,
     result: oneshot::Sender<ResultOf<S>>,
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     meta: Option<DispatchMeta>,
 }
 impl<S: RuntimeFeature> Message for Submit<S> {
@@ -347,7 +450,7 @@ impl<S: RuntimeFeature> Handler<Submit<S>> for Writer<S> {
                 address: msg.address,
                 origin: Origin::Intent,
                 input: Input::Send(msg.intent),
-                #[cfg(feature = "runtime-recording")]
+                #[cfg(feature = "runtime-core-recording")]
                 meta: msg.meta,
             },
             &ctx,
@@ -357,13 +460,13 @@ impl<S: RuntimeFeature> Handler<Submit<S>> for Writer<S> {
     }
 }
 
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 struct FlightStatsMsg;
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl Message for FlightStatsMsg {
     type Reply = Option<RecordingStats>;
 }
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl<S: RuntimeFeature> Handler<FlightStatsMsg> for Writer<S> {
     type Future<'a> = std::future::Ready<Option<RecordingStats>>;
     fn handle(&mut self, _: FlightStatsMsg, _: ActorContext) -> Self::Future<'_> {
@@ -371,13 +474,13 @@ impl<S: RuntimeFeature> Handler<FlightStatsMsg> for Writer<S> {
     }
 }
 
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 struct FlightMarkCheckpointMsg;
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl Message for FlightMarkCheckpointMsg {
     type Reply = Result<u64, FlightError>;
 }
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl<S: RuntimeFeature> Handler<FlightMarkCheckpointMsg> for Writer<S> {
     type Future<'a> = std::future::Ready<Result<u64, FlightError>>;
     fn handle(&mut self, _: FlightMarkCheckpointMsg, _: ActorContext) -> Self::Future<'_> {
@@ -389,16 +492,16 @@ impl<S: RuntimeFeature> Handler<FlightMarkCheckpointMsg> for Writer<S> {
     }
 }
 
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 struct FlightFreezeMsg {
     anchor_id: Option<u64>,
     meta: TapeMeta,
 }
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl Message for FlightFreezeMsg {
     type Reply = Result<FrozenExport, FlightError>;
 }
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl<S: RuntimeFeature> Handler<FlightFreezeMsg> for Writer<S> {
     type Future<'a> = std::future::Ready<Result<FrozenExport, FlightError>>;
     fn handle(&mut self, msg: FlightFreezeMsg, _: ActorContext) -> Self::Future<'_> {
@@ -410,13 +513,13 @@ impl<S: RuntimeFeature> Handler<FlightFreezeMsg> for Writer<S> {
     }
 }
 
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 struct FlightClearMsg;
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl Message for FlightClearMsg {
     type Reply = Result<(), FlightError>;
 }
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl<S: RuntimeFeature> Handler<FlightClearMsg> for Writer<S> {
     type Future<'a> = std::future::Ready<Result<(), FlightError>>;
     fn handle(&mut self, _: FlightClearMsg, _: ActorContext) -> Self::Future<'_> {
@@ -428,13 +531,13 @@ impl<S: RuntimeFeature> Handler<FlightClearMsg> for Writer<S> {
     }
 }
 
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 struct FlightRevokeMsg;
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl Message for FlightRevokeMsg {
     type Reply = ();
 }
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl<S: RuntimeFeature> Handler<FlightRevokeMsg> for Writer<S> {
     type Future<'a> = std::future::Ready<()>;
     fn handle(&mut self, _: FlightRevokeMsg, _: ActorContext) -> Self::Future<'_> {
@@ -445,21 +548,22 @@ impl<S: RuntimeFeature> Handler<FlightRevokeMsg> for Writer<S> {
     }
 }
 
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 struct FlightEnableMsg {
     policy: RecordingPolicy,
     profile: RecordingProfile,
     config: FlightConfig,
     session_instance_id: u64,
 }
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl Message for FlightEnableMsg {
     type Reply = Result<(), FlightError>;
 }
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl<S: RuntimeFeature + FlightRecordable> Handler<FlightEnableMsg> for Writer<S> {
     type Future<'a> = std::future::Ready<Result<(), FlightError>>;
     fn handle(&mut self, msg: FlightEnableMsg, _: ActorContext) -> Self::Future<'_> {
+        #[cfg(feature = "host-bridge")]
         if msg.policy == RecordingPolicy::Replayable && self.r3_restricted {
             return std::future::ready(Err(FlightError::PolicyRejected(
                 "replayable recording is forbidden on R3 sensitive or classified sessions",
@@ -491,13 +595,13 @@ impl<S: RuntimeFeature + FlightRecordable> Handler<FlightEnableMsg> for Writer<S
     }
 }
 
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 struct FlightExportMetadataMsg;
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl Message for FlightExportMetadataMsg {
     type Reply = Vec<MetadataEvent>;
 }
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl<S: RuntimeFeature> Handler<FlightExportMetadataMsg> for Writer<S> {
     type Future<'a> = std::future::Ready<Vec<MetadataEvent>>;
     fn handle(&mut self, _: FlightExportMetadataMsg, _: ActorContext) -> Self::Future<'_> {
@@ -518,7 +622,7 @@ impl<S: RuntimeFeature> Writer<S> {
             address: msg.address.clone(),
             origin: Origin::Driver,
             input: Input::Receive { id, reply },
-            #[cfg(feature = "runtime-recording")]
+            #[cfg(feature = "runtime-core-recording")]
             meta: Some(DispatchMeta::driver_reply()),
         };
         let failure = match msg.result {
@@ -569,6 +673,7 @@ impl<S: RuntimeFeature> Writer<S> {
 
     fn apply(&mut self, msg: Dispatch<S>, ctx: &ActorContext) -> ResultOf<S> {
         let permit = self.metrics.permit();
+        #[cfg(feature = "host-bridge")]
         let reject = |busy: bool| {
             if let Some(permit) = &permit {
                 self.metrics.count(permit, |stats| {
@@ -579,11 +684,13 @@ impl<S: RuntimeFeature> Writer<S> {
                 });
             }
         };
+        #[cfg(feature = "host-bridge")]
         let transition_guard = self.policy.as_ref().map(|_| {
             self.host_transition_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
         });
+        #[cfg(feature = "host-bridge")]
         if self.policy.is_some() {
             let retired_ids = {
                 let mut book = self.host.lock().unwrap_or_else(|e| e.into_inner());
@@ -592,19 +699,30 @@ impl<S: RuntimeFeature> Writer<S> {
             for id in retired_ids {
                 self.hub.retire_task(id);
                 self.reservations.remove(&id);
-                #[cfg(feature = "runtime-recording")]
-                if let Some(flight) = &mut self.flight {
-                    let obs = self.epoch.saturating_add(self.clock.now_ms());
-                    flight.record_task_retired(self.hub.store(), id, obs);
+                #[cfg(feature = "runtime-core-recording")]
+                {
+                    if let Some(flight) = &mut self.flight {
+                        let obs = self.epoch.saturating_add(self.clock.now_ms());
+                        flight.record_task_retired(self.hub.store(), id, obs);
+                    }
+                    if let Some(hook) = &mut self.replay_commit_hook {
+                        hook.on_commit(ReplayCommitEvent::TaskRetired {
+                            id,
+                            store_seq: self.hub.store().sequence(),
+                        });
+                    }
                 }
             }
         }
-        #[cfg(feature = "runtime-recording")]
+        #[cfg(feature = "runtime-core-recording")]
         let flight_meta = msg.meta.unwrap_or_else(|| match &msg.origin {
             Origin::Intent => DispatchMeta::default(),
             Origin::Cleanup => DispatchMeta::lifecycle(),
-            Origin::Host { .. } | Origin::Driver => DispatchMeta::driver_reply(),
+            #[cfg(feature = "host-bridge")]
+            Origin::Host { .. } => DispatchMeta::driver_reply(),
+            Origin::Driver => DispatchMeta::driver_reply(),
         });
+        #[cfg(feature = "host-bridge")]
         let host_ref = match (&msg.input, msg.origin) {
             (Input::Receive { reply, .. }, Origin::Host { task, auto_ack }) => {
                 let (disposition, revision) = self
@@ -633,6 +751,7 @@ impl<S: RuntimeFeature> Writer<S> {
             }
             _ => None,
         };
+        #[cfg(feature = "host-bridge")]
         if let Some(policy) = &self.policy {
             let slots = match &msg.input {
                 Input::Send(intent) => (self.reserve)(self.hub.state(), intent),
@@ -671,7 +790,7 @@ impl<S: RuntimeFeature> Writer<S> {
             }
         }
         let now = self.epoch.saturating_add(self.clock.now_ms());
-        #[cfg(feature = "runtime-recording")]
+        #[cfg(feature = "runtime-core-recording")]
         let pre_step_store_time = self.hub.store().time_ms();
         let collect = permit.is_some();
         #[cfg(feature = "qa")]
@@ -683,84 +802,88 @@ impl<S: RuntimeFeature> Writer<S> {
         self.hub.enable_metrics(collect);
         let mut batch = self.hub.apply(msg.input, now);
         let admission = batch.step.admission;
-        let mut pending = Pending::default();
-        let mut pending_changed = false;
-        let mut pending_meta: Vec<PendingMeta> = Vec::new();
-        let mut disposal: Option<PublishDisposal<S::Work, S::Reply>> = None;
-        let mut had_sensitive = false;
-        if let Some(policy) = &self.policy {
-            if admission == Admission::Applied {
-                if let Input::Receive { id, .. } = &batch.input {
-                    self.reservations.remove(id);
-                }
-                for effect in &batch.step.effects {
-                    match effect {
-                        Effect::Cancel { id } => {
-                            self.reservations.remove(id);
-                        }
-                        Effect::Run { id, work }
-                            if self.hub.pending().contains(id)
-                                && (policy.generation)(work).is_none() =>
-                        {
-                            let slots = (self.private)(work);
-                            if slots != 0 {
-                                self.reservations.insert(*id, slots);
+        #[cfg(feature = "host-bridge")]
+        let (pending, pending_changed, pending_meta, had_sensitive) = {
+            let mut pending = Pending::default();
+            let mut pending_changed = false;
+            let mut pending_meta: Vec<PendingMeta> = Vec::new();
+            let mut disposal: Option<PublishDisposal<S::Work, S::Reply>> = None;
+            let mut had_sensitive = false;
+            if let Some(policy) = &self.policy {
+                if admission == Admission::Applied {
+                    if let Input::Receive { id, .. } = &batch.input {
+                        self.reservations.remove(id);
+                    }
+                    for effect in &batch.step.effects {
+                        match effect {
+                            Effect::Cancel { id } => {
+                                self.reservations.remove(id);
                             }
+                            Effect::Run { id, work }
+                                if self.hub.pending().contains(id)
+                                    && (policy.generation)(work).is_none() =>
+                            {
+                                let slots = (self.private)(work);
+                                if slots != 0 {
+                                    self.reservations.insert(*id, slots);
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
-            }
-            let reserved = self
-                .reservations
-                .values()
-                .copied()
-                .fold(0usize, usize::saturating_add);
-            let input_reply = match &batch.input {
-                Input::Receive { reply, .. } => Some(reply),
-                Input::Send(_) => None,
-            };
-            let allow_sensitive = self.observe.is_none();
-            let capture_meta = self.observe_redacted.is_some();
-            let published = Book::publish(
-                &self.host,
-                admission,
-                input_reply,
-                &mut batch.step.effects,
-                policy,
-                &self.hub,
-                host_ref,
-                reserved,
-                allow_sensitive,
-                capture_meta,
-            );
-            let outcome = match published {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    drop(transition_guard);
-                    return Err(error);
+                let reserved = self
+                    .reservations
+                    .values()
+                    .copied()
+                    .fold(0usize, usize::saturating_add);
+                let input_reply = match &batch.input {
+                    Input::Receive { reply, .. } => Some(reply),
+                    Input::Send(_) => None,
+                };
+                let allow_sensitive = self.observe.is_none();
+                let capture_meta = self.observe_redacted.is_some();
+                let published = Book::publish(
+                    &self.host,
+                    admission,
+                    input_reply,
+                    &mut batch.step.effects,
+                    policy,
+                    &self.hub,
+                    host_ref,
+                    reserved,
+                    allow_sensitive,
+                    capture_meta,
+                );
+                let outcome = match published {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        drop(transition_guard);
+                        return Err(error);
+                    }
+                };
+                pending_changed = outcome.pending_changed;
+                had_sensitive = outcome.had_sensitive;
+                pending_meta = outcome.pending_meta;
+                pending.revision = outcome.pending.revision;
+                disposal = Some(outcome.disposal);
+                if self.observe.is_some() {
+                    pending = outcome.pending.materialize(policy.copy);
                 }
-            };
-            pending_changed = outcome.pending_changed;
-            had_sensitive = outcome.had_sensitive;
-            pending_meta = outcome.pending_meta;
-            pending.revision = outcome.pending.revision;
-            disposal = Some(outcome.disposal);
-            if self.observe.is_some() {
-                pending = outcome.pending.materialize(policy.copy);
             }
-        }
-        // Release host transition serialization BEFORE running disposal drops,
-        // notifications, publication callbacks, or event-log fan-out.
-        drop(transition_guard);
-        if let Some(disposal) = disposal {
-            disposal.finish();
-        }
+            // Release host transition serialization BEFORE running disposal drops,
+            // notifications, publication callbacks, or event-log fan-out.
+            drop(transition_guard);
+            if let Some(disposal) = disposal {
+                disposal.finish();
+            }
+            (pending, pending_changed, pending_meta, had_sensitive)
+        };
         #[cfg(feature = "qa")]
         if let Some((capture, _)) = &mut self.capture {
             capture.append(self.hub.store(), &batch);
         }
-        #[cfg(feature = "runtime-recording")]
+        #[cfg(feature = "runtime-core-recording")]
         if let Some(flight) = &mut self.flight {
             flight.record_input(
                 self.hub.store(),
@@ -773,6 +896,15 @@ impl<S: RuntimeFeature> Writer<S> {
                 batch.metrics.len(),
                 &flight_meta,
             );
+        }
+        #[cfg(feature = "runtime-core-recording")]
+        if let Some(hook) = &mut self.replay_commit_hook {
+            hook.on_commit(ReplayCommitEvent::Input {
+                input: &batch.input,
+                input_time_ms: now,
+                store_seq: batch.step.seq,
+                admission,
+            });
         }
         #[cfg(feature = "tracing")]
         if tracing::enabled!(target: "rust_state::breadcrumb", tracing::Level::DEBUG) {
@@ -825,6 +957,7 @@ impl<S: RuntimeFeature> Writer<S> {
                 view: batch.view.clone(),
             }));
         }
+        #[cfg(feature = "host-bridge")]
         if let Some(callback) = &mut self.observe {
             if had_sensitive {
                 return Err(ActorError::ExecutorStopped);
@@ -837,6 +970,7 @@ impl<S: RuntimeFeature> Writer<S> {
         }
         // Destructure `batch` and drop `input` immediately so sensitive input payloads
         // cannot linger across redacted observation or effect spawning.
+        #[cfg(feature = "host-bridge")]
         let DispatchBatch {
             input,
             step,
@@ -845,7 +979,15 @@ impl<S: RuntimeFeature> Writer<S> {
             changed,
             ..
         } = batch;
+        #[cfg(not(feature = "host-bridge"))]
+        let DispatchBatch {
+            input,
+            step,
+            revision,
+            ..
+        } = batch;
         drop(input);
+        #[cfg(feature = "host-bridge")]
         if let Some(callback) = &mut self.observe_redacted {
             callback.publish(RedactedPublication {
                 sequence: step.seq,
@@ -860,11 +1002,13 @@ impl<S: RuntimeFeature> Writer<S> {
                 pending: &pending_meta,
             })?;
         }
+        #[cfg(feature = "runtime-events")]
         if let Some(log) = &self.events {
             for fact in &step.facts {
                 log.push(fact.clone());
             }
         }
+        #[cfg(feature = "host-bridge")]
         let disposition = if host_ref.is_some() {
             if admission == Admission::Applied {
                 Some(Disposition::Accepted)
@@ -884,12 +1028,14 @@ impl<S: RuntimeFeature> Writer<S> {
                 }
                 Effect::Notify { .. } => {} // delivered to the observer in batch order
                 Effect::Run { id, work } => {
-                    if !self.hub.pending().contains(&id)
-                        || self
-                            .policy
-                            .as_ref()
-                            .is_some_and(|policy| (policy.generation)(&work).is_some())
-                    {
+                    #[cfg(feature = "host-bridge")]
+                    let handled_by_host = self
+                        .policy
+                        .as_ref()
+                        .is_some_and(|policy| (policy.generation)(&work).is_some());
+                    #[cfg(not(feature = "host-bridge"))]
+                    let handled_by_host = false;
+                    if !self.hub.pending().contains(&id) || handled_by_host {
                         continue;
                     }
                     let token = CancellationToken::new();
@@ -952,7 +1098,9 @@ impl<S: RuntimeFeature> Writer<S> {
             admission,
             facts: step.facts,
             revision,
+            #[cfg(feature = "host-bridge")]
             pending_revision: pending.revision,
+            #[cfg(feature = "host-bridge")]
             disposition,
         })
     }
@@ -962,22 +1110,36 @@ pub struct EngineBuilder<S: RuntimeFeature> {
     hub: Hub<S>,
     capacity: usize,
     clock: ClockRef,
+    #[cfg(feature = "host-bridge")]
     policy: Option<SessionPolicy<S>>,
+    #[cfg(feature = "host-bridge")]
     classify: fn(&S::Work) -> WorkClassification,
+    #[cfg(feature = "host-bridge")]
     has_custom_classifier: bool,
+    #[cfg(feature = "host-bridge")]
     sensitive: Option<fn(&S::Work) -> bool>,
+    #[cfg(feature = "host-bridge")]
     claim_authority: Option<ClaimAuthority>,
+    #[cfg(feature = "host-bridge")]
     pending_log_capacity: NonZeroUsize,
     failure_reply: Option<FailureReply<S>>,
+    #[cfg(feature = "host-bridge")]
     reserve: fn(&S, &S::Intent) -> usize,
+    #[cfg(feature = "host-bridge")]
     followups: fn(&S, &S::Reply) -> usize,
+    #[cfg(feature = "host-bridge")]
     private: fn(&S::Work) -> usize,
+    #[cfg(feature = "host-bridge")]
     observer: Option<Box<dyn Observer<S>>>,
+    #[cfg(feature = "host-bridge")]
     redacted_observer: Option<Box<dyn RedactedObserver<S>>>,
     #[cfg(feature = "qa")]
     capture: Option<Capture<S>>,
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     flight: Option<FlightCapture<S>>,
+    #[cfg(feature = "runtime-core-recording")]
+    replay_commit_hook: Option<ReplayCommitHook<S>>,
+    #[cfg(feature = "runtime-events")]
     events: Option<EventLog<S::Fact>>,
     retain_terminal_view: bool,
 }
@@ -987,22 +1149,36 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             hub,
             capacity: 32,
             clock: Arc::new(MonotonicClock::default()),
+            #[cfg(feature = "host-bridge")]
             policy: None,
+            #[cfg(feature = "host-bridge")]
             classify: |_| WorkClassification::default(),
+            #[cfg(feature = "host-bridge")]
             has_custom_classifier: false,
+            #[cfg(feature = "host-bridge")]
             sensitive: None,
+            #[cfg(feature = "host-bridge")]
             claim_authority: None,
+            #[cfg(feature = "host-bridge")]
             pending_log_capacity: NonZeroUsize::new(DEFAULT_PENDING_LOG_CAPACITY).unwrap(),
             failure_reply: None,
+            #[cfg(feature = "host-bridge")]
             reserve: |_, _| 1,
+            #[cfg(feature = "host-bridge")]
             followups: |_, _| 0,
+            #[cfg(feature = "host-bridge")]
             private: |_| 0,
+            #[cfg(feature = "host-bridge")]
             observer: None,
+            #[cfg(feature = "host-bridge")]
             redacted_observer: None,
             #[cfg(feature = "qa")]
             capture: None,
-            #[cfg(feature = "runtime-recording")]
+            #[cfg(feature = "runtime-core-recording")]
             flight: None,
+            #[cfg(feature = "runtime-core-recording")]
+            replay_commit_hook: None,
+            #[cfg(feature = "runtime-events")]
             events: None,
             retain_terminal_view: false,
         }
@@ -1026,10 +1202,12 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         self.clock = Arc::new(clock);
         self
     }
+    #[cfg(feature = "runtime-events")]
     pub fn events(mut self, capacity: NonZeroUsize) -> Self {
         self.events = Some(EventLog::new(capacity));
         self
     }
+    #[cfg(feature = "host-bridge")]
     pub fn observe(
         mut self,
         observer: impl FnMut(Publication<'_, S>) -> Result<(), ActorError> + SendOutsideWasm + 'static,
@@ -1041,6 +1219,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
     /// Observe commits through a redacted projection that never exposes raw inputs,
     /// effects, or sensitive host work payloads. Use this instead of [`Self::observe`]
     /// on sessions with isolated sensitive work or a [`ClaimAuthority`].
+    #[cfg(feature = "host-bridge")]
     pub fn observe_redacted(
         mut self,
         observer: impl FnMut(RedactedPublication<'_, S>) -> Result<(), ActorError>
@@ -1063,6 +1242,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
     /// producer needs no custom rule. Fan-out producers supply a conservative
     /// upper bound for new host work and any new private reservations.
     /// Return zero for pure retirement, even when the registry is full.
+    #[cfg(feature = "host-bridge")]
     pub fn reserve_host(mut self, reserve: fn(&S, &S::Intent) -> usize) -> Self {
         self.reserve = reserve;
         self
@@ -1076,6 +1256,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
     /// Charge the initial intent for enough headroom to make the first
     /// handoff possible. Budget violations by an adapter stop the writer
     /// before publishing any part of an over-capacity batch.
+    #[cfg(feature = "host-bridge")]
     pub fn reserve_followups(
         mut self,
         reply: fn(&S, &S::Reply) -> usize,
@@ -1089,6 +1270,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
     /// Select only work assigned to the host. Return its owning generation.
     /// Receipt capacity is a hard bound. At capacity, ack existing receipts
     /// before retrying completion; no existing receipt is evicted.
+    #[cfg(feature = "host-bridge")]
     pub fn external(
         mut self,
         session: u64,
@@ -1115,6 +1297,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
 
     /// Classify host work items into redacted metadata, sensitivity isolation,
     /// privilege requirements, and two-phase lease acknowledgement rules.
+    #[cfg(feature = "host-bridge")]
     pub fn classify_host_work(mut self, classify: fn(&S::Work) -> WorkClassification) -> Self {
         self.classify = classify;
         self.has_custom_classifier = true;
@@ -1126,6 +1309,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
 
     /// Mark matching host work items as sensitive so their payloads are isolated in
     /// the private vault and only retrievable strictly once via authorized [`Engine::claim`].
+    #[cfg(feature = "host-bridge")]
     pub fn sensitive_host_work(mut self, is_sensitive: fn(&S::Work) -> bool) -> Self {
         self.sensitive = Some(is_sensitive);
         if let Some(policy) = &mut self.policy {
@@ -1135,12 +1319,14 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
     }
 
     /// Bind an unforgeable [`ClaimAuthority`] governing authorized one-time payload claims.
+    #[cfg(feature = "host-bridge")]
     pub fn claim_authority(mut self, authority: ClaimAuthority) -> Self {
         self.claim_authority = Some(authority);
         self
     }
 
     /// Configure the bounded capacity of the redacted [`Engine::pending_updates`] log.
+    #[cfg(feature = "host-bridge")]
     pub fn pending_log(mut self, capacity: NonZeroUsize) -> Self {
         self.pending_log_capacity = capacity;
         self
@@ -1162,7 +1348,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
     /// Starting an [`Engine`] with `RecordingPolicy::Replayable` alongside any R3
     /// sensitive host-work vault, [`ClaimAuthority`], or custom classifier is
     /// unconditionally rejected by [`Self::start`]. Use `MetadataOnly` for R3 sessions.
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn flight_recording(
         mut self,
         policy: RecordingPolicy,
@@ -1194,7 +1380,7 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
 
     /// Configure unified `RST4` recording under [`RecordingProfile::QaStrict`] with
     /// layered per-step component witnesses.
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn flight_recording_strict(
         mut self,
         config: FlightConfig,
@@ -1213,9 +1399,18 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
 
     /// Configure [`RecordingPolicy::MetadataOnly`] recording without requiring
     /// `Serialize` on `S` or its inputs/replies. Safe for R3 sensitive sessions.
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn metadata_recording(mut self, config: FlightConfig, session_instance_id: u64) -> Self {
         self.flight = Some(FlightCapture::new_metadata(&config, session_instance_id));
+        self
+    }
+
+    #[cfg(feature = "runtime-core-recording")]
+    pub(crate) fn on_replay_commit(
+        mut self,
+        hook: impl FnMut(ReplayCommitEvent<'_, S::Intent, S::Reply>) + SendOutsideWasm + 'static,
+    ) -> Self {
+        self.replay_commit_hook = Some(Box::new(hook));
         self
     }
 
@@ -1226,24 +1421,29 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
     where
         Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
     {
-        // Reject configurations where raw inputs/effects could bypass sensitive vault isolation.
-        let vault_configured = self.sensitive.is_some() || self.claim_authority.is_some();
-        if self.observer.is_some() && vault_configured {
-            return Err(ActorError::StartFailed);
-        }
-        #[cfg(feature = "qa")]
-        if self.capture.is_some() && (vault_configured || self.has_custom_classifier) {
-            return Err(ActorError::StartFailed);
-        }
-        #[cfg(feature = "runtime-recording")]
-        if self
-            .flight
-            .as_ref()
-            .is_some_and(FlightCapture::is_replayable)
-            && (vault_configured || self.has_custom_classifier)
-        {
-            return Err(ActorError::StartFailed);
-        }
+        #[cfg(feature = "host-bridge")]
+        #[allow(unused_variables)]
+        let vault_configured = {
+            // Reject configurations where raw inputs/effects could bypass sensitive vault isolation.
+            let vault_configured = self.sensitive.is_some() || self.claim_authority.is_some();
+            if self.observer.is_some() && vault_configured {
+                return Err(ActorError::StartFailed);
+            }
+            #[cfg(feature = "qa")]
+            if self.capture.is_some() && (vault_configured || self.has_custom_classifier) {
+                return Err(ActorError::StartFailed);
+            }
+            #[cfg(feature = "runtime-core-recording")]
+            if self
+                .flight
+                .as_ref()
+                .is_some_and(FlightCapture::is_replayable)
+                && (vault_configured || self.has_custom_classifier)
+            {
+                return Err(ActorError::StartFailed);
+            }
+            vault_configured
+        };
 
         let (tx, views) = watch::channel(Some(Published {
             revision: self.hub.revision(),
@@ -1256,15 +1456,19 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         let recording = capture
             .as_ref()
             .map(|(_, slot): &(_, RecordingSlot<S>)| slot.clone());
-        let book = Book::new(
-            self.policy.as_ref().map(|policy| policy.session),
-            self.claim_authority,
-            self.policy.as_ref().map(|policy| policy.copy),
-            self.pending_log_capacity,
-        );
-        let drain_gate = Arc::clone(&book.drain_gate);
-        let host: HostBook<S> = Arc::new(Mutex::new(book));
-        let host_transition_lock = Arc::new(Mutex::new(()));
+        #[cfg(feature = "host-bridge")]
+        let (host, host_transition_lock, drain_gate) = {
+            let book = Book::new(
+                self.policy.as_ref().map(|policy| policy.session),
+                self.claim_authority,
+                self.policy.as_ref().map(|policy| policy.copy),
+                self.pending_log_capacity,
+            );
+            let drain_gate = Arc::clone(&book.drain_gate);
+            let host: HostBook<S> = Arc::new(Mutex::new(book));
+            let host_transition_lock = Arc::new(Mutex::new(()));
+            (host, host_transition_lock, drain_gate)
+        };
         let report = Arc::new(Mutex::new(CloseReport {
             outcome: Ok(()),
             first_failure: None,
@@ -1285,21 +1489,33 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             views: tx,
             #[cfg(feature = "qa")]
             capture,
-            #[cfg(feature = "runtime-recording")]
+            #[cfg(feature = "runtime-core-recording")]
             flight: self.flight,
-            #[cfg(feature = "runtime-recording")]
+            #[cfg(feature = "runtime-core-recording")]
+            replay_commit_hook: self.replay_commit_hook,
+            #[cfg(all(feature = "runtime-core-recording", feature = "host-bridge"))]
             r3_restricted: vault_configured || self.has_custom_classifier,
+            #[cfg(feature = "host-bridge")]
             observe: self.observer,
+            #[cfg(feature = "host-bridge")]
             observe_redacted: self.redacted_observer,
+            #[cfg(feature = "runtime-events")]
             events: self.events.clone(),
             retain_terminal_view: self.retain_terminal_view,
+            #[cfg(feature = "host-bridge")]
             policy: self.policy,
             failure_reply: self.failure_reply,
+            #[cfg(feature = "host-bridge")]
             reserve: self.reserve,
+            #[cfg(feature = "host-bridge")]
             followups: self.followups,
+            #[cfg(feature = "host-bridge")]
             private: self.private,
+            #[cfg(feature = "host-bridge")]
             reservations: BTreeMap::new(),
+            #[cfg(feature = "host-bridge")]
             host: host.clone(),
+            #[cfg(feature = "host-bridge")]
             host_transition_lock: Arc::clone(&host_transition_lock),
             report: report.clone(),
         };
@@ -1316,10 +1532,14 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             metrics,
             #[cfg(feature = "qa")]
             recording,
+            #[cfg(feature = "host-bridge")]
             host,
+            #[cfg(feature = "host-bridge")]
             host_transition_lock,
+            #[cfg(feature = "host-bridge")]
             drain_gate,
             close_started: Arc::default(),
+            #[cfg(feature = "runtime-events")]
             events: self.events,
             report,
         })
@@ -1361,7 +1581,7 @@ impl<S: RuntimeFeature> Inbox<S> {
         }
         self.submit(Input::Send(intent), Origin::Intent).await
     }
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub async fn dispatch_with_meta(&self, intent: S::Intent, meta: DispatchMeta) -> ResultOf<S> {
         if self.closing.load(Ordering::Acquire) {
             return Err(ActorError::Closed);
@@ -1381,7 +1601,7 @@ impl<S: RuntimeFeature> Inbox<S> {
                 address: self.address.clone(),
                 origin,
                 input,
-                #[cfg(feature = "runtime-recording")]
+                #[cfg(feature = "runtime-core-recording")]
                 meta: None,
             })
             .await?
@@ -1399,7 +1619,7 @@ impl<S: RuntimeFeature> Inbox<S> {
             address: self.address.clone(),
             intent,
             result,
-            #[cfg(feature = "runtime-recording")]
+            #[cfg(feature = "runtime-core-recording")]
             meta: None,
         }) {
             Ok(()) => Ok(Ticket(receiver)),
@@ -1425,9 +1645,13 @@ pub struct Engine<S: RuntimeFeature> {
     metrics: SharedMetrics<S::Metric>,
     #[cfg(feature = "qa")]
     recording: Option<RecordingSlot<S>>,
+    #[cfg(feature = "runtime-events")]
     events: Option<EventLog<S::Fact>>,
+    #[cfg(feature = "host-bridge")]
     host: HostBook<S>,
+    #[cfg(feature = "host-bridge")]
     host_transition_lock: Arc<Mutex<()>>,
+    #[cfg(feature = "host-bridge")]
     drain_gate: Arc<DrainGate>,
     close_started: Arc<OnceLock<SharedTask<CloseReport>>>,
     report: Arc<Mutex<CloseReport>>,
@@ -1482,15 +1706,15 @@ impl<S: RuntimeFeature> Engine<S> {
     pub async fn dispatch(&self, intent: S::Intent) -> ResultOf<S> {
         self.inbox.dispatch(intent).await
     }
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub async fn dispatch_with_meta(&self, intent: S::Intent, meta: DispatchMeta) -> ResultOf<S> {
         self.inbox.dispatch_with_meta(intent, meta).await
     }
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub async fn flight_recording_stats(&self) -> Result<Option<RecordingStats>, ActorError> {
         self.inbox.address.ask(FlightStatsMsg).await
     }
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub async fn mark_flight_checkpoint(&self) -> Result<u64, FlightError> {
         self.inbox
             .address
@@ -1498,7 +1722,7 @@ impl<S: RuntimeFeature> Engine<S> {
             .await
             .map_err(|_| FlightError::Closed)?
     }
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub async fn freeze_flight_recording(
         &self,
         anchor_id: Option<u64>,
@@ -1510,7 +1734,7 @@ impl<S: RuntimeFeature> Engine<S> {
             .await
             .map_err(|_| FlightError::Closed)?
     }
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub async fn export_flight_tape(
         &self,
         anchor_id: Option<u64>,
@@ -1519,7 +1743,7 @@ impl<S: RuntimeFeature> Engine<S> {
         let frozen = self.freeze_flight_recording(anchor_id, meta).await?;
         frozen.into_wire_tape()
     }
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub async fn clear_flight_recording(&self) -> Result<(), FlightError> {
         self.inbox
             .address
@@ -1527,7 +1751,7 @@ impl<S: RuntimeFeature> Engine<S> {
             .await
             .map_err(|_| FlightError::Closed)?
     }
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub async fn revoke_flight_recording(&self) -> Result<(), FlightError> {
         self.inbox
             .address
@@ -1537,7 +1761,7 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     /// Atomically enable (or re-enable after revocation) flight recording on a running
     /// [`Engine`] at an explicitly authorized boundary. Still enforces R3 isolation.
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub async fn enable_flight_recording(
         &self,
         policy: RecordingPolicy,
@@ -1559,7 +1783,7 @@ impl<S: RuntimeFeature> Engine<S> {
             .await
             .map_err(|_| FlightError::Closed)?
     }
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub async fn export_metadata_events(&self) -> Result<Vec<MetadataEvent>, ActorError> {
         self.inbox.address.ask(FlightExportMetadataMsg).await
     }
@@ -1569,6 +1793,7 @@ impl<S: RuntimeFeature> Engine<S> {
     ) -> Result<Ticket<S::Fact>, TryDispatchError<S::Intent>> {
         self.inbox.try_dispatch(intent)
     }
+    #[cfg(feature = "host-bridge")]
     pub async fn complete(&self, task: TaskRef, reply: S::Reply) -> ResultOf<S> {
         self.inbox
             .submit(
@@ -1583,6 +1808,7 @@ impl<S: RuntimeFeature> Engine<S> {
     /// Complete and acknowledge a non-lease deterministic host task in one round-trip.
     /// Tasks classified with `requires_two_phase_ack: true` preserve strict two-phase
     /// acknowledgement and remain in [`Self::unacknowledged`] until acknowledged explicitly.
+    #[cfg(feature = "host-bridge")]
     pub async fn complete_and_acknowledge(&self, task: TaskRef, reply: S::Reply) -> ResultOf<S> {
         self.inbox
             .submit(
@@ -1597,6 +1823,7 @@ impl<S: RuntimeFeature> Engine<S> {
     /// Run a small, synchronous adapter projection after publication. The closure
     /// gets the decision (None on Inspect) and the same commit's receipt set.
     /// Never use it for I/O or to call back into this engine.
+    #[cfg(feature = "host-bridge")]
     pub async fn request<T, F>(
         &self,
         command: Command<S::Intent, S::Reply>,
@@ -1625,11 +1852,12 @@ impl<S: RuntimeFeature> Engine<S> {
             address: self.inbox.address.clone(),
             origin,
             input,
-            #[cfg(feature = "runtime-recording")]
+            #[cfg(feature = "runtime-core-recording")]
             meta: None,
         });
         self.inbox.address.ask(ReadCommit { input, read }).await?
     }
+    #[cfg(feature = "host-bridge")]
     pub fn pending(&self) -> Pending<S::Work>
     where
         S::Work: Clone,
@@ -1639,11 +1867,13 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     /// Read-only redacted snapshot of all tracked host tasks paired with the
     /// current incremental stream cursor. Never contains sensitive payloads.
+    #[cfg(feature = "host-bridge")]
     pub fn pending_meta(&self) -> PendingSnapshot {
         self.host.lock().unwrap().snapshot_meta()
     }
     /// Decoupled incremental stream of redacted host task lifecycle updates,
     /// starting strictly after the current cursor.
+    #[cfg(feature = "host-bridge")]
     pub fn pending_updates(&self) -> BoxStream<'static, Event<PendingUpdate>> {
         let log = self.host.lock().unwrap().pending_log.clone();
         let cursor = log.cursor();
@@ -1651,12 +1881,14 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     /// Incremental stream of redacted host task lifecycle updates starting strictly
     /// after `cursor` (emitting [`Event::Gap`] for slow readers).
+    #[cfg(feature = "host-bridge")]
     pub fn pending_updates_after(&self, cursor: u64) -> BoxStream<'static, Event<PendingUpdate>> {
         let log = self.host.lock().unwrap().pending_log.clone();
         log.after(cursor)
     }
     /// Atomically capture a redacted [`PendingSnapshot`] and subscribe to all
     /// subsequent [`PendingUpdate`] events strictly after its cursor.
+    #[cfg(feature = "host-bridge")]
     pub fn observe_pending(&self) -> (PendingSnapshot, BoxStream<'static, Event<PendingUpdate>>) {
         let (snapshot, log) = {
             let book = self.host.lock().unwrap();
@@ -1666,11 +1898,13 @@ impl<S: RuntimeFeature> Engine<S> {
         (snapshot, stream)
     }
     /// Query the redacted lifecycle phase of one host task.
+    #[cfg(feature = "host-bridge")]
     pub fn host_work_status(&self, task: TaskRef) -> Option<HostWorkStatus> {
         self.host.lock().unwrap().host_work_status(task)
     }
     /// List claimed or cancel-requested host tasks still waiting for host completion
     /// or explicit [`Self::acknowledge_cancelled`].
+    #[cfg(feature = "host-bridge")]
     pub fn unacknowledged_cancellations(&self) -> Vec<TaskRef> {
         self.host
             .lock()
@@ -1683,6 +1917,7 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     /// Claim one queued host task strictly once while open and authorized, moving
     /// any isolated sensitive payload out of engine memory. Linearized with [`Self::begin_close`].
+    #[cfg(feature = "host-bridge")]
     pub fn claim(
         &self,
         task: TaskRef,
@@ -1692,31 +1927,38 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     /// Claim all currently queued host tasks permitted by `auth` strictly once while open.
     /// Linearized with [`Self::begin_close`].
+    #[cfg(feature = "host-bridge")]
     pub fn claim_ready(&self, auth: &ClaimToken) -> Result<Vec<ClaimedTask<S::Work>>, ClaimError> {
         Book::claim_ready(&self.host, auth)
     }
+    #[cfg(feature = "host-bridge")]
     pub fn disposition(&self, task: TaskRef) -> Disposition {
         self.host.lock().unwrap().disposition(task)
     }
+    #[cfg(feature = "host-bridge")]
     pub fn unacknowledged(&self) -> Vec<TaskRef> {
         self.host.lock().unwrap().accepted.keys().copied().collect()
     }
     /// Only the host that acquired the decision may acknowledge its handoff.
+    #[cfg(feature = "host-bridge")]
     pub fn acknowledge(&self, task: TaskRef) -> bool {
         let removed = { self.host.lock().unwrap().accepted.remove(&task) };
         removed.is_some()
     }
     /// Acknowledge a batch of accepted completion receipts in one lock acquisition,
     /// dropping released receipts strictly outside the lock.
+    #[cfg(feature = "host-bridge")]
     pub fn acknowledge_batch(&self, tasks: &[TaskRef]) -> usize {
         Book::acknowledge_batch(&self.host, tasks)
     }
     /// Confirm host-side abort of a `CancelRequested` task, serialized with host
     /// completion so Store and host book cannot disagree on retirement.
+    #[cfg(feature = "host-bridge")]
     pub fn acknowledge_cancelled(&self, task: TaskRef) -> bool {
         Book::acknowledge_cancelled_batch(&self.host_transition_lock, &self.host, &[task]) == 1
     }
     /// Confirm host-side abort for a batch of `CancelRequested` tasks.
+    #[cfg(feature = "host-bridge")]
     pub fn acknowledge_cancelled_batch(&self, tasks: &[TaskRef]) -> usize {
         Book::acknowledge_cancelled_batch(&self.host_transition_lock, &self.host, tasks)
     }
@@ -1736,21 +1978,35 @@ impl<S: RuntimeFeature> Engine<S> {
     pub async fn observe(&self) -> Result<Observation<S::View, S::Fact>, ActorError> {
         let mut rx = self.views.clone();
         let owner = self.owner.clone();
+        #[cfg(feature = "runtime-events")]
         let events = self.events.clone();
         let metrics = self.metrics.clone();
-        self.request(Command::Inspect, move |_, _| {
+        let build = move || {
             let snapshot = rx.borrow_and_update().clone().ok_or(ActorError::Closed)?;
+            #[cfg(feature = "runtime-events")]
             let event_cursor = events.as_ref().map_or(0, EventLog::cursor);
+            #[cfg(feature = "runtime-events")]
             let facts = events.map(|log| Self::fact_stream(&log, event_cursor, metrics.clone()));
             let changes = Self::changes(rx, owner, metrics, Some(snapshot.revision));
             Ok(Observation {
                 snapshot,
+                #[cfg(feature = "runtime-events")]
                 event_cursor,
                 changes,
+                #[cfg(feature = "runtime-events")]
                 facts,
+                #[cfg(not(feature = "runtime-events"))]
+                _fact: std::marker::PhantomData,
             })
-        })
-        .await?
+        };
+        #[cfg(feature = "host-bridge")]
+        {
+            self.request(Command::Inspect, move |_, _| build()).await?
+        }
+        #[cfg(not(feature = "host-bridge"))]
+        {
+            self.inbox.address.ask(InspectTurn(build)).await?
+        }
     }
 
     fn changes(
@@ -1783,6 +2039,7 @@ impl<S: RuntimeFeature> Engine<S> {
             .fuse(),
         )
     }
+    #[cfg(feature = "runtime-events")]
     pub fn facts(&self, after: u64) -> Option<BoxStream<'static, Event<S::Fact>>> {
         Some(Self::fact_stream(
             self.events.as_ref()?,
@@ -1790,6 +2047,7 @@ impl<S: RuntimeFeature> Engine<S> {
             self.metrics.clone(),
         ))
     }
+    #[cfg(feature = "runtime-events")]
     fn fact_stream(
         events: &EventLog<S::Fact>,
         after: u64,
@@ -1848,10 +2106,12 @@ impl<S: RuntimeFeature> Engine<S> {
     /// `CloseHandle::wait()` until completed or confirmed via `acknowledge_cancelled`.
     pub fn begin_close(&self) -> CloseHandle {
         self.inbox.closing.store(true, Ordering::Release);
+        #[cfg(feature = "host-bridge")]
         Book::begin_close(&self.host);
         CloseHandle {
             owner: self.owner.clone(),
             report: self.report.clone(),
+            #[cfg(feature = "host-bridge")]
             drain_gate: Arc::clone(&self.drain_gate),
             started: Arc::clone(&self.close_started),
         }
@@ -1863,6 +2123,7 @@ impl<S: RuntimeFeature> Engine<S> {
     }
     pub fn cancel(&self) {
         self.inbox.closing.store(true, Ordering::Release);
+        #[cfg(feature = "host-bridge")]
         Book::force_cancel(&self.host);
         self.owner.cancel();
     }
@@ -1876,6 +2137,7 @@ impl<S: RuntimeFeature> Engine<S> {
 pub struct CloseHandle {
     owner: ActorOwner,
     report: Arc<Mutex<CloseReport>>,
+    #[cfg(feature = "host-bridge")]
     drain_gate: Arc<DrainGate>,
     started: Arc<OnceLock<SharedTask<CloseReport>>>,
 }
@@ -1888,8 +2150,10 @@ impl CloseHandle {
         let task = self.started.get_or_init(|| {
             let owner = self.owner.clone();
             let report = Arc::clone(&self.report);
+            #[cfg(feature = "host-bridge")]
             let drain_gate = Arc::clone(&self.drain_gate);
             rust_runtime::spawn(async move {
+                #[cfg(feature = "host-bridge")]
                 drain_gate.wait_drained().await;
                 let outcome = owner.close().await;
                 let mut result = report.lock().unwrap_or_else(|e| e.into_inner()).clone();

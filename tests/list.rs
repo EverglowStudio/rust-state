@@ -1,3 +1,4 @@
+#![cfg(feature = "list")]
 use rust_state::{
     Change, Delta, IndexedProjection, IndexedRows, KeyExtractor, ListSegment, ListUpdate,
     ProjectedFrame, ProjectionDelta, RevisionError, SliceSegment,

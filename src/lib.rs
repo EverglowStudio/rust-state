@@ -14,7 +14,7 @@ mod operation;
 #[cfg(feature = "recording-core")]
 pub mod recording;
 mod replay;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod runtime;
 mod subscription;
 mod testing;
@@ -27,7 +27,7 @@ pub use list::{
     ByKey, ByRef, Change, Delta, IndexedProjection, IndexedRows, KeyExtractor, ListSegment,
     ListUpdate, ProjectedFrame, ProjectionDelta, RevisionError, SliceSegment,
 };
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 pub use metrics::RuntimeCounters;
 pub use metrics::{Batch, MetricPermit, Metrics, SharedMetrics};
 pub use operation::{
@@ -37,9 +37,9 @@ pub use operation::{
 #[cfg(feature = "qa")]
 pub use replay::qa::{QaLimits, QaMode, QaRecorder, QaTape};
 pub use replay::{Divergence, InputKind, Mismatch, Recorder, Recording, Tape, TraceStep};
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 pub use runtime::*;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 pub use rust_runtime::{BoxFuture, BoxStream, SendOutsideWasm, SyncOutsideWasm, actor::ActorError};
 pub use subscription::Scope;
 #[cfg(feature = "subscriptions")]

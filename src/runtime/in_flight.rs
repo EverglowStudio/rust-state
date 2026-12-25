@@ -1,5 +1,5 @@
 use super::{Clock, MonotonicClock, RuntimeFeature};
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 use crate::recording::{
     DispatchMeta, EndReason, FlightCapture, FlightConfig, FlightError, FlightRecordable,
     FrozenExport, MetadataEvent, RecordingProfile, RecordingStats, StrictRecordable, TapeMeta,
@@ -207,7 +207,7 @@ pub struct Calls<S: RuntimeFeature, T, P = ()> {
     hub: Hub<S>,
     #[cfg(feature = "qa")]
     qa: Option<Capture<S>>,
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     flight: Option<FlightCapture<S>>,
     clock: Box<dyn Clock>,
     jobs: BTreeMap<TaskId, Job<T, P>>,
@@ -218,7 +218,7 @@ pub struct Calls<S: RuntimeFeature, T, P = ()> {
 
 impl<S: RuntimeFeature, T, P> Drop for Calls<S, T, P> {
     fn drop(&mut self) {
-        #[cfg(feature = "runtime-recording")]
+        #[cfg(feature = "runtime-core-recording")]
         if let Some(flight) = &mut self.flight {
             let now = self.clock.now_ms();
             flight.record_session_ended(self.hub.store(), EndReason::Dropped, now);
@@ -240,7 +240,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
             hub: Hub::new(initial),
             #[cfg(feature = "qa")]
             qa: None,
-            #[cfg(feature = "runtime-recording")]
+            #[cfg(feature = "runtime-core-recording")]
             flight: None,
             clock: Box::new(MonotonicClock::default()),
             jobs: BTreeMap::new(),
@@ -279,7 +279,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         self.qa.take().map(Capture::finish).transpose()
     }
 
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn enable_flight_recording(
         &mut self,
         profile: RecordingProfile,
@@ -298,7 +298,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         Ok(())
     }
 
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn enable_strict_recording(
         &mut self,
         config: FlightConfig,
@@ -315,17 +315,17 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         Ok(())
     }
 
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn enable_metadata_recording(&mut self, config: FlightConfig, session_instance_id: u64) {
         self.flight = Some(FlightCapture::new_metadata(&config, session_instance_id));
     }
 
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn flight_recording_stats(&self) -> Option<RecordingStats> {
         self.flight.as_ref().map(FlightCapture::stats)
     }
 
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn mark_flight_checkpoint(&mut self) -> Result<u64, FlightError> {
         match &mut self.flight {
             Some(flight) => flight.mark_checkpoint(self.hub.store()),
@@ -333,7 +333,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         }
     }
 
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn freeze_flight_recording(
         &self,
         anchor_id: Option<u64>,
@@ -345,7 +345,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         }
     }
 
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn export_flight_tape(
         &self,
         anchor_id: Option<u64>,
@@ -355,7 +355,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
             .into_wire_tape()
     }
 
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn clear_flight_recording(&mut self) -> Result<(), FlightError> {
         if let Some(flight) = &mut self.flight {
             flight.clear(self.hub.store())?;
@@ -363,14 +363,14 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         Ok(())
     }
 
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn revoke_flight_recording(&mut self) {
         if let Some(mut flight) = self.flight.take() {
             flight.revoke();
         }
     }
 
-    #[cfg(feature = "runtime-recording")]
+    #[cfg(feature = "runtime-core-recording")]
     pub fn export_metadata_events(&self) -> Vec<MetadataEvent> {
         self.flight
             .as_ref()
@@ -383,7 +383,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         S: CallFeature,
     {
         let now = self.clock.now_ms();
-        #[cfg(feature = "runtime-recording")]
+        #[cfg(feature = "runtime-core-recording")]
         let pre_step_time = self.hub.store().time_ms();
         let collect = self.metrics.enabled();
         #[cfg(feature = "qa")]
@@ -398,7 +398,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
         if let Some(qa) = &mut self.qa {
             qa.append(self.hub.store(), &tx);
         }
-        #[cfg(feature = "runtime-recording")]
+        #[cfg(feature = "runtime-core-recording")]
         if let Some(flight) = &mut self.flight {
             let meta = match &tx.input {
                 Input::Send(_) => DispatchMeta::default(),
@@ -631,7 +631,7 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
     /// outside the account lock.
     pub fn retire(&mut self) -> Vec<P> {
         self.stop(CallFault::Closed);
-        #[cfg(feature = "runtime-recording")]
+        #[cfg(feature = "runtime-core-recording")]
         if let Some(flight) = &mut self.flight {
             let now = self.clock.now_ms();
             flight.record_session_ended(self.hub.store(), EndReason::GracefulClose, now);
@@ -657,14 +657,14 @@ impl<S: RuntimeFeature, T, P> Calls<S, T, P> {
     fn stop(&mut self, error: CallFault) -> CallFault {
         let had_active = !self.hub.pending().is_empty();
         self.hub.retire_tasks();
-        #[cfg(feature = "runtime-recording")]
+        #[cfg(feature = "runtime-core-recording")]
         if had_active {
             if let Some(flight) = &mut self.flight {
                 let now = self.clock.now_ms();
                 flight.record_tasks_retired(self.hub.store(), now);
             }
         }
-        #[cfg(not(feature = "runtime-recording"))]
+        #[cfg(not(feature = "runtime-core-recording"))]
         let _ = had_active;
         self.jobs.retain(|_, job| job.private.is_some());
         let reason = *self.health.error.get_or_init(|| error);

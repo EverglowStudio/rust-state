@@ -1693,13 +1693,13 @@ where
 
 /// Type-erased runtime recording adapter so `Engine<S>` and `Calls<S, T, P>` require
 /// zero extra `Serialize` bounds on `RuntimeFeature` unless replayable recording is enabled.
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 pub(crate) enum FlightCapture<S: Feature> {
     Replayable(Box<ReplayableCapture<S>>),
     MetadataOnly(MetadataFlightLog),
 }
 
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 type RecordInputFn<S> = fn(
     &mut FlightLog<S>,
     &Store<S>,
@@ -1712,14 +1712,15 @@ type RecordInputFn<S> = fn(
     &DispatchMeta,
 ) -> Option<u64>;
 
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 type FreezeFn<S> =
     fn(&FlightLog<S>, &Store<S>, Option<u64>, TapeMeta) -> Result<FrozenExport, FlightError>;
 
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 pub(crate) struct ReplayableCapture<S: Feature> {
     log: FlightLog<S>,
     record_input_fn: RecordInputFn<S>,
+    #[cfg(feature = "host-bridge")]
     record_task_retired_fn: fn(&mut FlightLog<S>, &Store<S>, TaskId, u64) -> Option<u64>,
     record_tasks_retired_fn: fn(&mut FlightLog<S>, &Store<S>, u64) -> Option<u64>,
     record_session_ended_fn: fn(&mut FlightLog<S>, &Store<S>, EndReason, u64) -> Option<u64>,
@@ -1730,7 +1731,7 @@ pub(crate) struct ReplayableCapture<S: Feature> {
     stats_fn: fn(&FlightLog<S>) -> RecordingStats,
 }
 
-#[cfg(feature = "runtime-recording")]
+#[cfg(feature = "runtime-core-recording")]
 impl<S: Feature> FlightCapture<S> {
     pub(crate) fn new_replayable(
         store: &Store<S>,
@@ -1764,6 +1765,7 @@ impl<S: Feature> FlightCapture<S> {
         Self::Replayable(Box::new(ReplayableCapture {
             log,
             record_input_fn: FlightLog::<S>::record_input,
+            #[cfg(feature = "host-bridge")]
             record_task_retired_fn: FlightLog::<S>::record_task_retired,
             record_tasks_retired_fn: FlightLog::<S>::record_tasks_retired,
             record_session_ended_fn: FlightLog::<S>::record_session_ended,
@@ -1779,6 +1781,7 @@ impl<S: Feature> FlightCapture<S> {
         Self::MetadataOnly(MetadataFlightLog::new(config, session_instance_id))
     }
 
+    #[cfg(feature = "host-bridge")]
     pub(crate) fn is_replayable(&self) -> bool {
         matches!(self, Self::Replayable(_))
     }
@@ -1816,6 +1819,7 @@ impl<S: Feature> FlightCapture<S> {
         }
     }
 
+    #[cfg(feature = "host-bridge")]
     pub(crate) fn record_task_retired(&mut self, store: &Store<S>, id: TaskId, observed_ms: u64) {
         match self {
             Self::Replayable(cap) => {

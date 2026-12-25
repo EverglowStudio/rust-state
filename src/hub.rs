@@ -88,7 +88,7 @@ impl<S: Feature<View: Clone + PartialEq>> Hub<S> {
 
     /// A permanently stopped owner has no live executor for these tasks.
     /// Retain draining obligations until their actual cleanup is acknowledged.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "runtime-core")]
     pub(crate) fn retire_tasks(&mut self) {
         self.store.tasks.active.clear();
         self.store.expected.clear();
@@ -96,7 +96,7 @@ impl<S: Feature<View: Clone + PartialEq>> Hub<S> {
 
     /// Retire one specific active task whose host-side cancellation abort was
     /// acknowledged during graceful close, keeping Store and host book aligned.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "host-bridge")]
     pub(crate) fn retire_task(&mut self, id: TaskId) {
         self.store.tasks.active.remove(&id);
         self.store.expected.remove(&id);

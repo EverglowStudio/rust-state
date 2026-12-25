@@ -1,6 +1,10 @@
 //! Engine boundary contracts. All barriers are explicit commits, channel
 //! handoffs or single-threaded polls. No elapsed wall time drives the model.
-#![cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#![cfg(all(
+    feature = "runtime",
+    feature = "subscriptions",
+    not(target_arch = "wasm32")
+))]
 
 #[path = "driver_contracts/host.rs"]
 mod host;

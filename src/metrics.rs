@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Session-local counters share the consent generation of product metrics.
 /// They contain no message, task identifiers, keys or wall-clock samples.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeCounters {
     pub rejected: u64,
@@ -22,7 +22,7 @@ pub struct Metrics<M> {
     limit: NonZeroUsize,
     dropped: u64,
     queue: VecDeque<M>,
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "runtime-core")]
     counters: RuntimeCounters,
 }
 
@@ -47,7 +47,7 @@ impl<M> Metrics<M> {
             limit,
             dropped: 0,
             queue: VecDeque::new(),
-            #[cfg(feature = "runtime")]
+            #[cfg(feature = "runtime-core")]
             counters: RuntimeCounters::default(),
         }
     }
@@ -65,7 +65,7 @@ impl<M> Metrics<M> {
         if !enabled {
             self.queue.clear();
             self.dropped = 0;
-            #[cfg(feature = "runtime")]
+            #[cfg(feature = "runtime-core")]
             {
                 self.counters = RuntimeCounters::default();
             }
@@ -163,7 +163,7 @@ impl<M> SharedMetrics<M> {
         buffer.enabled = enabled;
         if !enabled {
             buffer.dropped = 0;
-            #[cfg(feature = "runtime")]
+            #[cfg(feature = "runtime-core")]
             {
                 buffer.counters = RuntimeCounters::default();
             }
@@ -178,7 +178,7 @@ impl<M> SharedMetrics<M> {
         buffer.enabled.then(|| MetricPermit(buffer.epoch.clone()))
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "runtime-core")]
     pub(crate) fn count(&self, permit: &MetricPermit, update: impl FnOnce(&mut RuntimeCounters)) {
         let mut buffer = self.lock();
         if buffer.enabled && Arc::ptr_eq(&buffer.epoch, &permit.0) {
@@ -186,12 +186,12 @@ impl<M> SharedMetrics<M> {
         }
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "runtime-core")]
     pub(crate) fn take_counters(&self) -> RuntimeCounters {
         std::mem::take(&mut self.lock().counters)
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "runtime-core")]
     pub(crate) fn take_all(&self) -> (Batch<M>, RuntimeCounters) {
         let mut buffer = self.lock();
         (buffer.drain(), std::mem::take(&mut buffer.counters))
