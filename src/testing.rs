@@ -2,12 +2,16 @@ use super::{Admission, Effect, Feature, Input, Recording, Step, Store, TaskId};
 use std::num::NonZeroUsize;
 
 mod check;
+#[cfg(feature = "testing-explore")]
 mod explore;
+#[cfg(feature = "testing-explore")]
 mod scenario;
 use check::Ledger;
 pub use check::{Check, TaskSnapshot, check};
 pub(crate) use check::{Location, declared};
+#[cfg(feature = "testing-explore")]
 pub use explore::{FailureScript, Scheduled, explore};
+#[cfg(feature = "testing-explore")]
 pub use scenario::{Fields, Scenario, ScenarioExpected};
 
 struct Outputs<'a, T> {

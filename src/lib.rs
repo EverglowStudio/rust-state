@@ -7,9 +7,12 @@
 
 mod debounce;
 mod hub;
+#[cfg(feature = "list")]
 mod list;
 mod metrics;
 mod operation;
+#[cfg(feature = "recording-core")]
+pub mod recording;
 mod replay;
 #[cfg(feature = "runtime")]
 mod runtime;
@@ -19,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub use debounce::{DebounceDeadline, DebounceSlot};
 pub use hub::{DispatchBatch, Hub};
+#[cfg(feature = "list")]
 pub use list::{
     ByKey, ByRef, Change, Delta, IndexedProjection, IndexedRows, KeyExtractor, ListSegment,
     ListUpdate, ProjectedFrame, ProjectionDelta, RevisionError, SliceSegment,
@@ -28,6 +32,7 @@ pub use metrics::RuntimeCounters;
 pub use metrics::{Batch, MetricPermit, Metrics, SharedMetrics};
 pub use operation::{
     Operation, OperationContext, OperationError, OperationStep, Serial, run_operation,
+    run_operation_planned,
 };
 #[cfg(feature = "qa")]
 pub use replay::qa::{QaLimits, QaMode, QaRecorder, QaTape};
@@ -36,13 +41,14 @@ pub use replay::{Divergence, InputKind, Mismatch, Recorder, Recording, Tape, Tra
 pub use runtime::*;
 #[cfg(feature = "runtime")]
 pub use rust_runtime::{BoxFuture, BoxStream, SendOutsideWasm, SyncOutsideWasm, actor::ActorError};
+pub use subscription::Scope;
+#[cfg(feature = "subscriptions")]
 pub use subscription::{
-    ExclusiveSubscriptions, Scope, StaleDrain, Subscription, SubscriptionChanges, Subscriptions,
+    ExclusiveSubscriptions, StaleDrain, Subscription, SubscriptionChanges, Subscriptions,
 };
-pub use testing::{
-    Check, Expected, FailureScript, Fields, Scenario, ScenarioExpected, Scheduled, TaskSnapshot,
-    TestStore, check, explore,
-};
+pub use testing::{Check, Expected, TaskSnapshot, TestStore, check};
+#[cfg(feature = "testing-explore")]
+pub use testing::{FailureScript, Fields, Scenario, ScenarioExpected, Scheduled, explore};
 
 /// Unique within a store. Never route a reply to another session.
 pub type TaskId = u64;
@@ -302,6 +308,27 @@ impl<S: Feature> Store<S> {
 
     pub fn state(&self) -> &S {
         &self.state
+    }
+
+    pub fn into_state(self) -> S {
+        self.state
+    }
+
+    #[cfg(feature = "recording-core")]
+    pub(crate) fn retire_task_for_replay(&mut self, id: TaskId) {
+        self.tasks.active.remove(&id);
+        self.expected.remove(&id);
+    }
+
+    #[cfg(feature = "recording-core")]
+    pub(crate) fn retire_tasks_for_replay(&mut self) {
+        self.tasks.active.clear();
+        self.expected.clear();
+    }
+
+    #[cfg(feature = "recording-core")]
+    pub(crate) fn last_task_id(&self) -> TaskId {
+        self.tasks.last
     }
 
     pub fn pending(&self) -> &BTreeSet<TaskId> {

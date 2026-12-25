@@ -173,6 +173,52 @@ impl<O: Operation> Feature for Serial<O> {
     }
 }
 
+/// Own a fresh, private Hub for the entire lifetime of a single operation,
+/// allowing synchronous planning from `&O` before each awaited step and
+/// returning the terminal domain state alongside output and `io`.
+///
+/// `sample` executes BEFORE `hub.apply` so callers can enforce account/lifecycle
+/// preconditions before invoking the reducer. `plan` extracts owned work parameters
+/// from `&O` synchronously, avoiding borrowed lifetimes across `.await`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_operation_planned<O: Operation, E, D, Pl, Fut, P>(
+    operation: O,
+    intent: O::Intent,
+    mut io: D,
+    mut plan: impl FnMut(&O, O::Work) -> Pl,
+    mut drive: impl FnMut(D, Pl) -> Fut,
+    mut sample: impl FnMut(&O, &Input<O::Intent, O::Reply>) -> Result<(u64, Option<P>), E>,
+    mut guard: impl FnMut(&O, &Input<O::Intent, O::Reply>) -> Result<(), E>,
+    mut commit: impl FnMut(&O, &DispatchBatch<Serial<O>>, Option<P>) -> Result<(), E>,
+) -> Result<(O::Output, O, D), OperationError<E>>
+where
+    Fut: Future<Output = Result<(D, O::Reply), E>>,
+{
+    let mut hub = Hub::new(Serial::new(operation));
+    let mut input = Input::Send(intent);
+    loop {
+        let (now, permit) = sample(&hub.state().state, &input).map_err(OperationError::Aborted)?;
+        hub.enable_metrics(permit.is_some());
+        let batch = hub.apply(input, now);
+        if batch.step.admission != Admission::Applied {
+            return Err(OperationError::Rejected(batch.step.admission));
+        }
+        let state = &hub.state().state;
+        guard(state, &batch.input).map_err(OperationError::Aborted)?;
+        commit(state, &batch, permit).map_err(OperationError::Aborted)?;
+        if let Some(result) = batch.view {
+            return Ok((result, hub.into_state().state, io));
+        }
+        let Some(Effect::Run { id, work }) = batch.step.effects.into_iter().next() else {
+            unreachable!("Serial always issues exactly one run for Continue")
+        };
+        let planned = plan(&hub.state().state, work);
+        let (next, reply) = drive(io, planned).await.map_err(OperationError::Aborted)?;
+        io = next;
+        input = Input::Receive { id, reply };
+    }
+}
+
 /// Own a fresh, private Hub for the entire lifetime of a single operation.
 /// Sample logical time and optional metrics consent immediately before reduction.
 /// Every applied step, including the last, must pass the synchronous guard before
@@ -186,35 +232,25 @@ impl<O: Operation> Feature for Serial<O> {
 pub async fn run_operation<O: Operation, E, D, Fut, P>(
     operation: O,
     intent: O::Intent,
-    mut io: D,
-    mut drive: impl FnMut(D, O::Work) -> Fut,
+    io: D,
+    drive: impl FnMut(D, O::Work) -> Fut,
     mut sample: impl FnMut() -> (u64, Option<P>),
-    mut guard: impl FnMut(&O, &Input<O::Intent, O::Reply>) -> Result<(), E>,
-    mut commit: impl FnMut(&O, &DispatchBatch<Serial<O>>, Option<P>) -> Result<(), E>,
+    guard: impl FnMut(&O, &Input<O::Intent, O::Reply>) -> Result<(), E>,
+    commit: impl FnMut(&O, &DispatchBatch<Serial<O>>, Option<P>) -> Result<(), E>,
 ) -> Result<(O::Output, D), OperationError<E>>
 where
     Fut: Future<Output = Result<(D, O::Reply), E>>,
 {
-    let mut hub = Hub::new(Serial::new(operation));
-    let mut input = Input::Send(intent);
-    loop {
-        let (now, permit) = sample();
-        hub.enable_metrics(permit.is_some());
-        let batch = hub.apply(input, now);
-        if batch.step.admission != Admission::Applied {
-            return Err(OperationError::Rejected(batch.step.admission));
-        }
-        let state = &hub.state().state;
-        guard(state, &batch.input).map_err(OperationError::Aborted)?;
-        commit(state, &batch, permit).map_err(OperationError::Aborted)?;
-        if let Some(result) = batch.view {
-            return Ok((result, io));
-        }
-        let Some(Effect::Run { id, work }) = batch.step.effects.into_iter().next() else {
-            unreachable!("Serial always issues exactly one run for Continue")
-        };
-        let (next, reply) = drive(io, work).await.map_err(OperationError::Aborted)?;
-        io = next;
-        input = Input::Receive { id, reply };
-    }
+    let (output, _, io) = run_operation_planned(
+        operation,
+        intent,
+        io,
+        |_, work| work,
+        drive,
+        |_, _| Ok(sample()),
+        guard,
+        commit,
+    )
+    .await?;
+    Ok((output, io))
 }

@@ -2,6 +2,12 @@
 //! durable host requests and cleanup are deliberately independent.
 use super::host::{Book, DEFAULT_PENDING_LOG_CAPACITY, DrainGate, Policy, PublishDisposal};
 use super::*;
+#[cfg(feature = "runtime-recording")]
+use crate::recording::{
+    DispatchMeta, EndReason, FlightCapture, FlightConfig, FlightError, FlightRecordable,
+    FrozenExport, MetadataEvent, RecordingPolicy, RecordingProfile, RecordingStats,
+    StrictRecordable, TapeMeta, WireTape,
+};
 #[cfg(feature = "qa")]
 use crate::{Divergence, QaLimits, QaMode, QaTape, runtime::capture::Capture};
 use futures_util::{StreamExt, stream};
@@ -170,6 +176,8 @@ struct Writer<S: RuntimeFeature> {
     views: watch::Sender<Option<Published<S::View>>>,
     #[cfg(feature = "qa")]
     capture: Option<(Capture<S>, RecordingSlot<S>)>,
+    #[cfg(feature = "runtime-recording")]
+    flight: Option<FlightCapture<S>>,
     observe: Option<Box<dyn Observer<S>>>,
     observe_redacted: Option<Box<dyn RedactedObserver<S>>>,
     events: Option<EventLog<S::Fact>>,
@@ -195,6 +203,21 @@ impl<S: RuntimeFeature> Drop for Writer<S> {
             let mut book = self.host.lock().unwrap_or_else(|e| e.into_inner());
             for id in std::mem::take(&mut book.retire_in_store) {
                 self.hub.retire_task(id);
+                #[cfg(feature = "runtime-recording")]
+                if let Some(flight) = &mut self.flight {
+                    let obs = self.epoch.saturating_add(self.clock.now_ms());
+                    flight.record_task_retired(self.hub.store(), id, obs);
+                }
+            }
+            #[cfg(feature = "runtime-recording")]
+            if let Some(flight) = &mut self.flight {
+                let obs = self.epoch.saturating_add(self.clock.now_ms());
+                let reason = if self.closing.load(Ordering::Acquire) {
+                    EndReason::GracefulClose
+                } else {
+                    EndReason::Dropped
+                };
+                flight.record_session_ended(self.hub.store(), reason, obs);
             }
             report.draining = self.hub.draining().len() + book.inflight_claimed_count();
             report.outstanding = book.pending.tasks.len();
@@ -268,6 +291,8 @@ struct Dispatch<S: RuntimeFeature> {
     address: ActorRef<Writer<S>>,
     origin: Origin,
     input: Input<S::Intent, S::Reply>,
+    #[cfg(feature = "runtime-recording")]
+    meta: Option<DispatchMeta>,
 }
 impl<S: RuntimeFeature> Message for Dispatch<S> {
     type Reply = ResultOf<S>;
@@ -296,6 +321,8 @@ struct Submit<S: RuntimeFeature> {
     address: ActorRef<Writer<S>>,
     intent: S::Intent,
     result: oneshot::Sender<ResultOf<S>>,
+    #[cfg(feature = "runtime-recording")]
+    meta: Option<DispatchMeta>,
 }
 impl<S: RuntimeFeature> Message for Submit<S> {
     type Reply = ();
@@ -316,11 +343,103 @@ impl<S: RuntimeFeature> Handler<Submit<S>> for Writer<S> {
                 address: msg.address,
                 origin: Origin::Intent,
                 input: Input::Send(msg.intent),
+                #[cfg(feature = "runtime-recording")]
+                meta: msg.meta,
             },
             &ctx,
         );
         let _ = msg.result.send(result);
         std::future::ready(())
+    }
+}
+
+#[cfg(feature = "runtime-recording")]
+struct FlightStatsMsg;
+#[cfg(feature = "runtime-recording")]
+impl Message for FlightStatsMsg {
+    type Reply = Option<RecordingStats>;
+}
+#[cfg(feature = "runtime-recording")]
+impl<S: RuntimeFeature> Handler<FlightStatsMsg> for Writer<S> {
+    type Future<'a> = std::future::Ready<Option<RecordingStats>>;
+    fn handle(&mut self, _: FlightStatsMsg, _: ActorContext) -> Self::Future<'_> {
+        std::future::ready(self.flight.as_ref().map(FlightCapture::stats))
+    }
+}
+
+#[cfg(feature = "runtime-recording")]
+struct FlightMarkCheckpointMsg;
+#[cfg(feature = "runtime-recording")]
+impl Message for FlightMarkCheckpointMsg {
+    type Reply = Result<u64, FlightError>;
+}
+#[cfg(feature = "runtime-recording")]
+impl<S: RuntimeFeature> Handler<FlightMarkCheckpointMsg> for Writer<S> {
+    type Future<'a> = std::future::Ready<Result<u64, FlightError>>;
+    fn handle(&mut self, _: FlightMarkCheckpointMsg, _: ActorContext) -> Self::Future<'_> {
+        let res = match &mut self.flight {
+            Some(flight) => flight.mark_checkpoint(self.hub.store()),
+            None => Err(FlightError::Disabled),
+        };
+        std::future::ready(res)
+    }
+}
+
+#[cfg(feature = "runtime-recording")]
+struct FlightFreezeMsg {
+    anchor_id: Option<u64>,
+    meta: TapeMeta,
+}
+#[cfg(feature = "runtime-recording")]
+impl Message for FlightFreezeMsg {
+    type Reply = Result<FrozenExport, FlightError>;
+}
+#[cfg(feature = "runtime-recording")]
+impl<S: RuntimeFeature> Handler<FlightFreezeMsg> for Writer<S> {
+    type Future<'a> = std::future::Ready<Result<FrozenExport, FlightError>>;
+    fn handle(&mut self, msg: FlightFreezeMsg, _: ActorContext) -> Self::Future<'_> {
+        let res = match &self.flight {
+            Some(flight) => flight.freeze(self.hub.store(), msg.anchor_id, msg.meta),
+            None => Err(FlightError::Disabled),
+        };
+        std::future::ready(res)
+    }
+}
+
+#[cfg(feature = "runtime-recording")]
+struct FlightClearMsg;
+#[cfg(feature = "runtime-recording")]
+impl Message for FlightClearMsg {
+    type Reply = Result<(), FlightError>;
+}
+#[cfg(feature = "runtime-recording")]
+impl<S: RuntimeFeature> Handler<FlightClearMsg> for Writer<S> {
+    type Future<'a> = std::future::Ready<Result<(), FlightError>>;
+    fn handle(&mut self, _: FlightClearMsg, _: ActorContext) -> Self::Future<'_> {
+        let res = match &mut self.flight {
+            Some(flight) => flight.clear(self.hub.store()),
+            None => Ok(()),
+        };
+        std::future::ready(res)
+    }
+}
+
+#[cfg(feature = "runtime-recording")]
+struct FlightExportMetadataMsg;
+#[cfg(feature = "runtime-recording")]
+impl Message for FlightExportMetadataMsg {
+    type Reply = Vec<MetadataEvent>;
+}
+#[cfg(feature = "runtime-recording")]
+impl<S: RuntimeFeature> Handler<FlightExportMetadataMsg> for Writer<S> {
+    type Future<'a> = std::future::Ready<Vec<MetadataEvent>>;
+    fn handle(&mut self, _: FlightExportMetadataMsg, _: ActorContext) -> Self::Future<'_> {
+        std::future::ready(
+            self.flight
+                .as_ref()
+                .map(FlightCapture::export_metadata)
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -332,6 +451,8 @@ impl<S: RuntimeFeature> Writer<S> {
             address: msg.address.clone(),
             origin: Origin::Driver,
             input: Input::Receive { id, reply },
+            #[cfg(feature = "runtime-recording")]
+            meta: Some(DispatchMeta::driver_reply()),
         };
         let failure = match msg.result {
             Ok(reply) => match self.apply(dispatch(reply), ctx)?.admission {
@@ -404,8 +525,19 @@ impl<S: RuntimeFeature> Writer<S> {
             for id in retired_ids {
                 self.hub.retire_task(id);
                 self.reservations.remove(&id);
+                #[cfg(feature = "runtime-recording")]
+                if let Some(flight) = &mut self.flight {
+                    let obs = self.epoch.saturating_add(self.clock.now_ms());
+                    flight.record_task_retired(self.hub.store(), id, obs);
+                }
             }
         }
+        #[cfg(feature = "runtime-recording")]
+        let flight_meta = msg.meta.unwrap_or_else(|| match &msg.origin {
+            Origin::Intent => DispatchMeta::default(),
+            Origin::Cleanup => DispatchMeta::lifecycle(),
+            Origin::Host { .. } | Origin::Driver => DispatchMeta::driver_reply(),
+        });
         let host_ref = match (&msg.input, msg.origin) {
             (Input::Receive { reply, .. }, Origin::Host { task, auto_ack }) => {
                 let (disposition, revision) = self
@@ -472,7 +604,15 @@ impl<S: RuntimeFeature> Writer<S> {
             }
         }
         let now = self.epoch.saturating_add(self.clock.now_ms());
+        #[cfg(feature = "runtime-recording")]
+        let pre_step_store_time = self.hub.store().time_ms();
         let collect = permit.is_some();
+        #[cfg(feature = "runtime-recording")]
+        let collect = collect
+            || self
+                .flight
+                .as_ref()
+                .is_some_and(FlightCapture::needs_metrics);
         #[cfg(feature = "qa")]
         let collect = self
             .capture
@@ -558,6 +698,44 @@ impl<S: RuntimeFeature> Writer<S> {
         #[cfg(feature = "qa")]
         if let Some((capture, _)) = &mut self.capture {
             capture.append(self.hub.store(), &batch);
+        }
+        #[cfg(feature = "runtime-recording")]
+        if let Some(flight) = &mut self.flight {
+            flight.record_input(
+                self.hub.store(),
+                pre_step_store_time,
+                now,
+                now,
+                &batch.input,
+                &batch.step,
+                &batch.view,
+                &batch.metrics,
+                &flight_meta,
+            );
+        }
+        #[cfg(feature = "tracing")]
+        if tracing::enabled!(target: "rust_state::breadcrumb", tracing::Level::DEBUG) {
+            let mut runs = 0usize;
+            let mut cancels = 0usize;
+            for eff in &batch.step.effects {
+                match eff {
+                    Effect::Run { .. } => runs += 1,
+                    Effect::Cancel { .. } => cancels += 1,
+                    Effect::Notify { .. } => {}
+                }
+            }
+            tracing::debug!(
+                target: "rust_state::breadcrumb",
+                schema = S::SCHEMA,
+                seq = batch.step.seq,
+                admission = ?admission,
+                runs,
+                cancels,
+                facts = batch.step.facts.len(),
+                pending = self.hub.pending().len(),
+                draining = self.hub.draining().len(),
+                "transition"
+            );
         }
         if let Some(permit) = permit {
             let withdrawn = batch
@@ -737,6 +915,8 @@ pub struct EngineBuilder<S: RuntimeFeature> {
     redacted_observer: Option<Box<dyn RedactedObserver<S>>>,
     #[cfg(feature = "qa")]
     capture: Option<Capture<S>>,
+    #[cfg(feature = "runtime-recording")]
+    flight: Option<FlightCapture<S>>,
     events: Option<EventLog<S::Fact>>,
     retain_terminal_view: bool,
 }
@@ -760,6 +940,8 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             redacted_observer: None,
             #[cfg(feature = "qa")]
             capture: None,
+            #[cfg(feature = "runtime-recording")]
+            flight: None,
             events: None,
             retain_terminal_view: false,
         }
@@ -912,6 +1094,70 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         self.capture = Some(Capture::new(self.hub.store(), mode, limits)?);
         Ok(self)
     }
+
+    /// Configure unified `RST4` flight recording with explicit [`RecordingPolicy`]
+    /// and [`RecordingProfile`] (`Flight` or `Diagnostic`).
+    ///
+    /// Starting an [`Engine`] with `RecordingPolicy::Replayable` alongside any R3
+    /// sensitive host-work vault, [`ClaimAuthority`], or custom classifier is
+    /// unconditionally rejected by [`Self::start`]. Use `MetadataOnly` for R3 sessions.
+    #[cfg(feature = "runtime-recording")]
+    pub fn flight_recording(
+        mut self,
+        policy: RecordingPolicy,
+        profile: RecordingProfile,
+        config: FlightConfig,
+        session_instance_id: u64,
+    ) -> Result<Self, FlightError>
+    where
+        S: FlightRecordable,
+    {
+        match policy {
+            RecordingPolicy::Disabled => {
+                self.flight = None;
+            }
+            RecordingPolicy::MetadataOnly => {
+                self.flight = Some(FlightCapture::new_metadata(&config, session_instance_id));
+            }
+            RecordingPolicy::Replayable => {
+                self.flight = Some(FlightCapture::new_replayable(
+                    self.hub.store(),
+                    profile,
+                    config,
+                    session_instance_id,
+                )?);
+            }
+        }
+        Ok(self)
+    }
+
+    /// Configure unified `RST4` recording under [`RecordingProfile::QaStrict`] with
+    /// layered per-step component witnesses.
+    #[cfg(feature = "runtime-recording")]
+    pub fn flight_recording_strict(
+        mut self,
+        config: FlightConfig,
+        session_instance_id: u64,
+    ) -> Result<Self, FlightError>
+    where
+        S: StrictRecordable,
+    {
+        self.flight = Some(FlightCapture::new_strict(
+            self.hub.store(),
+            config,
+            session_instance_id,
+        )?);
+        Ok(self)
+    }
+
+    /// Configure [`RecordingPolicy::MetadataOnly`] recording without requiring
+    /// `Serialize` on `S` or its inputs/replies. Safe for R3 sensitive sessions.
+    #[cfg(feature = "runtime-recording")]
+    pub fn metadata_recording(mut self, config: FlightConfig, session_instance_id: u64) -> Self {
+        self.flight = Some(FlightCapture::new_metadata(&config, session_instance_id));
+        self
+    }
+
     pub fn start<Fut>(
         self,
         driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
@@ -926,6 +1172,15 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
         }
         #[cfg(feature = "qa")]
         if self.capture.is_some() && (vault_configured || self.has_custom_classifier) {
+            return Err(ActorError::StartFailed);
+        }
+        #[cfg(feature = "runtime-recording")]
+        if self
+            .flight
+            .as_ref()
+            .is_some_and(FlightCapture::is_replayable)
+            && (vault_configured || self.has_custom_classifier)
+        {
             return Err(ActorError::StartFailed);
         }
 
@@ -969,6 +1224,8 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             views: tx,
             #[cfg(feature = "qa")]
             capture,
+            #[cfg(feature = "runtime-recording")]
+            flight: self.flight,
             observe: self.observer,
             observe_redacted: self.redacted_observer,
             events: self.events.clone(),
@@ -1041,12 +1298,28 @@ impl<S: RuntimeFeature> Inbox<S> {
         }
         self.submit(Input::Send(intent), Origin::Intent).await
     }
+    #[cfg(feature = "runtime-recording")]
+    pub async fn dispatch_with_meta(&self, intent: S::Intent, meta: DispatchMeta) -> ResultOf<S> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(ActorError::Closed);
+        }
+        self.address
+            .ask(Dispatch {
+                address: self.address.clone(),
+                origin: Origin::Intent,
+                input: Input::Send(intent),
+                meta: Some(meta),
+            })
+            .await?
+    }
     async fn submit(&self, input: Input<S::Intent, S::Reply>, origin: Origin) -> ResultOf<S> {
         self.address
             .ask(Dispatch {
                 address: self.address.clone(),
                 origin,
                 input,
+                #[cfg(feature = "runtime-recording")]
+                meta: None,
             })
             .await?
     }
@@ -1063,6 +1336,8 @@ impl<S: RuntimeFeature> Inbox<S> {
             address: self.address.clone(),
             intent,
             result,
+            #[cfg(feature = "runtime-recording")]
+            meta: None,
         }) {
             Ok(()) => Ok(Ticket(receiver)),
             Err(TrySendError::Closed(m)) => Err(TryDispatchError::Closed(m.intent)),
@@ -1144,6 +1419,55 @@ impl<S: RuntimeFeature> Engine<S> {
     pub async fn dispatch(&self, intent: S::Intent) -> ResultOf<S> {
         self.inbox.dispatch(intent).await
     }
+    #[cfg(feature = "runtime-recording")]
+    pub async fn dispatch_with_meta(&self, intent: S::Intent, meta: DispatchMeta) -> ResultOf<S> {
+        self.inbox.dispatch_with_meta(intent, meta).await
+    }
+    #[cfg(feature = "runtime-recording")]
+    pub async fn flight_recording_stats(&self) -> Result<Option<RecordingStats>, ActorError> {
+        self.inbox.address.ask(FlightStatsMsg).await
+    }
+    #[cfg(feature = "runtime-recording")]
+    pub async fn mark_flight_checkpoint(&self) -> Result<u64, FlightError> {
+        self.inbox
+            .address
+            .ask(FlightMarkCheckpointMsg)
+            .await
+            .map_err(|_| FlightError::Closed)?
+    }
+    #[cfg(feature = "runtime-recording")]
+    pub async fn freeze_flight_recording(
+        &self,
+        anchor_id: Option<u64>,
+        meta: TapeMeta,
+    ) -> Result<FrozenExport, FlightError> {
+        self.inbox
+            .address
+            .ask(FlightFreezeMsg { anchor_id, meta })
+            .await
+            .map_err(|_| FlightError::Closed)?
+    }
+    #[cfg(feature = "runtime-recording")]
+    pub async fn export_flight_tape(
+        &self,
+        anchor_id: Option<u64>,
+        meta: TapeMeta,
+    ) -> Result<WireTape, FlightError> {
+        let frozen = self.freeze_flight_recording(anchor_id, meta).await?;
+        frozen.into_wire_tape()
+    }
+    #[cfg(feature = "runtime-recording")]
+    pub async fn clear_flight_recording(&self) -> Result<(), FlightError> {
+        self.inbox
+            .address
+            .ask(FlightClearMsg)
+            .await
+            .map_err(|_| FlightError::Closed)?
+    }
+    #[cfg(feature = "runtime-recording")]
+    pub async fn export_metadata_events(&self) -> Result<Vec<MetadataEvent>, ActorError> {
+        self.inbox.address.ask(FlightExportMetadataMsg).await
+    }
     pub fn try_dispatch(
         &self,
         intent: S::Intent,
@@ -1206,6 +1530,8 @@ impl<S: RuntimeFeature> Engine<S> {
             address: self.inbox.address.clone(),
             origin,
             input,
+            #[cfg(feature = "runtime-recording")]
+            meta: None,
         });
         self.inbox.address.ask(ReadCommit { input, read }).await?
     }

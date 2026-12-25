@@ -9,6 +9,7 @@ mod engine;
 mod events;
 mod host;
 mod in_flight;
+mod slot;
 mod supervision;
 
 use crate::{
@@ -38,10 +39,12 @@ pub use in_flight::{
     CallChoice, CallError, CallFault, CallKind, CallScope, CallTicket, Calls, Completion,
     RevokedResources, Settlement,
 };
+pub use slot::{SingleSlot, SlotJob};
 pub use supervision::{
-    AdoptError, BarrierReport, Bridge, BridgeBuilder, BridgeHandle, BridgeReport, CloseBarrier,
-    CloseBarrierHandle, ClosingSession, GapPolicy, GroupChange, GroupClosed, ManagedSession, Route,
-    RouteError, RouteTable, RoutedDelivery, SessionCloseOutcome, SessionGroup,
+    AdoptError, BarrierReport, Bridge, BridgeBuilder, BridgeCausalEvent, BridgeCausalOutcome,
+    BridgeHandle, BridgeReport, CloseBarrier, CloseBarrierHandle, ClosingSession, GapPolicy,
+    GroupChange, GroupClosed, ManagedSession, Route, RouteError, RouteTable, RoutedDelivery,
+    SessionCloseOutcome, SessionGroup,
 };
 
 /// Only views are shared by readers. Live sessions do not require the feature,

@@ -12,7 +12,10 @@ use rust_runtime::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::watch;
 
@@ -1195,8 +1198,50 @@ impl BridgeReport {
     }
 }
 
+/// Outcome observed in-situ when a [`Bridge`] attempts to deliver one routed intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeCausalOutcome {
+    Applied,
+    Rejected(Admission),
+    TargetClosed,
+    TargetFailed(ActorError),
+    TargetMissing,
+}
+
+/// In-situ causal edge emitted during real [`Bridge`] delivery without re-evaluating routes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeCausalEvent {
+    pub rule: &'static str,
+    pub fact_cursor: u64,
+    pub delivery_index: u64,
+    pub target_sequence: Option<u64>,
+    pub target_key: Option<String>,
+    pub outcome: BridgeCausalOutcome,
+}
+
+trait CausalObserver: SendOutsideWasm + SyncOutsideWasm {
+    fn observe(&self, event: BridgeCausalEvent);
+}
+
+impl<F> CausalObserver for F
+where
+    F: Fn(BridgeCausalEvent) + SendOutsideWasm + SyncOutsideWasm,
+{
+    fn observe(&self, event: BridgeCausalEvent) {
+        self(event);
+    }
+}
+
+type CausalHook = Arc<dyn CausalObserver>;
+
 trait FactSink<F>: SendOutsideWasm + SyncOutsideWasm {
-    fn deliver(&self, fact: &F) -> BoxFuture<'static, (usize, Vec<RouteError>)>;
+    fn deliver(
+        &self,
+        fact_cursor: u64,
+        fact: &F,
+        delivery_seq: &Arc<AtomicU64>,
+        causal_hook: Option<&CausalHook>,
+    ) -> BoxFuture<'static, (usize, Vec<RouteError>)>;
 }
 
 struct InboxSink<F, Dst: RuntimeFeature> {
@@ -1205,26 +1250,81 @@ struct InboxSink<F, Dst: RuntimeFeature> {
 }
 
 impl<F, Dst: RuntimeFeature> FactSink<F> for InboxSink<F, Dst> {
-    fn deliver(&self, fact: &F) -> BoxFuture<'static, (usize, Vec<RouteError>)> {
+    fn deliver(
+        &self,
+        fact_cursor: u64,
+        fact: &F,
+        delivery_seq: &Arc<AtomicU64>,
+        causal_hook: Option<&CausalHook>,
+    ) -> BoxFuture<'static, (usize, Vec<RouteError>)> {
         let deliveries = self.table.evaluate_traced(fact);
         let target = self.target.clone();
+        let delivery_seq = Arc::clone(delivery_seq);
+        let causal_hook = causal_hook.cloned();
         Box::pin(async move {
             let mut delivered = 0;
             let mut errors = Vec::new();
             for item in deliveries {
+                let delivery_index = delivery_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 match target.dispatch(item.intent).await {
-                    Ok(decision) if decision.admission == Admission::Applied => delivered += 1,
-                    Ok(decision) => errors.push(RouteError::TargetRejected {
-                        rule: item.rule,
-                        admission: decision.admission,
-                    }),
-                    Err(ActorError::Closed) => {
-                        errors.push(RouteError::TargetClosed { rule: item.rule })
+                    Ok(decision) if decision.admission == Admission::Applied => {
+                        delivered += 1;
+                        if let Some(hook) = &causal_hook {
+                            hook.observe(BridgeCausalEvent {
+                                rule: item.rule,
+                                fact_cursor,
+                                delivery_index,
+                                target_sequence: Some(decision.sequence),
+                                target_key: None,
+                                outcome: BridgeCausalOutcome::Applied,
+                            });
+                        }
                     }
-                    Err(error) => errors.push(RouteError::TargetFailed {
-                        rule: item.rule,
-                        error,
-                    }),
+                    Ok(decision) => {
+                        if let Some(hook) = &causal_hook {
+                            hook.observe(BridgeCausalEvent {
+                                rule: item.rule,
+                                fact_cursor,
+                                delivery_index,
+                                target_sequence: Some(decision.sequence),
+                                target_key: None,
+                                outcome: BridgeCausalOutcome::Rejected(decision.admission),
+                            });
+                        }
+                        errors.push(RouteError::TargetRejected {
+                            rule: item.rule,
+                            admission: decision.admission,
+                        });
+                    }
+                    Err(ActorError::Closed) => {
+                        if let Some(hook) = &causal_hook {
+                            hook.observe(BridgeCausalEvent {
+                                rule: item.rule,
+                                fact_cursor,
+                                delivery_index,
+                                target_sequence: None,
+                                target_key: None,
+                                outcome: BridgeCausalOutcome::TargetClosed,
+                            });
+                        }
+                        errors.push(RouteError::TargetClosed { rule: item.rule });
+                    }
+                    Err(error) => {
+                        if let Some(hook) = &causal_hook {
+                            hook.observe(BridgeCausalEvent {
+                                rule: item.rule,
+                                fact_cursor,
+                                delivery_index,
+                                target_sequence: None,
+                                target_key: None,
+                                outcome: BridgeCausalOutcome::TargetFailed(error),
+                            });
+                        }
+                        errors.push(RouteError::TargetFailed {
+                            rule: item.rule,
+                            error,
+                        });
+                    }
                 }
             }
             (delivered, errors)
@@ -1244,29 +1344,97 @@ where
     K: Ord + Clone + fmt::Debug + SendOutsideWasm + 'static,
     Dst: RuntimeFeature,
 {
-    fn deliver(&self, fact: &F) -> BoxFuture<'static, (usize, Vec<RouteError>)> {
+    fn deliver(
+        &self,
+        fact_cursor: u64,
+        fact: &F,
+        delivery_seq: &Arc<AtomicU64>,
+        causal_hook: Option<&CausalHook>,
+    ) -> BoxFuture<'static, (usize, Vec<RouteError>)> {
         let items = self.map.map(fact);
         let group = self.group.clone();
         let rule = self.rule;
         let fail_on_missing = self.fail_on_missing;
+        let delivery_seq = Arc::clone(delivery_seq);
+        let causal_hook = causal_hook.cloned();
         Box::pin(async move {
             let mut delivered = 0;
             let mut errors = Vec::new();
             for (key, intent) in items {
+                let delivery_index = delivery_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let key_label = causal_hook.as_ref().map(|_| format!("{key:?}"));
                 let Some(engine) = group.get(&key) else {
+                    if let Some(hook) = &causal_hook {
+                        hook.observe(BridgeCausalEvent {
+                            rule,
+                            fact_cursor,
+                            delivery_index,
+                            target_sequence: None,
+                            target_key: key_label,
+                            outcome: BridgeCausalOutcome::TargetMissing,
+                        });
+                    }
                     if fail_on_missing {
                         errors.push(RouteError::TargetMissing { rule });
                     }
                     continue;
                 };
                 match engine.inbox().dispatch(intent).await {
-                    Ok(decision) if decision.admission == Admission::Applied => delivered += 1,
-                    Ok(decision) => errors.push(RouteError::TargetRejected {
-                        rule,
-                        admission: decision.admission,
-                    }),
-                    Err(ActorError::Closed) => errors.push(RouteError::TargetClosed { rule }),
-                    Err(error) => errors.push(RouteError::TargetFailed { rule, error }),
+                    Ok(decision) if decision.admission == Admission::Applied => {
+                        delivered += 1;
+                        if let Some(hook) = &causal_hook {
+                            hook.observe(BridgeCausalEvent {
+                                rule,
+                                fact_cursor,
+                                delivery_index,
+                                target_sequence: Some(decision.sequence),
+                                target_key: key_label,
+                                outcome: BridgeCausalOutcome::Applied,
+                            });
+                        }
+                    }
+                    Ok(decision) => {
+                        if let Some(hook) = &causal_hook {
+                            hook.observe(BridgeCausalEvent {
+                                rule,
+                                fact_cursor,
+                                delivery_index,
+                                target_sequence: Some(decision.sequence),
+                                target_key: key_label,
+                                outcome: BridgeCausalOutcome::Rejected(decision.admission),
+                            });
+                        }
+                        errors.push(RouteError::TargetRejected {
+                            rule,
+                            admission: decision.admission,
+                        });
+                    }
+                    Err(ActorError::Closed) => {
+                        if let Some(hook) = &causal_hook {
+                            hook.observe(BridgeCausalEvent {
+                                rule,
+                                fact_cursor,
+                                delivery_index,
+                                target_sequence: None,
+                                target_key: key_label,
+                                outcome: BridgeCausalOutcome::TargetClosed,
+                            });
+                        }
+                        errors.push(RouteError::TargetClosed { rule });
+                    }
+                    Err(error) => {
+                        if let Some(hook) = &causal_hook {
+                            hook.observe(BridgeCausalEvent {
+                                rule,
+                                fact_cursor,
+                                delivery_index,
+                                target_sequence: None,
+                                target_key: key_label,
+                                outcome: BridgeCausalOutcome::TargetFailed(error),
+                            });
+                        }
+                        errors.push(RouteError::TargetFailed { rule, error });
+                    }
                 }
             }
             (delivered, errors)
@@ -1298,6 +1466,7 @@ impl Bridge {
             gap_policy: GapPolicy::Continue,
             max_errors: DEFAULT_MAX_BRIDGE_ERRORS,
             stop_on_target_closed: false,
+            causal_hook: None,
         }
     }
 }
@@ -1310,11 +1479,21 @@ pub struct BridgeBuilder<F> {
     gap_policy: GapPolicy,
     max_errors: usize,
     stop_on_target_closed: bool,
+    causal_hook: Option<CausalHook>,
 }
 
 impl<F: SendOutsideWasm + 'static> BridgeBuilder<F> {
     pub fn gap_policy(mut self, policy: GapPolicy) -> Self {
         self.gap_policy = policy;
+        self
+    }
+
+    /// Observe every real routed delivery in-situ without re-evaluating routes.
+    pub fn on_causal_delivery(
+        mut self,
+        hook: impl Fn(BridgeCausalEvent) + SendOutsideWasm + SyncOutsideWasm + 'static,
+    ) -> Self {
+        self.causal_hook = Some(Arc::new(hook));
         self
     }
 
@@ -1395,6 +1574,8 @@ impl<F: SendOutsideWasm + 'static> BridgeBuilder<F> {
         let gap_policy = self.gap_policy;
         let max_errors = self.max_errors;
         let stop_on_target_closed = self.stop_on_target_closed;
+        let causal_hook = self.causal_hook;
+        let delivery_seq = Arc::new(AtomicU64::new(0));
 
         let task = rust_runtime::spawn(async move {
             let mut report = BridgeReport::default();
@@ -1418,9 +1599,10 @@ impl<F: SendOutsideWasm + 'static> BridgeBuilder<F> {
                             break;
                         }
                     }
-                    Event::Item { value, .. } => {
+                    Event::Item { cursor, value } => {
                         for sink in &sinks {
-                            let delivery = sink.deliver(&value);
+                            let delivery =
+                                sink.deliver(cursor, &value, &delivery_seq, causal_hook.as_ref());
                             let outcome = tokio::select! {
                                 biased;
                                 _ = stop.cancelled() => {

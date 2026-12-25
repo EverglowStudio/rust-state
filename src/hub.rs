@@ -58,6 +58,9 @@ impl<S: Feature> Hub<S> {
     pub fn into_store(self) -> Store<S> {
         self.store
     }
+    pub fn into_state(self) -> S {
+        self.store.into_state()
+    }
     pub fn state(&self) -> &S {
         self.store.state()
     }
@@ -97,6 +100,16 @@ impl<S: Feature<View: Clone + PartialEq>> Hub<S> {
     pub(crate) fn retire_task(&mut self, id: TaskId) {
         self.store.tasks.active.remove(&id);
         self.store.expected.remove(&id);
+    }
+
+    #[cfg(feature = "recording-core")]
+    pub(crate) fn retire_task_for_recording(&mut self, id: TaskId) {
+        self.store.retire_task_for_replay(id);
+    }
+
+    #[cfg(feature = "recording-core")]
+    pub(crate) fn retire_tasks_for_recording(&mut self) {
+        self.store.retire_tasks_for_replay();
     }
 
     pub(crate) fn apply_with(

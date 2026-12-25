@@ -393,7 +393,7 @@ fn verify_end<S: Feature>(
     Ok(store.state)
 }
 
-fn verify_checkpoint<S: Feature>(store: &Store<S>) -> Result<(), Divergence> {
+pub(crate) fn verify_checkpoint<S: Feature>(store: &Store<S>) -> Result<(), Divergence> {
     let at = Location::of(store);
     if store
         .tasks

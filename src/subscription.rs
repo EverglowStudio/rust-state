@@ -1,7 +1,10 @@
 //! Keyed lifetime decisions. Executors retain all handles and cancellation tokens.
 use crate::{Context, TaskId};
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "subscriptions")]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
+#[cfg(feature = "subscriptions")]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Subscription<K> {
@@ -9,6 +12,7 @@ pub struct Subscription<K> {
     pub generation: u64,
 }
 
+#[cfg(feature = "subscriptions")]
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct SubscriptionChanges<K> {
@@ -17,12 +21,25 @@ pub struct SubscriptionChanges<K> {
 }
 
 /// Stable keys retain their source. Reopening the same key never reuses a generation.
+#[cfg(feature = "subscriptions")]
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(
+        deny_unknown_fields,
+        bound(
+            serialize = "K: serde::Serialize + Ord",
+            deserialize = "K: serde::Deserialize<'de> + Ord"
+        )
+    )
+)]
 pub struct Subscriptions<K> {
     last: u64,
     active: BTreeMap<K, u64>,
 }
 
+#[cfg(feature = "subscriptions")]
 impl<K> Default for Subscriptions<K> {
     fn default() -> Self {
         Self {
@@ -32,6 +49,7 @@ impl<K> Default for Subscriptions<K> {
     }
 }
 
+#[cfg(feature = "subscriptions")]
 impl<K: Ord + Clone> Subscriptions<K> {
     pub fn current(&self, key: &K) -> Option<Subscription<K>> {
         self.active.get(key).map(|&generation| Subscription {
@@ -77,6 +95,7 @@ impl<K: Ord + Clone> Subscriptions<K> {
 }
 
 /// Completion for a different slot, an earlier generation or an already drained source.
+#[cfg(feature = "subscriptions")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StaleDrain;
 
@@ -84,7 +103,19 @@ pub struct StaleDrain;
 /// parameter revision or another small identity. Replacing it first requests a
 /// stop. Until the owner confirms actual release, only the last demand survives.
 /// Different resources drain independently.
+#[cfg(feature = "subscriptions")]
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(
+        deny_unknown_fields,
+        bound(
+            serialize = "K: serde::Serialize + Ord, P: serde::Serialize",
+            deserialize = "K: serde::Deserialize<'de> + Ord, P: serde::Deserialize<'de>"
+        )
+    )
+)]
 pub struct ExclusiveSubscriptions<K, P> {
     last: u64,
     active: BTreeMap<K, (P, u64)>,
@@ -92,6 +123,7 @@ pub struct ExclusiveSubscriptions<K, P> {
     waiting: BTreeMap<K, P>,
 }
 
+#[cfg(feature = "subscriptions")]
 impl<K, P> Default for ExclusiveSubscriptions<K, P> {
     fn default() -> Self {
         Self {
@@ -103,6 +135,7 @@ impl<K, P> Default for ExclusiveSubscriptions<K, P> {
     }
 }
 
+#[cfg(feature = "subscriptions")]
 impl<K: Ord + Clone, P: Eq + Clone> ExclusiveSubscriptions<K, P> {
     pub fn is_current(&self, source: &Subscription<(K, P)>) -> bool {
         let (key, params) = &source.key;
