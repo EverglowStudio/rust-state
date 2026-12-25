@@ -178,6 +178,8 @@ struct Writer<S: RuntimeFeature> {
     capture: Option<(Capture<S>, RecordingSlot<S>)>,
     #[cfg(feature = "runtime-recording")]
     flight: Option<FlightCapture<S>>,
+    #[cfg(feature = "runtime-recording")]
+    r3_restricted: bool,
     observe: Option<Box<dyn Observer<S>>>,
     observe_redacted: Option<Box<dyn RedactedObserver<S>>>,
     events: Option<EventLog<S::Fact>>,
@@ -440,6 +442,52 @@ impl<S: RuntimeFeature> Handler<FlightRevokeMsg> for Writer<S> {
             flight.revoke();
         }
         std::future::ready(())
+    }
+}
+
+#[cfg(feature = "runtime-recording")]
+struct FlightEnableMsg {
+    policy: RecordingPolicy,
+    profile: RecordingProfile,
+    config: FlightConfig,
+    session_instance_id: u64,
+}
+#[cfg(feature = "runtime-recording")]
+impl Message for FlightEnableMsg {
+    type Reply = Result<(), FlightError>;
+}
+#[cfg(feature = "runtime-recording")]
+impl<S: RuntimeFeature + FlightRecordable> Handler<FlightEnableMsg> for Writer<S> {
+    type Future<'a> = std::future::Ready<Result<(), FlightError>>;
+    fn handle(&mut self, msg: FlightEnableMsg, _: ActorContext) -> Self::Future<'_> {
+        if msg.policy == RecordingPolicy::Replayable && self.r3_restricted {
+            return std::future::ready(Err(FlightError::PolicyRejected(
+                "replayable recording is forbidden on R3 sensitive or classified sessions",
+            )));
+        }
+        if let Some(mut previous) = self.flight.take() {
+            previous.revoke();
+        }
+        let res = match msg.policy {
+            RecordingPolicy::Disabled => Ok(()),
+            RecordingPolicy::MetadataOnly => {
+                self.flight = Some(FlightCapture::new_metadata(
+                    &msg.config,
+                    msg.session_instance_id,
+                ));
+                Ok(())
+            }
+            RecordingPolicy::Replayable => FlightCapture::new_replayable(
+                self.hub.store(),
+                msg.profile,
+                msg.config,
+                msg.session_instance_id,
+            )
+            .map(|capture| {
+                self.flight = Some(capture);
+            }),
+        };
+        std::future::ready(res)
     }
 }
 
@@ -1239,6 +1287,8 @@ impl<S: RuntimeFeature> EngineBuilder<S> {
             capture,
             #[cfg(feature = "runtime-recording")]
             flight: self.flight,
+            #[cfg(feature = "runtime-recording")]
+            r3_restricted: vault_configured || self.has_custom_classifier,
             observe: self.observer,
             observe_redacted: self.redacted_observer,
             events: self.events.clone(),
@@ -1484,6 +1534,30 @@ impl<S: RuntimeFeature> Engine<S> {
             .ask(FlightRevokeMsg)
             .await
             .map_err(|_| FlightError::Closed)
+    }
+    /// Atomically enable (or re-enable after revocation) flight recording on a running
+    /// [`Engine`] at an explicitly authorized boundary. Still enforces R3 isolation.
+    #[cfg(feature = "runtime-recording")]
+    pub async fn enable_flight_recording(
+        &self,
+        policy: RecordingPolicy,
+        profile: RecordingProfile,
+        config: FlightConfig,
+        session_instance_id: u64,
+    ) -> Result<(), FlightError>
+    where
+        S: FlightRecordable,
+    {
+        self.inbox
+            .address
+            .ask(FlightEnableMsg {
+                policy,
+                profile,
+                config,
+                session_instance_id,
+            })
+            .await
+            .map_err(|_| FlightError::Closed)?
     }
     #[cfg(feature = "runtime-recording")]
     pub async fn export_metadata_events(&self) -> Result<Vec<MetadataEvent>, ActorError> {

@@ -140,7 +140,8 @@ pub struct FrozenExport {
 }
 
 impl FrozenExport {
-    fn check_authorized(&self) -> Result<(), FlightError> {
+    /// Verify that the originating `FlightLog` has not been revoked or cleared since freeze.
+    pub fn check_authorized(&self) -> Result<(), FlightError> {
         if self.auth_generation.load(Ordering::Acquire) != self.captured_generation {
             return Err(FlightError::Revoked);
         }
@@ -814,9 +815,15 @@ impl<S: FlightRecordable> FlightLog<S> {
 
     /// Register a lightweight checkpoint anchor at the current `event_index`, enforcing
     /// both `max_anchors` and `max_session_bytes` admission.
+    /// Rejects checkpoint creation once the recording has been truncated (P1-03).
     pub fn mark_checkpoint(&mut self, store: &Store<S>) -> Result<u64, FlightError> {
         if self.revoked {
             return Err(FlightError::Revoked);
+        }
+        if self.continuity == Continuity::Truncated {
+            return Err(FlightError::PolicyRejected(
+                "cannot mark checkpoint on a truncated recording",
+            ));
         }
         if self.config.max_anchors == 0 {
             return Err(FlightError::BudgetExceeded("anchors_disabled"));

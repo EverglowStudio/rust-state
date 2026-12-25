@@ -1975,4 +1975,148 @@ fn pi_review_p1_deflate_trailing_garbage_typed_validation_and_anchor_budget() {
         ReplaySession::<CounterState>::verify(&bogus, &ReplayLimits::default(), None),
         Err(FlightError::BudgetExceeded("max_events"))
     ));
+
+    // 5. P1-03: mark_checkpoint() on a Truncated recording MUST be rejected so live state
+    // newer than the recorded prefix can never be promoted under the old event_index.
+    let tight_cfg = FlightConfig {
+        page_bytes: 4096,
+        max_frame_bytes: 128,
+        max_session_bytes: 64 * 1024,
+        max_retained_uncompressed_bytes: 256 * 1024,
+        max_retained_events: 1000,
+        max_anchors: 4,
+        compression_level: 1,
+        global_sequence: None,
+    };
+    let mut trunc_hub = RecordedHub::new(CounterState::default());
+    trunc_hub
+        .enable_recording(RecordingProfile::Flight, tight_cfg, 704)
+        .unwrap();
+    let _ = trunc_hub.apply(
+        Input::Send(CounterIntent::Add(1)),
+        1,
+        1,
+        &DispatchMeta::user(),
+    );
+    let _ = trunc_hub.apply(
+        Input::Send(CounterIntent::SetNote("x".repeat(500))),
+        2,
+        2,
+        &DispatchMeta::user(),
+    );
+    assert!(matches!(
+        trunc_hub.mark_checkpoint(),
+        Err(FlightError::PolicyRejected(_))
+    ));
+}
+
+#[test]
+fn p1_01_engine_enable_flight_recording_after_start_revoke_reenable_and_r3_rejection() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // 1. Start an unrecorded engine, apply an initial step, then enable recording dynamically.
+        let engine = Engine::start(CounterState::default(), |_work| async {
+            CounterReply::JobDone(1)
+        })
+        .unwrap();
+        engine.dispatch(CounterIntent::Add(5)).await.unwrap();
+        assert!(engine.flight_recording_stats().await.unwrap().is_none());
+
+        engine
+            .enable_flight_recording(
+                RecordingPolicy::Replayable,
+                RecordingProfile::Flight,
+                FlightConfig::default(),
+                801,
+            )
+            .await
+            .unwrap();
+        engine
+            .dispatch_with_meta(CounterIntent::Add(7), DispatchMeta::user())
+            .await
+            .unwrap();
+        let tape1 = engine
+            .export_flight_tape(None, TapeMeta::default())
+            .await
+            .unwrap();
+        let player1 = ReplayPlayer::<CounterState>::from_cloneable(
+            &tape1.to_bytes().unwrap(),
+            ReplayLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(player1.summary().integrity, Integrity::Verified);
+        assert_eq!(player1.into_final_state().unwrap().value, 12);
+
+        // 2. Revoke, then re-enable with a fresh instance ID — old frozen handles stay revoked,
+        // and new events record cleanly from the fresh boundary.
+        let frozen_before_revoke = engine
+            .freeze_flight_recording(None, TapeMeta::default())
+            .await
+            .unwrap();
+        engine.revoke_flight_recording().await.unwrap();
+        assert!(matches!(
+            frozen_before_revoke.into_wire_tape(),
+            Err(FlightError::Revoked)
+        ));
+        assert!(engine.flight_recording_stats().await.unwrap().is_none());
+
+        engine
+            .enable_flight_recording(
+                RecordingPolicy::Replayable,
+                RecordingProfile::Flight,
+                FlightConfig::default(),
+                802,
+            )
+            .await
+            .unwrap();
+        engine
+            .dispatch_with_meta(CounterIntent::Add(3), DispatchMeta::user())
+            .await
+            .unwrap();
+        let tape2 = engine
+            .export_flight_tape(None, TapeMeta::default())
+            .await
+            .unwrap();
+        assert_eq!(tape2.header.session_instance_id, 802);
+        let player2 = ReplayPlayer::<CounterState>::from_cloneable(
+            &tape2.to_bytes().unwrap(),
+            ReplayLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(player2.summary().integrity, Integrity::Verified);
+        assert_eq!(player2.into_final_state().unwrap().value, 15);
+        engine.shutdown().await.unwrap();
+
+        // 3. R3 sensitive engine MUST reject dynamic Replayable enablement, while allowing MetadataOnly.
+        let r3_engine = Engine::builder(CounterState::default())
+            .sensitive_host_work(|_| true)
+            .start(|_, _, _| async { Ok(CounterReply::JobDone(1)) })
+            .unwrap();
+        assert!(matches!(
+            r3_engine
+                .enable_flight_recording(
+                    RecordingPolicy::Replayable,
+                    RecordingProfile::Flight,
+                    FlightConfig::default(),
+                    803,
+                )
+                .await,
+            Err(FlightError::PolicyRejected(_))
+        ));
+        r3_engine
+            .enable_flight_recording(
+                RecordingPolicy::MetadataOnly,
+                RecordingProfile::Flight,
+                FlightConfig::default(),
+                804,
+            )
+            .await
+            .unwrap();
+        r3_engine.dispatch(CounterIntent::Add(1)).await.unwrap();
+        assert_eq!(r3_engine.export_metadata_events().await.unwrap().len(), 1);
+        r3_engine.shutdown().await.unwrap();
+    });
 }
